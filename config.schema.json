@@ -1,0 +1,3394 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wizdns.local/schema/config.schema.json",
+  "title": "WizDNS 配置 Schema / WizDNS Configuration Schema",
+  "description": "WizDNS DNS 代理服务器配置的 JSON Schema。支持 UDP、TCP、DoT、DoH、DoH3、DoQ，多阶段规则系统，以及内联、本地文件和远程 URL 资源。\n\nEnglish: JSON Schema for WizDNS DNS proxy configuration. Supports UDP, TCP, DoT, DoH, DoH3 and DoQ, multi-phase rules, and inline, local-file and remote-URL resources.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "可选的 schema URI，用于编辑器校验。配置加载器会忽略顶层的 '$schema' 字段。\n\nEnglish: Optional schema URI for editor validation. The configuration loader ignores the root '$schema' field."
+    },
+    "global": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Global"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "listeners": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/Listener"
+      },
+      "description": "接收客户端 DNS 查询的 listener。至少需要配置一个 listener。\n\nEnglish: Listeners receiving client DNS queries. At least one listener is required."
+    },
+    "upstreams": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/Upstream"
+      },
+      "description": "上游 DNS server 或 server group。至少需要配置一个 upstream。\n\nEnglish: Upstream DNS servers or server groups. At least one upstream is required."
+    },
+    "default_upstream": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "默认兜底上游名称。未命中规则或未配置 rules 时使用；可引用 upstream.server 或 upstream.group。省略时沿用 bootstrap_upstream，若也省略则使用第一个不带 proxy 的 upstream.server。\n\nEnglish: Default upstream when no rule matches or rules are absent; references an upstream.server or upstream.group. Defaults to bootstrap_upstream, or the first upstream.server without proxy if both are omitted."
+    },
+    "bootstrap_upstream": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "bootstrap 上游名称，用于解析 SOCKS5 控制面域名（代理地址及 UDP relay）；必须引用不带 proxy 的 upstream.server，不能引用 group。省略时使用第一个不带 proxy 的 upstream.server。\n\nEnglish: Bootstrap upstream for resolving SOCKS5 control-plane hostnames (proxy addresses and UDP relays). Must reference an upstream.server without proxy, never a group. Defaults to the first upstream.server without proxy."
+    },
+    "rules": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Rule"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": [],
+      "description": "DNS 查询路由规则，包含匹配条件和动作。按顺序执行，首个终止匹配生效。\n\nEnglish: DNS routing rules with match conditions and actions. Evaluated in order; the first terminal match takes effect."
+    },
+    "resources": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Resource"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": [],
+      "description": "资源定义（域名列表、IP 列表、hosts 文件等）。支持内联数据、本地文件、远程 URL 和自动更新；在匹配条件中通过 resource 字段引用资源名称。\n\nEnglish: Resources such as domain lists, IP lists and hosts files. Supports inline data, local files, remote URLs and automatic updates. Match conditions reference resource names through resource fields."
+    }
+  },
+  "required": [
+    "listeners",
+    "upstreams"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "LogLevel": {
+      "description": "日志级别。运行时仅接受 debug/info/warn/error/err。\n\nEnglish: Log level. Runtime accepts only debug/info/warn/error/err.",
+      "type": "string",
+      "enum": [
+        "debug",
+        "info",
+        "warn",
+        "error",
+        "err"
+      ]
+    },
+    "UpstreamProtocolName": {
+      "description": "上游协议。仅接受 udp/tcp/dot/doh/doq。protocol=doh 时用 tls.alpn_protocols 声明 HTTP/1.1、HTTP/2 或 HTTP/3 偏好顺序；省略时默认优先 h2，并可回退到 http/1.1。\n\nEnglish: Upstream protocol: udp/tcp/dot/doh/doq only. For protocol=doh, tls.alpn_protocols specifies HTTP/1.1, HTTP/2 or HTTP/3 preferences in order. Defaults to preferring h2 with possible fallback to http/1.1.",
+      "type": "string",
+      "enum": [
+        "udp",
+        "tcp",
+        "dot",
+        "doh",
+        "doq"
+      ]
+    },
+    "Global": {
+      "type": "object",
+      "properties": {
+        "cache": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlobalCacheConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "log": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlobalLog"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "日志配置：不写 global.log 则关闭日志；配置后 output=console(或省略) 输出控制台，否则 output 视为文件路径输出到文件。\n\nEnglish: Logging settings. Omitting global.log disables logging. With logging configured, output=console or an omitted output writes to the console; other values are file paths."
+        },
+        "metrics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlobalMetrics"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Metrics 管理端口配置。只要配置该对象即启用 /metrics、/stats、/health 管理接口。\n\nEnglish: Metrics management port. Configuring this object enables /metrics, /stats and /health."
+        }
+      },
+      "additionalProperties": false
+    },
+    "GlobalMetrics": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "ipv4"
+            },
+            {
+              "type": "string",
+              "format": "ipv6"
+            }
+          ],
+          "default": "127.0.0.1",
+          "description": "Metrics HTTP 监听地址，默认仅绑定本机。\n\nEnglish: Metrics HTTP bind address; defaults to localhost only."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 9153,
+          "description": "Metrics HTTP 监听端口。\n\nEnglish: Metrics HTTP listening port."
+        }
+      },
+      "additionalProperties": false
+    },
+    "GlobalCacheConfig": {
+      "type": "object",
+      "properties": {
+        "refresh_concurrency": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 256
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Packet Cache 与 Response Cache 共用的后台刷新并发上限；省略或为 null 时运行时默认 2。\n\nEnglish: Maximum background refresh concurrency shared by Packet Cache and Response Cache; defaults to 2 at runtime when omitted or null."
+        },
+        "packet": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DnsPacketCacheConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "规则执行前命中的完整 DNS 报文缓存；命中后跳过规则、资源匹配、路由和上游。\n\nEnglish: Full DNS message cache checked before rules. Hits skip rules, resource matching, routing and upstream queries."
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DnsPacketCacheConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "请求规则与路由确定后命中的完整 DNS 报文缓存；命中后跳过上游请求和响应规则。\n\nEnglish: Full DNS message cache checked after request rules and routing. Hits skip upstream queries and response rules."
+        }
+      },
+      "additionalProperties": false
+    },
+    "DnsPacketCacheConfig": {
+      "type": "object",
+      "properties": {
+        "max_entries": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最大缓存条目数；不配置或为 null 表示不限制该维度。\n\nEnglish: Maximum cache entry count. Omitted or null means no limit for this dimension."
+        },
+        "max_size": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最大缓存大小（MB）；不配置或为 null 表示不限制该维度。\n\nEnglish: Maximum cache size in MB. Omitted or null means no limit for this dimension."
+        },
+        "max_entry_size": {
+          "type": "integer",
+          "minimum": 12,
+          "maximum": 65535,
+          "description": "允许写入缓存的最大 DNS 报文大小（bytes）；packet 默认 4096，response 默认 65535。\n\nEnglish: Maximum DNS message size in bytes accepted for caching. Defaults to 4096 for packet and 65535 for response."
+        },
+        "min_ttl": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "正响应最小 TTL（秒）。0 = 完全尊重原始 TTL，>0 = 强制延长过短的正响应 TTL；负响应不延长\n\nEnglish: Minimum positive-response TTL in seconds. 0 respects the original TTL; positive values extend shorter positive TTLs. Negative-response TTLs are never extended."
+        },
+        "max_ttl": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 86400,
+          "description": "最大 TTL（秒）。0 = 不限制，>0 = 限制缓存时长上限\n\nEnglish: Maximum TTL in seconds. 0 means unlimited; positive values cap cache lifetime."
+        },
+        "negative_max_ttl": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 300,
+          "description": "RFC 2308 负缓存 TTL 上限；实际值还受 SOA TTL、SOA.MINIMUM 和完整负响应中普通 RR 的最短 TTL 限制。\n\nEnglish: RFC 2308 negative-cache TTL limit, also bounded by SOA TTL, SOA.MINIMUM and the shortest ordinary RR TTL in the complete negative response."
+        },
+        "stale_ttl": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "过期后仍可服务的时长（秒）。null = 禁用 serve-stale\n\nEnglish: Time in seconds to serve expired entries. null disables serve-stale."
+        },
+        "prefetch_threshold": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "预取阈值（TTL 剩余比例，0.0-1.0）。null = 禁用预取，0.1 = 当 TTL 剩余 10% 时后台刷新\n\nEnglish: Prefetch threshold as a remaining TTL ratio from 0.0 to 1.0. null disables prefetch; 0.1 refreshes in the background when 10% of TTL remains."
+        },
+        "stale_reply_ttl": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 30,
+          "description": "返回过期 stale 报文时写入各 TTL 字段的值。\n\nEnglish: Value written to TTL fields when serving a stale message."
+        },
+        "refresh_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 100,
+          "description": "后台 stale/prefetch 刷新请求的最大时长（毫秒）。\n\nEnglish: Maximum background stale/prefetch refresh duration in milliseconds."
+        }
+      },
+      "anyOf": [
+        {
+          "properties": {
+            "max_entries": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "max_entries"
+          ]
+        },
+        {
+          "properties": {
+            "max_size": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "max_size"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "GlobalLog": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "$ref": "#/$defs/LogLevel"
+        },
+        "output": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "日志输出。写 'console'（或省略该字段）表示输出到控制台；写其他非空字符串表示输出到指定文件路径。\n\nEnglish: Log destination. 'console' or an omitted field writes to the console; any other non-empty string is a file path."
+        },
+        "rotate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlobalLogRotate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "level"
+      ],
+      "additionalProperties": false
+    },
+    "GlobalLogRotate": {
+      "type": "object",
+      "description": "日志轮转配置。只要配置该对象即启用轮转。默认启用 gzip 压缩。\n\nEnglish: Log rotation settings. Configuring this object enables rotation. gzip compression is enabled by default.",
+      "properties": {
+        "max_size": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "单文件最大大小（单位 MB）。\n\nEnglish: Maximum size of one log file in MB."
+        },
+        "daily": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否按本地时区按天轮转。\n\nEnglish: Whether to rotate daily in the local timezone."
+        },
+        "max_files": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 7,
+          "description": "历史压缩归档最多保留数量。\n\nEnglish: Maximum number of historical compressed archives to retain."
+        }
+      },
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "daily"
+          ],
+          "properties": {
+            "daily": {
+              "const": true
+            }
+          }
+        },
+        {
+          "required": [
+            "max_size"
+          ],
+          "properties": {
+            "max_size": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      ]
+    },
+    "Listener": {
+      "type": "object",
+      "description": "DNS listener 配置，用于接收客户端查询。\n\nEnglish: DNS listener settings for receiving client queries.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Listener 名称，必须在所有 listener 中全局唯一（由运行时 validator 校验）。\n\nEnglish: Listener name, unique across all listeners; checked by the runtime validator."
+        },
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "udp",
+            "tcp",
+            "dot",
+            "doh",
+            "doq"
+          ],
+          "description": "Listener 协议。dot/doh/doq 必须配置 TLS 服务端证书和私钥。protocol=doh 时，tls.alpn_protocols 决定启用 stream DoH（HTTP/1.1 / HTTP/2）、DoH/3（HTTP/3）或二者同时启用。doq 表示 DNS over QUIC（UDP）。\n\nEnglish: Listener protocol. dot/doh/doq require a TLS server certificate and private key. For protocol=doh, tls.alpn_protocols enables stream DoH (HTTP/1.1 / HTTP/2), DoH/3 (HTTP/3) or both. doq means DNS over QUIC (UDP)."
+        },
+        "address": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "ipv4"
+            },
+            {
+              "type": "string",
+              "format": "ipv6"
+            }
+          ],
+          "description": "绑定地址，必须是 IPv4/IPv6 字面量。0.0.0.0 表示全部网卡，127.0.0.1 表示仅本机。\n\nEnglish: Bind address, as an IPv4/IPv6 literal. 0.0.0.0 binds all interfaces; 127.0.0.1 binds localhost only."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "监听端口。0 由系统分配空闲端口，实际地址记录在启动日志；同一 DoH 配置的 TCP 与 UDP 端点独立分配。常用端口：53（UDP/TCP）、853（DoT/DoQ）、443（DoH/DoH3）。\n\nEnglish: Listening port. 0 requests an OS-assigned free port, reported in startup logs. TCP and UDP endpoints in one DoH configuration get separate assignments. Common ports: 53 for UDP/TCP, 853 for DoT/DoQ and 443 for DoH/DoH3."
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ListenerTLSConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "DoT/DoH/DoQ listener 的 TLS 配置。protocol 为 dot/doh/doq 时必填，并且服务端模式必须包含 cert_file 和 key_file。\n\nEnglish: TLS settings required for dot/doh/doq listeners. Server mode requires both cert_file and key_file."
+        },
+        "worker_count": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 256
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "监听器处理并行度。省略时按协议取默认值：UDP 默认 1，TCP/DoT/DoQ/DoH3 默认 2，DoH 流式（HTTP/1.1、HTTP/2）默认 4；混合 DoH（同时启用流式与 H3）省略时流式取 4、H3 取 2，显式指定时同时覆盖两者。DoH 流式的 router poller 封顶为 min(W, 2)。UDP 为 W 个查询 owner，DoQ/DoH3 为 W 个连接 owner；W=1 与 socket 收发共用线程，W>1 增加一个 socket 线程。同一 QUIC 连接固定由一个 owner 处理，增加 W 不扩大 query_concurrency。\n\nEnglish: Listener parallelism defaults by transport when omitted: 1 for UDP, 2 for TCP/DoT/DoQ/DoH3, and 4 for DoH stream (HTTP/1.1, HTTP/2). For mixed DoH (stream + H3), stream defaults to 4 and H3 defaults to 2 when omitted, while an explicit value overrides both. DoH stream caps router pollers at min(W, 2). UDP uses W query owners and DoQ/DoH3 use W connection owners. At W=1 they share the socket thread; W>1 adds one socket thread. A QUIC connection keeps one owner, and increasing W does not increase query_concurrency."
+        },
+        "query_concurrency": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 262144
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": 512,
+          "description": "单个配置 listener 全部 worker、全部启用传输共享的前台 DNS 查询硬上限。缓存命中和本地规则响应也计入；连接存储使用独立的共享计数，初始上限同为 Q；与 upstream 和 refresh 预算独立。\n\nEnglish: Hard foreground DNS query limit shared by every worker and enabled transport of one configured listener. Cache hits and local rule responses also count; connection storage has a separate shared count initially bounded by Q; upstream and refresh budgets remain independent."
+        }
+      },
+      "required": [
+        "name",
+        "protocol",
+        "address",
+        "port"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "protocol": { "const": "udp" } }, "required": ["protocol"] },
+          "then": { "properties": { "worker_count": { "default": 1 } } },
+          "else": {
+            "if": { "properties": { "protocol": { "const": "doh" } }, "required": ["protocol"] },
+            "then": { "properties": { "worker_count": { "default": 4 } } },
+            "else": { "properties": { "worker_count": { "default": 2 } } }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "protocol": {
+                "enum": [
+                  "dot",
+                  "doh",
+                  "doq"
+                ]
+              }
+            },
+            "required": [
+              "protocol"
+            ]
+          },
+          "then": {
+            "required": [
+              "tls"
+            ],
+            "properties": {
+              "tls": {
+                "allOf": [
+                  {
+                    "not": {
+                      "type": "null"
+                    }
+                  },
+                  {
+                    "$ref": "#/$defs/ListenerTLSConfig"
+                  },
+                  {
+                    "required": [
+                      "cert_file",
+                      "key_file"
+                    ],
+                    "properties": {
+                      "cert_file": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "服务器证书文件路径（PEM 格式）。DoT/DoH/DoQ listener 必填。\n\nEnglish: Server certificate file path in PEM format. Required for DoT/DoH/DoQ listeners."
+                      },
+                      "key_file": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "服务器私钥文件路径（PEM 格式）。DoT/DoH/DoQ listener 必填。\n\nEnglish: Server private key file path in PEM format. Required for DoT/DoH/DoQ listeners."
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "description": "DoT/DoH/DoQ listener 必须配置 TLS 服务端证书 cert_file 和私钥 key_file。\n\nEnglish: DoT/DoH/DoQ listeners require TLS server certificate cert_file and private key key_file."
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "protocol": {
+                "enum": [
+                  "udp",
+                  "tcp"
+                ]
+              }
+            },
+            "required": [
+              "protocol"
+            ]
+          },
+          "then": {
+            "properties": {
+              "tls": {
+                "type": "null"
+              }
+            },
+            "description": "UDP/TCP listener 不支持配置 TLS。\n\nEnglish: UDP/TCP listeners do not accept TLS settings."
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "protocol": {
+                "enum": [
+                  "doh"
+                ]
+              },
+              "tls": {
+                "type": "object",
+                "required": [
+                  "alpn_protocols"
+                ],
+                "properties": {
+                  "alpn_protocols": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^h3(?:-.*)?$"
+                    }
+                  }
+                }
+              }
+            },
+            "required": [
+              "protocol",
+              "tls"
+            ]
+          },
+          "then": {
+            "properties": {
+              "tls": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/ListenerTLSConfig"
+                  },
+                  {
+                    "properties": {
+                      "min_version": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "1.3"
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "ALPN 列表固定为 h3 的 DoH listener 必须使用 TLS 1.3。请省略该字段或设置为 1.3。\n\nEnglish: DoH listeners with an exclusively h3 ALPN list require TLS 1.3. Omit this field or set it to 1.3."
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "description": "tls.alpn_protocols 只包含 h3 token 的 DoH listener，listener.tls.min_version 只允许 TLS 1.3。\n\nEnglish: For DoH listeners whose tls.alpn_protocols contains only h3 tokens, listener.tls.min_version allows only TLS 1.3."
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "protocol": {
+                "enum": [
+                  "doq"
+                ]
+              }
+            },
+            "required": [
+              "protocol"
+            ]
+          },
+          "then": {
+            "properties": {
+              "tls": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/ListenerTLSConfig"
+                  },
+                  {
+                    "properties": {
+                      "min_version": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "1.3"
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "DoQ listener 基于 QUIC，因此固定使用 TLS 1.3。请省略该字段或设置为 1.3。\n\nEnglish: DoQ listeners use QUIC and therefore TLS 1.3. Omit this field or set it to 1.3."
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "description": "DoQ listener 使用 QUIC，因此 listener.tls.min_version 只允许 TLS 1.3。\n\nEnglish: DoQ listeners use QUIC, so listener.tls.min_version allows only TLS 1.3."
+          }
+        }
+      ]
+    },
+    "ListenerTLSConfig": {
+      "type": "object",
+      "description": "Listener TLS 配置。仅支持服务端证书、私钥、最低 TLS 版本和可选 ALPN。min_version 控制接受的 TLS 下限；alpn_protocols 控制协议协商，并在 DoH listener 中决定启动哪些 runtime。服务端仅通过无状态 session tickets 恢复会话，不保留 session-ID 历史缓存；未使用 tickets 的客户端仍可完整握手。\n\nEnglish: Listener TLS settings: server certificate, private key, minimum TLS version and optional ALPN only. min_version controls the accepted TLS minimum; alpn_protocols controls negotiation and selects DoH listener runtimes. Servers resume sessions through stateless tickets without retaining a session-ID history cache; clients without tickets can still complete full handshakes.",
+      "properties": {
+        "cert_file": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "服务端证书文件路径（PEM 格式）。\n\nEnglish: Server certificate file path in PEM format."
+        },
+        "key_file": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "服务端私钥文件路径（PEM 格式）。\n\nEnglish: Server private key file path in PEM format."
+        },
+        "min_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "1.2",
+                "1.3"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "该 listener 接受的最低 TLS 版本。DoT 和 stream DoH 默认使用 TLS 1.2；DoH/3 和 DoQ 使用 TLS 1.3。\n\nEnglish: Minimum TLS version accepted by this listener. DoT and stream DoH default to TLS 1.2; DoH/3 and DoQ use TLS 1.3."
+        },
+        "alpn_protocols": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+              },
+              "minItems": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Listener 对外声明的 ALPN 协议。protocol=doh 时也决定启动 stream DoH、DoH/3 或二者；省略时 DoH listener 默认启用 h2 + http/1.1。\n\nEnglish: ALPN protocols advertised by the listener. For protocol=doh, also enables stream DoH, DoH/3 or both. Defaults to h2 + http/1.1 for DoH listeners."
+        }
+      },
+      "additionalProperties": false
+    },
+    "TLSConfig": {
+      "type": "object",
+      "description": "加密上游协议（DoT/DoH/DoH3/DoQ）的 TLS/SSL 配置。min_version 控制出站握手的 TLS 下限；alpn_protocols 控制 ALPN 声明和 DoH HTTP 版本偏好。省略时会生成安全默认配置（启用证书校验，TLS 1.2+，DoH 默认优先 h2 并可回退到 http/1.1）。\n\nEnglish: TLS/SSL settings for encrypted upstream protocols (DoT/DoH/DoH3/DoQ). min_version controls the outbound TLS minimum; alpn_protocols controls ALPN advertisement and DoH HTTP version preference. Secure defaults enable certificate verification and TLS 1.2+, preferring h2 with possible fallback to http/1.1 for DoH.",
+      "properties": {
+        "server_name": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "服务器身份与 DNS SNI 名称；未配置时按上游 address 校验证书中的 IP。加密上游的 address 仅接受 IP，建议显式填写证书对应的域名。\n\nEnglish: Server identity and DNS SNI name. If omitted, verifies the upstream address as a certificate IP identity. Encrypted upstream addresses accept only IP literals; explicitly setting the certificate's domain name is recommended."
+        },
+        "ca_file": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "用于证书校验的 CA 证书文件路径（PEM 格式）。\n\nEnglish: CA certificate file path in PEM format for certificate verification."
+        },
+        "ca_path": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "CA 证书目录路径。\n\nEnglish: CA certificate directory path."
+        },
+        "cert_file": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "mTLS 客户端证书文件路径（PEM 格式），必须与 key_file 同时配置。\n\nEnglish: mTLS client certificate file path in PEM format; requires key_file."
+        },
+        "key_file": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "mTLS 客户端私钥文件路径（PEM 格式），必须与 cert_file 同时配置。\n\nEnglish: mTLS client private key file path in PEM format; requires cert_file."
+        },
+        "insecure_skip_verify": {
+          "type": "boolean",
+          "default": false,
+          "description": "跳过证书校验（危险，仅建议测试使用）。默认 false，即启用证书校验。\n\nEnglish: Skip certificate verification (unsafe; testing only). Default false enables verification."
+        },
+        "min_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "1.0",
+                "1.1",
+                "1.2",
+                "1.3"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "上游连接使用的最低 TLS 版本。通用取值为 1.0/1.1/1.2/1.3；DoQ 总是要求 TLS 1.3，protocol=doh 且 ALPN 固定为 h3 时也要求 TLS 1.3。\n\nEnglish: Minimum upstream TLS version: 1.0/1.1/1.2/1.3. DoQ always requires TLS 1.3, as does protocol=doh with an exclusively h3 ALPN list."
+        },
+        "alpn_protocols": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+              },
+              "minItems": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "向上游声明的 ALPN 协议。protocol=doh 时表示 HTTP 版本偏好顺序；省略时 WizDNS 默认优先 h2，并可回退到 http/1.1。\n\nEnglish: ALPN protocols advertised to the upstream. For protocol=doh, specifies HTTP version preference order. Defaults to preferring h2 with possible fallback to http/1.1."
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "cert_file"
+            ],
+            "properties": {
+              "cert_file": {
+                "type": "string"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "key_file"
+            ],
+            "properties": {
+              "key_file": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "key_file"
+            ],
+            "properties": {
+              "key_file": {
+                "type": "string"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "cert_file"
+            ],
+            "properties": {
+              "cert_file": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Upstream": {
+      "type": "object",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "server": {
+              "$ref": "#/$defs/UpstreamServer"
+            }
+          },
+          "required": [
+            "server"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "group": {
+              "$ref": "#/$defs/UpstreamGroup"
+            }
+          },
+          "required": [
+            "group"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "UpstreamServer": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "protocol": {
+          "$ref": "#/$defs/UpstreamProtocolName"
+        },
+        "address": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "ipv4"
+            },
+            {
+              "type": "string",
+              "format": "ipv6"
+            }
+          ],
+          "description": "上游 server 地址，必须是 IPv4/IPv6 字面量。\n\nEnglish: Upstream server address as an IPv4/IPv6 literal."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TLSConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "加密协议（DoT/DoH/DoH3/DoQ）的 TLS 配置。省略时自动生成安全默认值；DoQ 总是使用 TLS 1.3。\n\nEnglish: TLS settings for DoT/DoH/DoH3/DoQ. Secure defaults are generated if omitted; DoQ always uses TLS 1.3."
+        },
+        "proxy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProxyConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "上游 SOCKS5 代理配置。支持无认证和用户名/密码认证。\n\nEnglish: Upstream SOCKS5 proxy settings. Supports no authentication or username/password authentication."
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "上游查询超时（毫秒）。省略则使用默认值（当前为 3000ms）。\n\nEnglish: Upstream query timeout in milliseconds. Defaults to 3000ms if omitted."
+        },
+        "query_concurrency": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4096
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": 64,
+          "description": "单个 upstream server 的查询预算基数。\n\nEnglish: Query budget base for one upstream server."
+        }
+      },
+      "required": [
+        "name",
+        "protocol",
+        "address",
+        "port"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "protocol": {
+                "enum": [
+                  "doq"
+                ]
+              }
+            },
+            "required": [
+              "protocol"
+            ]
+          },
+          "then": {
+            "properties": {
+              "tls": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "allOf": [
+                      {
+                        "$ref": "#/$defs/TLSConfig"
+                      },
+                      {
+                        "properties": {
+                          "min_version": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "enum": [
+                                  "1.3"
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "DoQ 上游基于 QUIC，因此固定使用 TLS 1.3。请省略该字段或设置为 1.3。\n\nEnglish: DoQ upstreams use QUIC and therefore TLS 1.3. Omit this field or set it to 1.3."
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            "description": "DoQ 上游使用 QUIC，因此 server.tls.min_version 只允许 TLS 1.3。\n\nEnglish: DoQ upstreams use QUIC, so server.tls.min_version allows only TLS 1.3."
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "protocol": {
+                "enum": [
+                  "doh"
+                ]
+              },
+              "tls": {
+                "type": "object",
+                "required": [
+                  "alpn_protocols"
+                ],
+                "properties": {
+                  "alpn_protocols": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^h3(?:-.*)?$"
+                    }
+                  }
+                }
+              }
+            },
+            "required": [
+              "protocol",
+              "tls"
+            ]
+          },
+          "then": {
+            "properties": {
+              "tls": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/TLSConfig"
+                  },
+                  {
+                    "properties": {
+                      "min_version": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "1.3"
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "ALPN 列表固定为 h3 的 DoH 上游必须使用 TLS 1.3。请省略该字段或设置为 1.3。\n\nEnglish: DoH upstreams with an exclusively h3 ALPN list require TLS 1.3. Omit this field or set it to 1.3."
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "description": "tls.alpn_protocols 只包含 h3 token 的 DoH 上游，server.tls.min_version 只允许 TLS 1.3。\n\nEnglish: For DoH upstreams whose tls.alpn_protocols contains only h3 tokens, server.tls.min_version allows only TLS 1.3."
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "protocol": {
+                "enum": [
+                  "udp",
+                  "tcp"
+                ]
+              }
+            },
+            "required": [
+              "protocol"
+            ]
+          },
+          "then": {
+            "properties": {
+              "tls": {
+                "type": "null"
+              }
+            },
+            "description": "UDP/TCP 上游不支持配置 TLS。\n\nEnglish: UDP/TCP upstreams do not accept TLS settings."
+          }
+        }
+      ]
+    },
+    "ProxyConfig": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string",
+          "minLength": 1,
+          "description": "SOCKS5 代理地址（支持 IPv4/IPv6 或域名）。\n\nEnglish: SOCKS5 proxy address: IPv4/IPv6 or hostname."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "username": {
+          "description": "SOCKS5 凭据，与另一认证字段成对配置；UTF-8 编码后必须为 1 到 255 字节。\n\nEnglish: SOCKS5 credential, required together with the other authentication field. Must encode to 1–255 UTF-8 bytes.",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "password": {
+          "description": "SOCKS5 凭据，与另一认证字段成对配置；UTF-8 编码后必须为 1 到 255 字节。\n\nEnglish: SOCKS5 credential, required together with the other authentication field. Must encode to 1–255 UTF-8 bytes.",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "address",
+        "port"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "username"
+            ]
+          },
+          "then": {
+            "properties": {
+              "password": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "password"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "password": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "password"
+            ]
+          },
+          "then": {
+            "properties": {
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "username"
+            ]
+          }
+        }
+      ]
+    },
+    "UpstreamGroup": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 2,
+          "uniqueItems": true,
+          "description": "组成员列表，至少 2 个且不能重复。这里只允许填写 upstream.server 的名称，不允许引用其它 group。\n\nEnglish: At least 2 distinct group members. Only upstream.server names are allowed; other groups cannot be referenced."
+        },
+        "strategy": {
+          "type": "string",
+          "enum": [
+            "failover",
+            "round_robin",
+            "race",
+            "random",
+            "qname_hash",
+            "adaptive_score",
+            "least_inflight"
+          ],
+          "description": "上游组负载均衡策略：failover/round_robin/race/random/qname_hash/adaptive_score/least_inflight。race 向成员并发提交，取首个成功响应并取消其余请求；每个子请求独立取得目标 server 的 query_concurrency 名额，不从成员容量派生额外扇出限制。\n\nEnglish: Upstream group scheduling strategy: failover/round_robin/race/random/qname_hash/adaptive_score/least_inflight. Race submits to members concurrently, uses the first successful response, and cancels remaining requests. Each child acquires its target server query_concurrency slot independently; member capacity does not derive another fanout limit."
+        }
+      },
+      "required": [
+        "name",
+        "members",
+        "strategy"
+      ],
+      "additionalProperties": false,
+      "description": "上游组配置。members 只能引用 upstream.server 名称；group 内不允许再嵌套 group。\n\nEnglish: Upstream group settings. Members may reference only upstream.server names; nested groups are forbidden."
+    },
+    "Rule": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequestRule"
+          },
+          "minItems": 1
+        },
+        "response": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ResponseRule"
+              },
+              "minItems": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "RequestRule": {
+      "type": "object",
+      "properties": {
+        "match": {
+          "$ref": "#/$defs/MatchRequest"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ActionRequest"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "match",
+        "actions"
+      ],
+      "additionalProperties": false
+    },
+    "ResponseRule": {
+      "type": "object",
+      "properties": {
+        "match": {
+          "$ref": "#/$defs/MatchResponse"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ActionResponse"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "match",
+        "actions"
+      ],
+      "additionalProperties": false
+    },
+    "ActionRequest": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "additionalProperties": false,
+      "description": "请求阶段 actions（与源码一致）：对象必须且只能包含一个字段：forward/reply/reject/modify/continue。\n\nEnglish: Request-phase actions. Each object must contain exactly one of forward/reply/reject/modify/continue, matching runtime behavior.",
+      "properties": {
+        "forward": {
+          "$ref": "#/$defs/ActionForward/properties/forward"
+        },
+        "reply": {
+          "$ref": "#/$defs/ActionReply/properties/reply"
+        },
+        "reject": {
+          "$ref": "#/$defs/ActionReject/properties/reject"
+        },
+        "modify": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ActionModify/properties/modify"
+            },
+            {
+              "not": {
+                "required": [
+                  "set"
+                ],
+                "properties": {
+                  "set": {
+                    "type": "object",
+                    "required": [
+                      "rdata"
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "continue": {
+          "$ref": "#/$defs/ActionContinue/properties/continue"
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "forward"
+          ]
+        },
+        {
+          "required": [
+            "reply"
+          ]
+        },
+        {
+          "required": [
+            "reject"
+          ]
+        },
+        {
+          "required": [
+            "modify"
+          ]
+        },
+        {
+          "required": [
+            "continue"
+          ]
+        }
+      ]
+    },
+    "ActionResponse": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "additionalProperties": false,
+      "description": "响应阶段 actions（与源码一致）：对象必须且只能包含一个字段：reply/reject/accept/modify/continue。\n\nEnglish: Response-phase actions. Each object must contain exactly one of reply/reject/accept/modify/continue, matching runtime behavior.",
+      "properties": {
+        "reply": {
+          "$ref": "#/$defs/ActionReply/properties/reply"
+        },
+        "reject": {
+          "$ref": "#/$defs/ActionReject/properties/reject"
+        },
+        "accept": {
+          "$ref": "#/$defs/ActionAccept/properties/accept"
+        },
+        "modify": {
+          "$ref": "#/$defs/ActionModify/properties/modify"
+        },
+        "continue": {
+          "$ref": "#/$defs/ActionContinue/properties/continue"
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "reply"
+          ]
+        },
+        {
+          "required": [
+            "reject"
+          ]
+        },
+        {
+          "required": [
+            "accept"
+          ]
+        },
+        {
+          "required": [
+            "modify"
+          ]
+        },
+        {
+          "required": [
+            "continue"
+          ]
+        }
+      ]
+    },
+    "ActionForward": {
+      "type": "object",
+      "properties": {
+        "forward": {
+          "type": "object",
+          "properties": {
+            "upstream": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "upstream"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "forward"
+      ],
+      "additionalProperties": false
+    },
+    "ActionReply": {
+      "type": "object",
+      "properties": {
+        "reply": {
+          "type": "object",
+          "properties": {
+            "rcode": {
+              "type": "string",
+              "description": "响应 RCODE（必填），例如 NOERROR/NXDOMAIN/REFUSED。\n\nEnglish: Required response RCODE, such as NOERROR/NXDOMAIN/REFUSED."
+            },
+            "resource": {
+              "type": "string",
+              "description": "可选：从 hosts/zone_file 资源构造响应。zone_file 输出支持 A、AAAA、CNAME、NS、PTR、TXT、MX、SOA、SRV；其他已解析类型仅用于资源匹配。与 answer/authority/additional 互斥。\n\nEnglish: Optional response construction from a hosts/zone_file resource. Zone output supports A, AAAA, CNAME, NS, PTR, TXT, MX, SOA and SRV; other parsed types are for matching only. Mutually exclusive with answer/authority/additional."
+            },
+            "answer": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ReplyRecord"
+              },
+              "description": "可选：显式构造 Answer section。RR 的 name 可省略；省略时默认继承当前 Question 的 qname。\n\nEnglish: Optional explicit Answer section. RR name defaults to the current Question's qname if omitted."
+            },
+            "authority": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ReplyRecord"
+              },
+              "description": "可选：显式构造 Authority section（例如 SOA/NS 等）。RR 的 name 可省略；省略时默认继承当前 Question 的 qname。\n\nEnglish: Optional explicit Authority section, such as SOA/NS records. RR name defaults to the current Question's qname if omitted."
+            },
+            "additional": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ReplyRecord"
+              },
+              "description": "可选：显式构造 Additional section。RR 的 name 可省略；省略时默认继承当前 Question 的 qname。\n\nEnglish: Optional explicit Additional section. RR name defaults to the current Question's qname if omitted."
+            },
+            "ttl": {
+              "$ref": "#/$defs/ReplyTtl",
+              "description": "可选：默认 TTL（当 RR 未显式指定 ttl 时使用）\n\nEnglish: Optional default TTL for RRs without an explicit ttl."
+            },
+            "flags": {
+              "$ref": "#/$defs/ReplyFlags",
+              "description": "可选：响应 flags（aa/ra/ad/cd）。未指定则使用默认值（仅继承请求 RD，其余为 0）。\n\nEnglish: Optional response flags (aa/ra/ad/cd). Defaults inherit only request RD; other flags are 0."
+            }
+          },
+          "required": [
+            "rcode"
+          ],
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": {
+                "required": [
+                  "resource"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "rcode": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^(?:[Nn][Oo][Ee][Rr][Rr][Oo][Rr]|[Nn][Oo][Dd][Aa][Tt][Aa]|0)$"
+                      },
+                      {
+                        "type": "integer",
+                        "const": 0
+                      }
+                    ]
+                  }
+                },
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "answer"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "authority"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "additional"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      },
+      "required": [
+        "reply"
+      ],
+      "additionalProperties": false
+    },
+    "ReplyTtl": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "TTL（秒），范围 0..2^32-1\n\nEnglish: TTL in seconds, range 0..2^32-1."
+    },
+    "ReplyFlags": {
+      "type": "object",
+      "properties": {
+        "aa": {
+          "type": "boolean",
+          "description": "Authoritative Answer（权威应答）标志\n\nEnglish: Authoritative Answer flag."
+        },
+        "ra": {
+          "type": "boolean",
+          "description": "Recursion Available（递归可用）标志\n\nEnglish: Recursion Available flag."
+        },
+        "ad": {
+          "type": "boolean",
+          "description": "Authentic Data（认证数据）标志\n\nEnglish: Authentic Data flag."
+        },
+        "cd": {
+          "type": "boolean",
+          "description": "Checking Disabled（关闭校验）标志\n\nEnglish: Checking Disabled flag."
+        }
+      },
+      "minProperties": 1,
+      "additionalProperties": false
+    },
+    "ReplyRecordType": {
+      "type": "string",
+      "enum": [
+        "A",
+        "AAAA",
+        "CNAME",
+        "NS",
+        "PTR",
+        "TXT",
+        "MX",
+        "SOA",
+        "SRV"
+      ],
+      "description": "reply.sections 支持的 RR 类型白名单\n\nEnglish: Allowed RR types in reply sections."
+    },
+    "ReplyRecord": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "RR 名称（可选；省略时默认继承当前 Question 的 qname。建议显式值使用绝对域名并以 '.' 结尾，例如 example.com.）\n\nEnglish: Optional RR name, defaulting to the current Question's qname. Explicit values should preferably be absolute names ending in '.', such as example.com."
+        },
+        "type": {
+          "$ref": "#/$defs/ReplyRecordType"
+        },
+        "ttl": {
+          "$ref": "#/$defs/ReplyTtl"
+        },
+        "data": {
+          "description": "RR 数据（不同 type 结构不同）\n\nEnglish: RR data; structure depends on type."
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "A"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "type": "string",
+                "description": "IPv4 字符串\n\nEnglish: IPv4 address string."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "AAAA"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "type": "string",
+                "description": "IPv6 字符串\n\nEnglish: IPv6 address string."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "enum": [
+                  "CNAME",
+                  "NS",
+                  "PTR"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "type": "string",
+                "description": "域名字符串\n\nEnglish: Domain name string."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "TXT"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "MX"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "type": "object",
+                "properties": {
+                  "priority": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535
+                  },
+                  "exchange": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "priority",
+                  "exchange"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "SOA"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "type": "object",
+                "properties": {
+                  "mname": {
+                    "type": "string"
+                  },
+                  "rname": {
+                    "type": "string"
+                  },
+                  "serial": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4294967295
+                  },
+                  "refresh": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4294967295
+                  },
+                  "retry": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4294967295
+                  },
+                  "expire": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4294967295
+                  },
+                  "minimum": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4294967295
+                  }
+                },
+                "required": [
+                  "mname",
+                  "rname",
+                  "serial",
+                  "refresh",
+                  "retry",
+                  "expire",
+                  "minimum"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "SRV"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "type": "object",
+                "properties": {
+                  "priority": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535
+                  },
+                  "weight": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535
+                  },
+                  "target": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "priority",
+                  "weight",
+                  "port",
+                  "target"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ActionReject": {
+      "type": "object",
+      "properties": {
+        "reject": {
+          "type": "object",
+          "properties": {
+            "rcode": {
+              "type": "string",
+              "description": "使用指定 RCODE 拒绝请求/响应（例如 REFUSED、NXDOMAIN）。与 drop 互斥。\n\nEnglish: Reject a request/response with the specified RCODE, such as REFUSED or NXDOMAIN. Mutually exclusive with drop."
+            },
+            "drop": {
+              "type": "boolean",
+              "const": true,
+              "description": "静默丢弃请求/响应。该字段出现时必须为 true，并且与 rcode 互斥。\n\nEnglish: Silently drop the request/response. If present, must be true and is mutually exclusive with rcode."
+            }
+          },
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "required": [
+                    "rcode"
+                  ]
+                },
+                {
+                  "required": [
+                    "drop"
+                  ]
+                }
+              ]
+            },
+            {
+              "not": {
+                "required": [
+                  "rcode",
+                  "drop"
+                ]
+              }
+            }
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "reject"
+      ],
+      "additionalProperties": false
+    },
+    "ActionAccept": {
+      "type": "object",
+      "properties": {
+        "accept": {
+          "description": "接受响应。\n\nEnglish: Accept the response.",
+          "type": "object",
+          "maxProperties": 0,
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "accept"
+      ],
+      "additionalProperties": false
+    },
+    "ActionModify": {
+      "type": "object",
+      "properties": {
+        "modify": {
+          "type": "object",
+          "description": "修改动作按意图分组：set 表示赋值，remove 表示按路径删除。\n\nEnglish: Modifications grouped by intent: set assigns values; remove deletes by path.",
+          "properties": {
+            "set": {
+              "$ref": "#/$defs/ModifySet"
+            },
+            "remove": {
+              "$ref": "#/$defs/ModifyRemove"
+            }
+          },
+          "anyOf": [
+            {
+              "required": [
+                "set"
+              ]
+            },
+            {
+              "required": [
+                "remove"
+              ]
+            }
+          ],
+          "allOf": [
+            {
+              "not": {
+                "type": "object",
+                "required": [
+                  "set",
+                  "remove"
+                ],
+                "properties": {
+                  "set": {
+                    "type": "object",
+                    "required": [
+                      "edns"
+                    ],
+                    "properties": {
+                      "edns": {
+                        "type": "object",
+                        "required": [
+                          "ecs"
+                        ]
+                      }
+                    }
+                  },
+                  "remove": {
+                    "type": "array",
+                    "contains": {
+                      "const": "edns.ecs"
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "modify"
+      ],
+      "additionalProperties": false
+    },
+    "ModifySet": {
+      "type": "object",
+      "properties": {
+        "edns": {
+          "$ref": "#/$defs/ModifySetEdns"
+        },
+        "rdata": {
+          "$ref": "#/$defs/ModifySetRdata"
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "edns"
+          ]
+        },
+        {
+          "required": [
+            "rdata"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "ModifySetEdns": {
+      "type": "object",
+      "properties": {
+        "ecs": {
+          "type": "string",
+          "description": "CIDR 字符串，例如 1.2.3.0/24 或 2001:db8::/48\n\nEnglish: CIDR string, such as 1.2.3.0/24 or 2001:db8::/48."
+        }
+      },
+      "required": [
+        "ecs"
+      ],
+      "additionalProperties": false
+    },
+    "ModifySetRdata": {
+      "type": "object",
+      "properties": {
+        "addr": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 2,
+          "description": "仅用于响应阶段。可分别提供一个 IPv4 和一个 IPv6 地址；每个地址族最多一个。\n\nEnglish: Response phase only. May provide one IPv4 and one IPv6 address; at most one per address family."
+        },
+        "ttl": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "addr"
+          ]
+        },
+        {
+          "required": [
+            "ttl"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "ModifyRemove": {
+      "description": "允许删除的路径白名单。当前仅支持 edns.ecs。\n\nEnglish: Allowed removal paths; currently only edns.ecs.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ModifyRemovePath"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "ModifyRemovePath": {
+      "type": "string",
+      "enum": [
+        "edns.ecs"
+      ]
+    },
+    "ActionContinue": {
+      "type": "object",
+      "properties": {
+        "continue": {
+          "description": "跳过当前规则，继续匹配下一条规则。\n\nEnglish: Leave the current rule and continue matching at the next rule.",
+          "type": "object",
+          "properties": {
+            "mark": {
+              "type": "string",
+              "minLength": 1,
+              "description": "continue 后用于后续请求阶段匹配的标记。\n\nEnglish: Mark added by continue for matching in later request phases."
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "continue"
+      ],
+      "additionalProperties": false
+    },
+    "MatchRequest": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "oneOf": [
+        {
+          "$ref": "#/$defs/MatchRequestAnd"
+        },
+        {
+          "$ref": "#/$defs/MatchRequestOr"
+        },
+        {
+          "$ref": "#/$defs/MatchRequestNot"
+        },
+        {
+          "$ref": "#/$defs/MatchRequestMark"
+        },
+        {
+          "$ref": "#/$defs/MatchRcode"
+        },
+        {
+          "$ref": "#/$defs/MatchRequestFlags"
+        },
+        {
+          "$ref": "#/$defs/MatchListener"
+        },
+        {
+          "$ref": "#/$defs/MatchQname"
+        },
+        {
+          "$ref": "#/$defs/MatchQtype"
+        },
+        {
+          "$ref": "#/$defs/MatchSourceAddr"
+        },
+        {
+          "$ref": "#/$defs/MatchRequestExists"
+        },
+        {
+          "$ref": "#/$defs/MatchEdns"
+        },
+        {
+          "$ref": "#/$defs/MatchTimeRange"
+        }
+      ]
+    },
+    "MatchRequestMark": {
+      "type": "object",
+      "properties": {
+        "mark": {
+          "type": "string",
+          "minLength": 1,
+          "description": "匹配前序 continue 动作设置的标记（单个 mark 字符串）。\n\nEnglish: Match a mark set by an earlier continue action, as one mark string."
+        }
+      },
+      "required": [
+        "mark"
+      ],
+      "additionalProperties": false
+    },
+    "MatchResponse": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "oneOf": [
+        {
+          "$ref": "#/$defs/MatchResponseAnd"
+        },
+        {
+          "$ref": "#/$defs/MatchResponseOr"
+        },
+        {
+          "$ref": "#/$defs/MatchResponseNot"
+        },
+        {
+          "$ref": "#/$defs/MatchRcode"
+        },
+        {
+          "$ref": "#/$defs/MatchFlags"
+        },
+        {
+          "$ref": "#/$defs/MatchResponseExists"
+        },
+        {
+          "$ref": "#/$defs/MatchAnswer"
+        },
+        {
+          "$ref": "#/$defs/MatchAuthority"
+        },
+        {
+          "$ref": "#/$defs/MatchAdditional"
+        }
+      ]
+    },
+    "MatchRequestAnd": {
+      "type": "object",
+      "properties": {
+        "and": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MatchRequest"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "and"
+      ],
+      "additionalProperties": false
+    },
+    "MatchRequestOr": {
+      "type": "object",
+      "properties": {
+        "or": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MatchRequest"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "or"
+      ],
+      "additionalProperties": false
+    },
+    "MatchRequestNot": {
+      "type": "object",
+      "properties": {
+        "not": {
+          "$ref": "#/$defs/MatchRequest"
+        }
+      },
+      "required": [
+        "not"
+      ],
+      "additionalProperties": false
+    },
+    "MatchResponseAnd": {
+      "type": "object",
+      "properties": {
+        "and": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MatchResponse"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "and"
+      ],
+      "additionalProperties": false
+    },
+    "MatchResponseOr": {
+      "type": "object",
+      "properties": {
+        "or": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MatchResponse"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "or"
+      ],
+      "additionalProperties": false
+    },
+    "MatchResponseNot": {
+      "type": "object",
+      "properties": {
+        "not": {
+          "$ref": "#/$defs/MatchResponse"
+        }
+      },
+      "required": [
+        "not"
+      ],
+      "additionalProperties": false
+    },
+    "MatchListener": {
+      "type": "object",
+      "properties": {
+        "listener": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "listener"
+      ],
+      "additionalProperties": false
+    },
+    "MatchQname": {
+      "type": "object",
+      "properties": {
+        "qname": {
+          "type": "object",
+          "properties": {
+            "full": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "description": "完全匹配域名列表\n\nEnglish: Exact domain name list."
+            },
+            "keyword": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "description": "域名包含关键词列表\n\nEnglish: Domain substring list."
+            },
+            "suffix": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "description": "域名后缀匹配列表。支持两种格式：(1) 以 . 开头（如 .home）自动匹配所有子域名；(2) 不以 . 开头（如 com）需要域名边界检查（匹配 example.com 但不匹配 examplecom）\n\nEnglish: Domain suffix list. A leading dot, such as .home, matches subdomains directly. Without a leading dot, such as com, a domain boundary is required: matches example.com but not examplecom."
+            },
+            "prefix": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "description": "域名前缀匹配列表\n\nEnglish: Domain prefix list."
+            },
+            "regex": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "description": "PCRE2 正则表达式列表\n\nEnglish: PCRE2 regular expression list."
+            },
+            "resource": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "description": "可选：资源名称列表，用于从资源中匹配域名（多个资源之间是 OR 关系）\n\nEnglish: Optional resource names for domain matching, with OR across resources."
+            }
+          },
+          "additionalProperties": false,
+          "minProperties": 1,
+          "description": "QNAME (查询域名) 匹配条件，子类型之间为 OR 关系\n\nEnglish: Query name (QNAME) conditions, with OR across matcher types."
+        }
+      },
+      "required": [
+        "qname"
+      ],
+      "additionalProperties": false
+    },
+    "MatchTimeRange": {
+      "type": "object",
+      "properties": {
+        "time_range": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TimeRange"
+          },
+          "minItems": 1,
+          "description": "时间范围匹配条件，支持指定时区、星期几等\n\nEnglish: Time range conditions, supporting timezones, weekdays and other constraints."
+        }
+      },
+      "required": [
+        "time_range"
+      ],
+      "additionalProperties": false
+    },
+    "TimeRange": {
+      "type": "object",
+      "properties": {
+        "start_time": {
+          "type": "string",
+          "pattern": "^([0-1][0-9]|2[0-3]):[0-5][0-9]$",
+          "description": "开始时间，格式为 HH:MM (24小时制)，例如：09:00\n\nEnglish: Start time in 24-hour HH:MM format, such as 09:00."
+        },
+        "end_time": {
+          "type": "string",
+          "pattern": "^([0-1][0-9]|2[0-3]):[0-5][0-9]$",
+          "description": "结束时间，格式为 HH:MM (24小时制)，例如：17:30。可以小于 start_time 表示跨午夜\n\nEnglish: End time in 24-hour HH:MM format, such as 17:30. May precede start_time to span midnight."
+        },
+        "weekdays": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 7,
+            "description": "星期几，1=周一, 2=周二, ..., 7=周日\n\nEnglish: Weekday: 1=Monday, 2=Tuesday, ..., 7=Sunday."
+          },
+          "minItems": 1,
+          "maxItems": 7,
+          "uniqueItems": true,
+          "description": "可选：限制匹配的星期几。1=周一, 7=周日\n\nEnglish: Optional weekday restrictions: 1=Monday, 7=Sunday."
+        },
+        "date_range": {
+          "type": "object",
+          "properties": {
+            "start_date": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "开始日期，格式为 YYYY-MM-DD\n\nEnglish: Start date in YYYY-MM-DD format."
+            },
+            "end_date": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "结束日期，格式为 YYYY-MM-DD\n\nEnglish: End date in YYYY-MM-DD format."
+            }
+          },
+          "required": [
+            "start_date",
+            "end_date"
+          ],
+          "additionalProperties": false,
+          "description": "可选：日期范围，start_date 和 end_date 必须同时存在\n\nEnglish: Optional date range; start_date and end_date must both be present."
+        },
+        "timezone": {
+          "type": "string",
+          "description": "可选：时区。Linux/macOS 支持 IANA(如 'Asia/Shanghai') 或 'UTC+08:00'；Windows 仅支持 'UTC+08:00'（含 'UTC'/'GMT'）。默认使用系统本地时区；显式 IANA 时区在配置加载时读取，文件不可用时加载失败\n\nEnglish: Optional timezone. Linux/macOS support IANA names such as 'Asia/Shanghai' or fixed offsets such as 'UTC+08:00'; Windows supports fixed offsets and 'UTC'/'GMT' only. Defaults to the system local timezone. Explicit IANA zones are read during configuration loading; unavailable files fail loading."
+        }
+      },
+      "required": [
+        "start_time",
+        "end_time"
+      ],
+      "additionalProperties": false
+    },
+    "MatchSourceAddr": {
+      "type": "object",
+      "properties": {
+        "source_addr": {
+          "$ref": "#/$defs/AddrMatcher"
+        }
+      },
+      "required": [
+        "source_addr"
+      ],
+      "additionalProperties": false
+    },
+    "MatchRequestExists": {
+      "type": "object",
+      "properties": {
+        "exists": {
+          "type": "object",
+          "properties": {
+            "edns": {
+              "anyOf": [
+                {
+                  "type": "boolean",
+                  "description": "检测 EDNS 是否存在\n\nEnglish: Check whether EDNS is present."
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "ecs": {
+                      "type": "boolean",
+                      "description": "ECS 选项是否存在\n\nEnglish: Whether the ECS option is present."
+                    },
+                    "cookie": {
+                      "type": "boolean",
+                      "description": "DNS Cookie 选项是否存在\n\nEnglish: Whether the DNS Cookie option is present."
+                    },
+                    "padding": {
+                      "type": "boolean",
+                      "description": "EDNS Padding 选项是否存在\n\nEnglish: Whether the EDNS Padding option is present."
+                    }
+                  },
+                  "additionalProperties": false,
+                  "minProperties": 1,
+                  "description": "EDNS 子字段存在性匹配\n\nEnglish: EDNS subfield presence matching."
+                }
+              ]
+            },
+            "mark": {
+              "type": "boolean",
+              "description": "是否存在任意 continue 标记\n\nEnglish: Whether any continue mark exists."
+            }
+          },
+          "minProperties": 1,
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "exists"
+      ],
+      "additionalProperties": false
+    },
+    "MatchResponseExists": {
+      "type": "object",
+      "properties": {
+        "exists": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "boolean",
+              "description": "Answer section 是否存在（记录数 > 0）\n\nEnglish: Whether the Answer section contains records (count > 0)."
+            },
+            "authority": {
+              "type": "boolean",
+              "description": "Authority section 是否存在（记录数 > 0）\n\nEnglish: Whether the Authority section contains records (count > 0)."
+            },
+            "additional": {
+              "type": "boolean",
+              "description": "Additional section 是否存在（记录数 > 0）\n\nEnglish: Whether the Additional section contains records (count > 0)."
+            },
+            "edns": {
+              "anyOf": [
+                {
+                  "type": "boolean",
+                  "description": "检测响应 EDNS 是否存在\n\nEnglish: Check whether response EDNS is present."
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "ecs": {
+                      "type": "boolean",
+                      "description": "响应 ECS 选项是否存在\n\nEnglish: Whether the response ECS option is present."
+                    },
+                    "cookie": {
+                      "type": "boolean",
+                      "description": "响应 DNS Cookie 选项是否存在\n\nEnglish: Whether the response DNS Cookie option is present."
+                    },
+                    "padding": {
+                      "type": "boolean",
+                      "description": "响应 EDNS Padding 选项是否存在\n\nEnglish: Whether the response EDNS Padding option is present."
+                    }
+                  },
+                  "additionalProperties": false,
+                  "minProperties": 1,
+                  "description": "响应 EDNS 子字段存在性匹配\n\nEnglish: Response EDNS subfield presence matching."
+                }
+              ]
+            }
+          },
+          "minProperties": 1,
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "exists"
+      ],
+      "additionalProperties": false
+    },
+    "MatchEdns": {
+      "type": "object",
+      "properties": {
+        "edns": {
+          "type": "object",
+          "properties": {
+            "dnssec_ok": {
+              "type": "boolean",
+              "description": "DO 标志值匹配\n\nEnglish: Match the DO flag value."
+            }
+          },
+          "required": [
+            "dnssec_ok"
+          ],
+          "additionalProperties": false,
+          "description": "EDNS 值匹配条件（存在性请改用 exists.edns）\n\nEnglish: EDNS value conditions; use exists.edns for presence checks."
+        }
+      },
+      "required": [
+        "edns"
+      ],
+      "additionalProperties": false
+    },
+    "DnsQueryTypeName": {
+      "description": "DNS QTYPE 名称。运行时匹配不区分大小写；未列出的类型使用 TYPE<number>（如 TYPE65400）。\n\nEnglish: DNS QTYPE name. Runtime matching is case-insensitive. Use TYPE<number>, such as TYPE65400, for unlisted types.",
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "A",
+            "NS",
+            "MD",
+            "MF",
+            "CNAME",
+            "SOA",
+            "MB",
+            "MG",
+            "MR",
+            "NULL",
+            "WKS",
+            "PTR",
+            "HINFO",
+            "MINFO",
+            "MX",
+            "TXT",
+            "RP",
+            "AFSDB",
+            "X25",
+            "ISDN",
+            "RT",
+            "NSAP",
+            "NSAP_PTR",
+            "NSAP-PTR",
+            "SIG",
+            "KEY",
+            "PX",
+            "GPOS",
+            "AAAA",
+            "LOC",
+            "NXT",
+            "EID",
+            "NIMLOC",
+            "SRV",
+            "ATMA",
+            "NAPTR",
+            "KX",
+            "CERT",
+            "A6",
+            "DNAME",
+            "SINK",
+            "OPT",
+            "APL",
+            "DS",
+            "SSHFP",
+            "IPSECKEY",
+            "RRSIG",
+            "NSEC",
+            "DNSKEY",
+            "DHCID",
+            "NSEC3",
+            "NSEC3PARAM",
+            "TLSA",
+            "SMIMEA",
+            "HIP",
+            "NINFO",
+            "RKEY",
+            "TALINK",
+            "CDS",
+            "CDNSKEY",
+            "OPENPGPKEY",
+            "CSYNC",
+            "ZONEMD",
+            "SVCB",
+            "HTTPS",
+            "SPF",
+            "UINFO",
+            "UID",
+            "GID",
+            "UNSPEC",
+            "NID",
+            "L32",
+            "L64",
+            "LP",
+            "EUI48",
+            "EUI64",
+            "TKEY",
+            "TSIG",
+            "IXFR",
+            "AXFR",
+            "MAILB",
+            "MAILA",
+            "ANY",
+            "*",
+            "URI",
+            "CAA",
+            "AVC",
+            "DOA",
+            "AMTRELAY",
+            "TA",
+            "DLV"
+          ]
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "MatchQtype": {
+      "type": "object",
+      "properties": {
+        "qtype": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DnsQueryTypeName"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "qtype"
+      ],
+      "additionalProperties": false
+    },
+    "MatchRcode": {
+      "type": "object",
+      "properties": {
+        "rcode": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "RCODE 名称或 0..15 数字字符串，如 NOERROR、NXDOMAIN、RESERVED12、\"3\"；NODATA 仅用于响应匹配\n\nEnglish: RCODE name or numeric string from 0 to 15, such as NOERROR, NXDOMAIN, RESERVED12 or \"3\". NODATA is response-matching only."
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "rcode"
+      ],
+      "additionalProperties": false
+    },
+    "MatchFlags": {
+      "type": "object",
+      "properties": {
+        "flags": {
+          "type": "object",
+          "properties": {
+            "tc": {
+              "type": "boolean",
+              "description": "Truncated 标志\n\nEnglish: Truncated flag."
+            },
+            "ra": {
+              "type": "boolean",
+              "description": "Recursion Available 标志\n\nEnglish: Recursion Available flag."
+            },
+            "ad": {
+              "type": "boolean",
+              "description": "Authentic Data 标志\n\nEnglish: Authentic Data flag."
+            },
+            "cd": {
+              "type": "boolean",
+              "description": "Checking Disabled 标志\n\nEnglish: Checking Disabled flag."
+            }
+          },
+          "additionalProperties": false,
+          "minProperties": 1
+        }
+      },
+      "required": [
+        "flags"
+      ],
+      "additionalProperties": false
+    },
+    "MatchRequestFlags": {
+      "type": "object",
+      "properties": {
+        "flags": {
+          "type": "object",
+          "properties": {
+            "tc": {
+              "type": "boolean",
+              "description": "Truncated 标志\n\nEnglish: Truncated flag."
+            },
+            "rd": {
+              "type": "boolean",
+              "description": "Recursion Desired 标志\n\nEnglish: Recursion Desired flag."
+            },
+            "ad": {
+              "type": "boolean",
+              "description": "Authentic Data 标志\n\nEnglish: Authentic Data flag."
+            },
+            "cd": {
+              "type": "boolean",
+              "description": "Checking Disabled 标志\n\nEnglish: Checking Disabled flag."
+            }
+          },
+          "additionalProperties": false,
+          "minProperties": 1
+        }
+      },
+      "required": [
+        "flags"
+      ],
+      "additionalProperties": false
+    },
+    "AddrMatcher": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "addrs": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "description": "CIDR 格式，如 192.168.1.0/24, 2001:db8::/32，或单个 IP 如 8.8.8.8\n\nEnglish: CIDR such as 192.168.1.0/24 or 2001:db8::/32, or a single IP such as 8.8.8.8."
+              },
+              "minItems": 1,
+              "description": "IP 地址或 CIDR 列表\n\nEnglish: IP address or CIDR list."
+            },
+            "resource": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "description": "可选：资源名称列表，用于从资源中匹配 IP 地址（多个资源之间是 OR 关系）\n\nEnglish: Optional resource names for IP matching, with OR across resources."
+            }
+          },
+          "additionalProperties": false,
+          "minProperties": 1
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "CIDR 格式，如 192.168.1.0/24, 2001:db8::/32，或单个 IP 如 8.8.8.8\n\nEnglish: CIDR such as 192.168.1.0/24 or 2001:db8::/32, or a single IP such as 8.8.8.8."
+          },
+          "minItems": 1,
+          "description": "数组简写形式，等价于 {\"addrs\": [...]}。\n\nEnglish: Array shorthand equivalent to {\"addrs\": [...]}."
+        }
+      ],
+      "description": "地址匹配器，可以直接指定地址列表（对象或数组简写）或引用资源\n\nEnglish: Address matcher using explicit addresses (object or array shorthand) or resource references."
+    },
+    "DomainMatcher": {
+      "type": "object",
+      "description": "域名匹配器，支持多种匹配方式和资源引用\n\nEnglish: Domain matcher supporting multiple match methods and resource references.",
+      "properties": {
+        "full": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "完全匹配域名列表\n\nEnglish: Exact domain name list."
+        },
+        "keyword": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "域名包含关键词列表\n\nEnglish: Domain substring list."
+        },
+        "suffix": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "域名后缀匹配列表。支持两种格式：(1) 以 . 开头（如 .home）自动匹配所有子域名；(2) 不以 . 开头（如 com）需要域名边界检查（匹配 example.com 但不匹配 examplecom）\n\nEnglish: Domain suffix list. A leading dot, such as .home, matches subdomains directly. Without a leading dot, such as com, a domain boundary is required: matches example.com but not examplecom."
+        },
+        "prefix": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "域名前缀匹配列表\n\nEnglish: Domain prefix list."
+        },
+        "regex": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "PCRE2 正则表达式列表\n\nEnglish: PCRE2 regular expression list."
+        },
+        "resource": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "可选：资源名称列表，用于从资源中匹配域名（多个资源之间是 OR 关系）\n\nEnglish: Optional resource names for domain matching, with OR across resources."
+        }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+    "TextMatcher": {
+      "type": "object",
+      "properties": {
+        "full": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "完全匹配文本列表\n\nEnglish: Exact text list."
+        },
+        "keyword": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "文本包含关键词列表\n\nEnglish: Text substring list."
+        },
+        "regex": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "PCRE2 正则表达式列表\n\nEnglish: PCRE2 regular expression list."
+        }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+    "RdataMatcher": {
+      "type": "object",
+      "properties": {
+        "addr": {
+          "$ref": "#/$defs/AddrMatcher",
+          "description": "匹配 A/AAAA 记录的 IP 地址（可包含资源引用）\n\nEnglish: Match IP addresses in A/AAAA records, including resource references."
+        },
+        "domain": {
+          "$ref": "#/$defs/DomainMatcher",
+          "description": "匹配 CNAME/NS/PTR/MX 等记录的域名\n\nEnglish: Match domain names in records such as CNAME/NS/PTR/MX."
+        },
+        "text": {
+          "$ref": "#/$defs/TextMatcher",
+          "description": "匹配 TXT 记录的文本内容\n\nEnglish: Match text content in TXT records."
+        }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+    "RRMatch": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DnsQueryTypeName"
+          },
+          "minItems": 1,
+          "description": "RR 类型列表（可选）\n\nEnglish: Optional RR type list."
+        },
+        "name": {
+          "$ref": "#/$defs/DomainMatcher",
+          "description": "RR owner name 匹配（可选）\n\nEnglish: Optional RR owner name matching."
+        },
+        "rdata": {
+          "$ref": "#/$defs/RdataMatcher",
+          "description": "RDATA 匹配（可选）\n\nEnglish: Optional RDATA matching."
+        }
+      },
+      "minProperties": 1,
+      "additionalProperties": false
+    },
+    "MatchAnswer": {
+      "type": "object",
+      "properties": {
+        "answer": {
+          "$ref": "#/$defs/RRMatch"
+        }
+      },
+      "required": [
+        "answer"
+      ],
+      "additionalProperties": false
+    },
+    "MatchAuthority": {
+      "type": "object",
+      "properties": {
+        "authority": {
+          "$ref": "#/$defs/RRMatch"
+        }
+      },
+      "required": [
+        "authority"
+      ],
+      "additionalProperties": false
+    },
+    "MatchAdditional": {
+      "type": "object",
+      "properties": {
+        "additional": {
+          "$ref": "#/$defs/RRMatch"
+        }
+      },
+      "required": [
+        "additional"
+      ],
+      "additionalProperties": false
+    },
+    "Resource": {
+      "type": "object",
+      "description": "资源定义，用于保存域名列表、IP 列表等。资源可从内联数据、本地文件或远程 URL 加载，并支持自动更新。\n\nEnglish: Resources holding domain lists, IP lists and similar data. Supports inline data, local files, remote URLs and automatic updates.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "唯一资源名称。匹配条件中通过该名称引用资源，例如 qname.resource、addr.resource。\n\nEnglish: Unique resource name, referenced by conditions such as qname.resource or addr.resource.",
+          "examples": [
+            "ad-domains",
+            "china-ips",
+            "local-hosts"
+          ]
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "inline",
+            "local",
+            "remote"
+          ],
+          "description": "资源来源类型：inline 表示配置内嵌数据，local 表示本地文件，remote 表示 HTTP/HTTPS URL。\n\nEnglish: Source type: inline embeds data in configuration, local reads local files, and remote downloads HTTP/HTTPS URLs."
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "hosts",
+            "domain_list",
+            "addr_list",
+            "sing_box",
+            "adguard",
+            "zone_file"
+          ],
+          "description": "资源数据格式：\n- 'hosts': /etc/hosts 格式（IP domain [aliases...]）\n- 'domain_list': 纯文本域名列表（每行一个，支持 /regex/）\n- 'addr_list': IP/CIDR 列表（每行一个）\n- 'sing_box': sing-box SRS 二进制规则集格式（支持 domain 和 ip_cidr 规则）\n- 'adguard': AdGuard DNS 过滤规则（支持 ||domain^、@@ 例外规则、$important、/regex/、hosts 格式和纯域名；其余不支持的 modifier 规则会被跳过）\n- 'zone_file': RFC 1035 DNS zone file 格式（支持 A、AAAA、CNAME、MX、TXT、NS、SOA、SRV、PTR、CAA、SSHFP、TLSA、DNAME、HINFO、RP、NAPTR、DS、DNSKEY 等 30+ 记录类型）\n\nEnglish: Resource format: hosts uses /etc/hosts lines (IP domain [aliases...]); domain_list uses one domain or /regex/ per line; addr_list uses one IP/CIDR per line; sing_box uses binary sing-box SRS rule sets with domain and ip_cidr rules; adguard accepts Adblock-style ||domain^, @@ exception rules, $important, /regex/, hosts lines and plain domains, skipping other unsupported modifier rules; zone_file uses RFC 1035 zone files with over 30 RR types, including A, AAAA, CNAME, MX, TXT, NS, SOA, SRV, PTR, CAA, SSHFP, TLSA, DNAME, HINFO, RP, NAPTR, DS and DNSKEY."
+        },
+        "source": {
+          "type": "object",
+          "description": "数据源配置。结构由资源 type 决定。\n\nEnglish: Source settings; structure depends on resource type.",
+          "oneOf": [
+            {
+              "description": "内联数据源：数据直接写在配置中。\n\nEnglish: Inline source: data is embedded directly in configuration.",
+              "properties": {
+                "data": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "数据行数组。具体格式取决于 resource.format：\n- domain_list: 普通域名或 /regex/\n- addr_list: IP 地址或 CIDR\n- hosts: 'IP domain [aliases]' 格式\n- adguard: AdGuard 规则（||domain^、/regex/、普通域名等）\n\nEnglish: Data lines interpreted by resource.format: domain_list accepts plain domains or /regex/; addr_list accepts IP addresses or CIDRs; hosts accepts 'IP domain [aliases]'; adguard accepts rules such as ||domain^, /regex/ and plain domains.",
+                  "examples": [
+                    [
+                      "example.com",
+                      "test.com"
+                    ],
+                    [
+                      "192.168.1.0/24",
+                      "10.0.0.0/8"
+                    ],
+                    [
+                      "||ads.example.com^",
+                      "/^ad[0-9]+\\./",
+                      "evil.com"
+                    ]
+                  ]
+                }
+              },
+              "required": [
+                "data"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "description": "本地文件数据源：从本地文件系统加载，可选自动重载。\n\nEnglish: Local file source with optional automatic reload.",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "本地文件的绝对路径或相对路径。\n\nEnglish: Absolute or relative local file path.",
+                  "examples": [
+                    "/etc/hosts",
+                    "./data/domains.txt",
+                    "/var/lib/wizdns/blocklist.txt"
+                  ]
+                },
+                "auto_reload": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "文件变更时自动重载。为 true 时，WizDNS 会监控文件并自动重新加载。\n\nEnglish: Automatically reload changed files. When true, WizDNS monitors the file and reloads it."
+                },
+                "watch_interval": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*[smhd]$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "文件变更检查间隔（仅 auto_reload=true 时生效）。支持 s（秒）、m（分钟）、h（小时）、d（天）。默认 60s。\n\nEnglish: File change check interval, used only with auto_reload=true. Supports s (seconds), m (minutes), h (hours) and d (days). Default 60s.",
+                  "examples": [
+                    "5s",
+                    "1m",
+                    "5m"
+                  ]
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "description": "远程 URL 数据源：从 HTTP/HTTPS 下载，支持缓存和自动更新。\n\nEnglish: Remote HTTP/HTTPS source with caching and automatic updates.",
+              "properties": {
+                "url": {
+                  "type": "string",
+                  "format": "uri",
+                  "pattern": "^https?://",
+                  "description": "远程 URL（HTTP 或 HTTPS）。资源会被下载并缓存在本地。\n\nEnglish: Remote HTTP/HTTPS URL. Content is downloaded and cached locally.",
+                  "examples": [
+                    "https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/anti-ad-domains.txt",
+                    "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",
+                    "https://example.com/blocklist.txt",
+                    "http://internal-server/ips.txt"
+                  ]
+                },
+                "update_interval": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^(?:0|[1-9][0-9]*[smhd])$"
+                    },
+                    {
+                      "type": "integer",
+                      "const": 0
+                    }
+                  ],
+                  "description": "自动更新间隔，例如 5s/1m/1h/1d。省略时默认 1d；设置整数 0 或字符串 \"0\" 表示关闭自动更新。\n\nEnglish: Automatic update interval, such as 5s/1m/1h/1d. Defaults to 1d; integer 0 or string \"0\" disables automatic updates.",
+                  "default": "1d",
+                  "examples": [
+                    0,
+                    "1h",
+                    "24h",
+                    "7d",
+                    "30d"
+                  ]
+                },
+                "cache_path": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "本地缓存目录路径（可选但强烈建议配置）。启动和下载失败时会使用缓存文件；如果没有缓存且下载失败，WizDNS 无法启动。资源更新生效且缓存成功落盘后，清理该目录中不再被当前配置引用的旧缓存。不同配置的实例应使用独立缓存目录。\n\nEnglish: Optional but strongly recommended local cache directory. Cached files are used at startup and after download failures; without a cache, a failed download prevents startup. After updates are activated and cached successfully, old caches no longer referenced by the current configuration are removed. Use separate cache directories for instances with different configurations.",
+                  "examples": [
+                    ".cache/resources",
+                    "/var/cache/wizdns",
+                    "./cache"
+                  ]
+                },
+                "timeout": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]*[sm]$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "下载超时（可选，默认 30s）。表示等待下载完成的最长时间。支持 s（秒）、m（分钟）。\n\nEnglish: Optional download timeout, default 30s: maximum time allowed for a download to finish. Supports s (seconds) and m (minutes).",
+                  "default": "30s",
+                  "examples": [
+                    "30s",
+                    "1m",
+                    "2m"
+                  ]
+                },
+                "retry": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295,
+                  "default": 0,
+                  "description": "首次下载发生可恢复错误后的额外重试次数（可选，默认 0）。WizDNS 总会先尝试下载一次；retry > 0 时再使用带上限的指数退避和 jitter 重试。永久 HTTP 4xx、429、非法响应及超限响应不重试；退避窗口不超过单次下载 timeout 和内部 5 分钟上限。\n\nEnglish: Optional additional retries after recoverable initial download failures, default 0. An initial download is always attempted; retry > 0 adds capped exponential backoff with jitter. Permanent HTTP 4xx, 429, invalid responses and oversized responses are not retried. Backoff is bounded by the download timeout and an internal 5-minute limit."
+                },
+                "proxy": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ProxyConfig"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "仅用于该远程资源下载的 SOCKS5 代理。proxy.address 为域名时，WizDNS 会通过 bootstrap_upstream 解析它；未配置 bootstrap_upstream 时使用第一个不带 proxy 的 upstream.server。\n\nEnglish: SOCKS5 proxy used only for this remote resource download. Proxy hostnames are resolved through bootstrap_upstream, or the first upstream.server without proxy if bootstrap_upstream is omitted."
+                }
+              },
+              "required": [
+                "url"
+              ],
+              "additionalProperties": false,
+              "examples": [
+                {
+                  "url": "https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/anti-ad-domains.txt",
+                  "update_interval": "24h",
+                  "cache_path": ".cache/resources",
+                  "timeout": "60s",
+                  "retry": 3,
+                  "proxy": {
+                    "address": "127.0.0.1",
+                    "port": 1080
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "format",
+        "source"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "inline"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "object",
+                "required": [
+                  "data"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "local"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "object",
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "remote"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "object",
+                "required": [
+                  "url"
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "examples": [
+        {
+          "name": "ad-domains",
+          "type": "remote",
+          "format": "domain_list",
+          "source": {
+            "url": "https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/anti-ad-domains.txt",
+            "update_interval": "24h",
+            "cache_path": ".cache/resources"
+          }
+        },
+        {
+          "name": "china-ips",
+          "type": "remote",
+          "format": "addr_list",
+          "source": {
+            "url": "https://example.com/china-ips.txt",
+            "update_interval": "7d",
+            "cache_path": ".cache/resources",
+            "timeout": "30s",
+            "retry": 3,
+            "proxy": {
+              "address": "proxy.local",
+              "port": 1080
+            }
+          }
+        },
+        {
+          "name": "local-hosts",
+          "type": "local",
+          "format": "hosts",
+          "source": {
+            "path": "/etc/hosts",
+            "auto_reload": true,
+            "watch_interval": "5m"
+          }
+        },
+        {
+          "name": "custom-domains",
+          "type": "inline",
+          "format": "domain_list",
+          "source": {
+            "data": [
+              "example.com",
+              "test.com",
+              "internal.local"
+            ]
+          }
+        },
+        {
+          "name": "adguard-dns-filter",
+          "type": "remote",
+          "format": "adguard",
+          "source": {
+            "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",
+            "update_interval": "24h",
+            "cache_path": ".cache/adguard",
+            "timeout": "30s",
+            "retry": 3
+          }
+        }
+      ]
+    }
+  }
+}

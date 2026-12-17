@@ -1,0 +1,5 @@
+{
+  "queries": [
+    { "protocol": "udp", "qname": "answer-modify.test", "qtype": 1 }
+  ]
+}

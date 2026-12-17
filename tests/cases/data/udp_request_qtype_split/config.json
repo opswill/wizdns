@@ -1,0 +1,29 @@
+{
+  "global": { "log": { "level": "info", "output": "dns.log" } },
+  "listeners": [
+    { "name": "udp-main", "protocol": "udp", "address": "127.0.0.1", "port": "__UDP_PORT__" }
+  ],
+  "upstreams": [
+    { "server": { "name": "dummy", "address": "127.0.0.1", "protocol": "udp", "port": 9 } }
+  ],
+  "rules": [
+    {
+      "name": "qtype-a",
+      "request": [
+        {
+          "match": { "and": [ { "qname": { "full": ["case-qtype.test"] } }, { "qtype": ["A"] } ] },
+          "actions": [ { "reject": { "rcode": "REFUSED" } } ]
+        }
+      ]
+    },
+    {
+      "name": "qtype-aaaa",
+      "request": [
+        {
+          "match": { "and": [ { "qname": { "full": ["case-qtype.test"] } }, { "qtype": ["AAAA"] } ] },
+          "actions": [ { "reject": { "rcode": "SERVFAIL" } } ]
+        }
+      ]
+    }
+  ]
+}

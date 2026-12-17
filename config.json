@@ -1,0 +1,27 @@
+{
+  "$schema": "./config.schema.json",
+  "global": {
+    "log": {
+      "level": "debug"
+    }
+  },
+  "listeners": [
+    {
+      "name": "udp-main",
+      "protocol": "udp",
+      "address": "0.0.0.0",
+      "port": 53
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "ali-udp-v4",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53,
+        "timeout": 1000
+      }
+    }
+  ]
+}

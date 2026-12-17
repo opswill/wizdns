@@ -1,0 +1,6 @@
+{
+  "queries": [
+    { "protocol": "udp", "qname": "edns-case.test", "qtype": 1, "edns": { "dnssec_ok": true } },
+    { "protocol": "udp", "qname": "edns-case.test", "qtype": 1 }
+  ]
+}

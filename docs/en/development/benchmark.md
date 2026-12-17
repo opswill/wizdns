@@ -1,0 +1,81 @@
+# Benchmarks & Memory Tools
+
+This page covers WizDNS's built-in local benchmark runner (`zig build bench`) and optional manual memory-ledger tools.
+
+## 1. Local Benchmarks (`zig build bench`)
+
+Run `zig build bench` from the repository root. Zig builds the target binary and benchmark driver automatically, while Python 3 (`py -3` on Windows) handles arguments, execution, and reporting. Benchmarks run strictly over localhost with temporary configs and are excluded from release packages and `test-all`.
+
+### Available Suites
+
+| Command | Workloads per Sample | Purpose |
+| --- | --- | --- |
+| `zig build bench` | Default `quick` (102 items) | 14 proxy, 21 listener, 9 upstream, and 58 core module workloads |
+| `zig build bench -- proxy` | 14 groups | Compares direct UDP, rule blocking, local reply, cache hits, forwarding, and cross-protocol paths |
+| `zig build bench -- listener` | 135 groups | 7 protocols × 3 workloads × W=1/2/4 × 1/4 clients, plus mixed HTTP, reconnect, and session resumption |
+| `zig build bench -- upstream` | 16 groups | 7 protocols, auto H1/H2 negotiation, and 7 dual-server group strategies |
+| `zig build bench -- cache` | 14 groups | Hit ratios, working sets, eviction, negative caching, expiry, serve-stale, and contention |
+| `zig build bench -- core` | 58 items | Representative operations across 14 source modules |
+| `zig build bench -- rules` | 9 items | 100k-domain index build/lookup, 1k CIDRs, exact/suffix rules, and 100 regexes |
+| `zig build bench -- all` | 246 items | Runs all six regular suites above |
+| `zig build bench -- pressure` | 129 groups | Overload and recovery tests (exits non-zero if samples fail) |
+
+### Common Options
+
+Pass Zig build flags before `--` and benchmark suite/options after `--` (run `zig build bench -- --help` for the full list):
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--samples` | `1` | Number of independent timed runs; summaries report the median of complete samples |
+| `--queries` | `100` | Timed queries per network client after warmup (reconnect/resumption capped at 32 per sample) |
+| `--inflight` | `16` | In-flight window per network client (`1~16`) |
+| `--output` | `.zig-cache/bench-<suite>.jsonl` | Raw JSONL report path (also writes `.summary.csv`) |
+
+```sh
+# Use -Doptimize=fast and multiple samples for meaningful comparisons
+zig build bench -Doptimize=fast -- core --samples 5
+zig build bench -Doptimize=fast -- upstream --queries 1000 --inflight 12
+zig build bench -Doptimize=fast -Dtest-timeout=3600 -- listener --samples 3 --queries 5000 --output .zig-cache/run.jsonl
+```
+
+### Offline Before/After Comparison
+
+Capture two runs into separate files and compare offline:
+
+```sh
+zig build bench -Doptimize=fast -- proxy --samples 5 --queries 1000 --output .zig-cache/before.jsonl
+# After applying changes, run again with --output .zig-cache/after.jsonl
+python3 -B tests/bench/report.py compare .zig-cache/before.jsonl .zig-cache/after.jsonl
+```
+
+The comparator verifies report version, environment metadata, plan, parameters, event backend, and success/reject/cache/rule counts, refusing mismatched or failed runs. Focus on successful QPS, p50/p99 latency, and per-query CPU (μs) for network suites, and per-operation time for module suites.
+
+### Output Format
+
+- **JSONL**: Line 1 records version, host, toolchain, and parameters; line 2 records the execution plan; subsequent lines record each sample (including `/stats` snapshots and forward counts).
+- **CSV (`.summary.csv`)**: Computes median QPS, latency percentiles (p99 equals max when successes < 100), frontend CPU per completed query, and peak RSS (MiB) from complete samples, alongside diagnostic columns (`submitted`, `completed`, `unfinished`, rejections, and queue drops).
+
+## 2. Optional Development & Memory Ledger Tools
+
+`tests/tools/` contains manual vector generators and native memory-ledger tools excluded from default test suites (memory ledgers target Linux x86_64 GNU and require managed static libraries prepared via `zig build deps-verify`):
+
+| Tool | Purpose |
+| --- | --- |
+| `tests/tools/gen_srs_vectors.zig` | Validates zlib round-trip consistency and generates SRS test vectors (`zig run tests/tools/gen_srs_vectors.zig`) |
+| `tests/tools/quic_memory_ledger.c` | Measures managed `ngtcp2` ROB/RTB requested bytes, drained retention, and peaks |
+| `tests/tools/tls_handshake_memory.c` / `.cc` | Measures BoringSSL handshake key exchange, certificate chains, shared CA, and SPKI memory |
+| `tests/tools/quic_connection_memory.c` | Measures joint QUIC/TLS connection, loss/PTO, session resumption, and BIO backpressure memory |
+| `tests/tools/quic_native_memory.py` | Verifies shared QUIC/H3 byte quotas trigger `NOMEM` cleanly under control-frame pressure |
+| `tests/tools/listener_memory_ledger.py` | Hooks real integration regressions to measure joint peak memory across app, BoringSSL, TLS record buffers, PCRE2, and protocol libraries |
+| `tests/tools/qpack_memory_ledger.c` | Measures `nghttp3` QPACK encoder/decoder and control-pressure memory bounds |
+| `tests/tools/http2_memory_ledger.c` | Measures `nghttp2` session and HPACK requested bytes |
+
+See the header comments in each source file under `tests/tools/` for exact build flags and usage details.
+
+---
+
+Related documentation:
+
+- [Architecture & Guidelines](/en/development/architecture.md)
+- [Build & Packaging](/en/development/build.md)
+- [Testing](/en/development/testing.md)

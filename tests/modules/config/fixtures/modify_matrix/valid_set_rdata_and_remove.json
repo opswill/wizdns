@@ -1,0 +1,35 @@
+{
+  "listeners": [
+    { "name": "local", "protocol": "udp", "port": 53622, "address": "127.0.0.1" }
+  ],
+  "upstreams": [
+    { "server": { "name": "u1", "address": "127.0.0.1", "protocol": "udp", "port": 53 } }
+  ],
+  "rules": [
+    {
+      "name": "r1",
+      "request": [
+        {
+          "match": { "qname": { "full": ["a.test"] } },
+          "actions": [
+            { "forward": { "upstream": "u1" } }
+          ]
+        }
+      ],
+      "response": [
+        {
+          "match": { "answer": { "type": ["A"] } },
+          "actions": [
+            {
+              "modify": {
+                "set": { "rdata": { "addr": ["5.6.7.8"], "ttl": 120 } },
+                "remove": ["edns.ecs"]
+              }
+            },
+            { "accept": {} }
+          ]
+        }
+      ]
+    }
+  ]
+}

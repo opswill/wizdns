@@ -1,0 +1,6 @@
+{
+  "queries": [
+    { "protocol": "doq", "qname": "doq.case.test", "qtype": 1, "timeout_ms": 8000 },
+    {"protocol": "doq", "qname": "answer.doq.case.test", "qtype": 28, "timeout_ms": 8000, "edns": {"dnssec_ok": true}}
+  ]
+}

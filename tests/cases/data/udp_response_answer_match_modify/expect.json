@@ -1,0 +1,10 @@
+{
+  "mock_udp": {
+    "fixed_a": {
+      "answer_ip": "1.1.1.1"
+    }
+  },
+  "expect": [
+    { "rcode": 0, "answer_ip": "5.6.7.8" }
+  ]
+}

@@ -1,0 +1,43 @@
+name: Prepare locked dependency sources
+description: Fetch locked source checkouts once and upload them for jobs in this run
+inputs:
+  zig-version:
+    description: Zig version declared by the project
+    required: true
+  use-cache:
+    description: Allow reuse of the source archive between CI runs
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache/restore@v5
+      if: inputs.use-cache == 'true'
+      id: sources
+      with:
+        path: wizdns-deps-src.tar.gz
+        key: wizdns-deps-src-v1-${{ hashFiles('deps.lock', 'build_support/deps_tool.zig', 'build_support/deps_manifest.zig', 'build_support/host_io.zig') }}
+    - uses: mlugg/setup-zig@v2
+      if: steps.sources.outputs.cache-hit != 'true'
+      with:
+        version: ${{ inputs.zig-version }}
+        use-cache: false
+    - name: Fetch and archive locked sources
+      if: steps.sources.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        test -f deps.lock
+        zig build deps-fetch
+        tar -czf wizdns-deps-src.tar.gz deps/src
+    - uses: actions/cache/save@v5
+      if: inputs.use-cache == 'true' && steps.sources.outputs.cache-hit != 'true'
+      with:
+        path: wizdns-deps-src.tar.gz
+        key: ${{ steps.sources.outputs.cache-primary-key }}
+    - uses: actions/upload-artifact@v7
+      with:
+        name: wizdns-deps-src
+        path: wizdns-deps-src.tar.gz
+        if-no-files-found: error
+        compression-level: 0
+        overwrite: true
+        retention-days: 14

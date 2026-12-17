@@ -1,0 +1,25 @@
+name: Restore locked dependency sources
+description: Extract the Git checkouts prepared by this workflow run
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: wizdns-deps-src
+        path: .wizdns-dep-sources
+    - name: Extract dependency checkouts
+      shell: bash
+      run: |
+        [[ ! -e deps/src ]] || { echo 'Dependency source directory already exists' >&2; exit 1; }
+        tar -xzf .wizdns-dep-sources/wizdns-deps-src.tar.gz
+        rm -- .wizdns-dep-sources/wizdns-deps-src.tar.gz
+    - name: Configure imported Git checkouts on Windows
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        for dir in deps/src/*; do
+          git -C "$dir" config --local core.fileMode false
+          git -C "$dir" config --local core.autocrlf false
+          git -C "$dir" submodule foreach --quiet --recursive \
+            'git config --local core.fileMode false && git config --local core.autocrlf false'
+        done

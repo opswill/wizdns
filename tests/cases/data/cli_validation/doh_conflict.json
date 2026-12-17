@@ -1,0 +1,11 @@
+{
+  "listeners": [
+    { "name": "h1", "protocol": "doh", "address": "127.0.0.1", "port": 443,
+      "tls": { "cert_file": "server.crt", "key_file": "server.key", "alpn_protocols": ["http/1.1"] } },
+    { "name": "h2", "protocol": "doh", "address": "127.0.0.1", "port": 443,
+      "tls": { "cert_file": "server.crt", "key_file": "server.key", "alpn_protocols": ["h2"] } }
+  ],
+  "upstreams": [
+    { "server": { "name": "u1", "protocol": "udp", "address": "127.0.0.1", "port": 53 } }
+  ]
+}

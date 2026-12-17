@@ -1,0 +1,158 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_GENERATOR: Ninja
+  ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      zig_version: ${{ steps.zig.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Read Zig version
+        id: zig
+        shell: bash
+        run: |
+          version=$(sed -n 's/^[[:space:]]*\.minimum_zig_version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid minimum_zig_version in build.zig.zon' >&2; exit 1; }
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/prepare-dep-sources
+        with:
+          zig-version: ${{ steps.zig.outputs.version }}
+          use-cache: 'true'
+
+  test:
+    needs: prepare
+    name: test-all / ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, targets: "x86_64-linux-gnu x86_64-linux-musl" }
+          - { runner: windows-latest, targets: x86_64-windows-gnu }
+          - { runner: macos-latest, targets: aarch64-macos }
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_TARGETS: ${{ matrix.targets }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ needs.prepare.outputs.zig_version }}
+          cache-key: ci-${{ matrix.runner }}
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: zig build format -Dfmt-check=true
+      - name: Check runner architecture and set dependency parallelism
+        run: |
+          read -ra targets <<< "$BUILD_TARGETS"
+          ((${#targets[@]} > 0)) || { echo 'No CI targets configured' >&2; exit 1; }
+          for triple in "${targets[@]}"; do
+            case "$RUNNER_OS/$RUNNER_ARCH/$triple" in
+              Linux/X64/x86_64-linux-gnu|Linux/X64/x86_64-linux-musl) ;;
+              Windows/X64/x86_64-windows-gnu|macOS/ARM64/aarch64-macos) ;;
+              *) echo "Cannot run native tests for $triple on $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+            esac
+          done
+          case "$RUNNER_OS" in
+            Linux) jobs=$(nproc) ;;
+            Windows) jobs=$NUMBER_OF_PROCESSORS ;;
+            macOS) jobs=$(sysctl -n hw.logicalcpu) ;;
+          esac
+          [[ "$jobs" =~ ^[1-9][0-9]*$ ]]
+          if ((jobs > 4)); then jobs=4; fi
+          printf 'WIZDNS_DEPS_JOBS=%s\n' "$jobs" >> "$GITHUB_ENV"
+      - name: Configure macOS SDK
+        if: runner.os == 'macOS'
+        run: |
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          [[ -d "$sdk" ]] || { echo "Invalid macOS SDK path: $sdk" >&2; exit 1; }
+          printf 'MACOS_SDK=%s\nMACOSX_DEPLOYMENT_TARGET=13.0\n' "$sdk" >> "$GITHUB_ENV"
+      - name: Compute dependency fingerprint
+        id: fingerprint
+        run: |
+          read -ra targets <<< "$BUILD_TARGETS"
+          hashes=()
+          paths=()
+          for triple in "${targets[@]}"; do
+            args=("-Dtarget=$triple")
+            if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
+            hash=$(zig build deps-fingerprint "${args[@]}")
+            [[ "$hash" =~ ^[[:xdigit:]]{64}$ ]] || { echo "Invalid dependency fingerprint for $triple: $hash" >&2; exit 1; }
+            hashes+=("$hash")
+            paths+=("deps/install/$triple")
+          done
+          {
+            (IFS=-; printf 'hash=%s\n' "${hashes[*]}")
+            printf '%s\n' 'paths<<END_PATHS' "${paths[@]}" 'END_PATHS'
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v5
+        id: deps-cache
+        with:
+          path: ${{ steps.fingerprint.outputs.paths }}
+          key: wizdns-ci-deps-v7-${{ matrix.runner }}-${{ runner.arch }}-${{ steps.fingerprint.outputs.hash }}
+      - uses: ./.github/actions/setup-c-tools
+        with:
+          nasm: ${{ runner.os == 'Windows' && steps.deps-cache.outputs.cache-hit != 'true' }}
+          strace: ${{ runner.os == 'Linux' }}
+      - uses: ./.github/actions/restore-dep-sources
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+      - name: Build dependencies from prepared sources
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          read -ra targets <<< "$BUILD_TARGETS"
+          for triple in "${targets[@]}"; do
+            args=("-Dtarget=$triple")
+            if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
+            zig build deps "${args[@]}"
+          done
+      - name: Verify installed dependencies
+        run: |
+          read -ra targets <<< "$BUILD_TARGETS"
+          for triple in "${targets[@]}"; do
+            args=("-Dtarget=$triple")
+            if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
+            zig build deps-verify "${args[@]}"
+          done
+      - uses: actions/cache/save@v5
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ steps.fingerprint.outputs.paths }}
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - name: Run all test suites
+        run: |
+          read -ra targets <<< "$BUILD_TARGETS"
+          failed=0
+          for triple in "${targets[@]}"; do
+            echo "::group::test-all / $triple"
+            args=("-Dtarget=$triple" -Dcpu=baseline --prefix "zig-out/$triple" --summary all)
+            if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
+            if ! zig build test-all "${args[@]}"; then
+              echo "::error::test-all failed for $triple"
+              failed=1
+            fi
+            echo '::endgroup::'
+          done
+          exit "$failed"

@@ -1,0 +1,6 @@
+{
+  "queries": [
+    { "protocol": "udp", "qname": "case-qtype.test", "qtype": 1 },
+    { "protocol": "udp", "qname": "case-qtype.test", "qtype": 28 }
+  ]
+}

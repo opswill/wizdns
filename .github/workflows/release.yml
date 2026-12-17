@@ -1,0 +1,244 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish GitHub Release and Docker image using version from build.zig.zon
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_GENERATOR: Ninja
+  ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      zig_version: ${{ steps.release.outputs.zig_version }}
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      matrix: ${{ steps.release.outputs.matrix }}
+      targets: ${{ steps.release.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Read Zig version and prepare release matrix
+        id: release
+        shell: bash
+        env:
+          RELEASE_TARGETS: >-
+            [
+              {"target":"linux-x86_64-gnu","triple":"x86_64-linux-gnu"},
+              {"target":"linux-x86_64-musl","triple":"x86_64-linux-musl"},
+              {"target":"linux-aarch64-gnu","triple":"aarch64-linux-gnu"},
+              {"target":"linux-aarch64-musl","triple":"aarch64-linux-musl"},
+              {"target":"linux-riscv64-gnu","triple":"riscv64-linux-gnu"},
+              {"target":"linux-riscv64-musl","triple":"riscv64-linux-musl"},
+              {"target":"linux-arm-gnueabihf","triple":"arm-linux-gnueabihf"},
+              {"target":"linux-arm-musleabihf","triple":"arm-linux-musleabihf"},
+              {"target":"linux-x86-gnu","triple":"x86-linux-gnu"},
+              {"target":"linux-x86-musl","triple":"x86-linux-musl"},
+              {"target":"freebsd-x86_64","triple":"x86_64-freebsd"},
+              {"target":"freebsd-aarch64","triple":"aarch64-freebsd"},
+              {"target":"windows-x86_64","triple":"x86_64-windows-gnu","runner":"windows-latest"},
+              {"target":"windows-aarch64","triple":"aarch64-windows-gnu"},
+              {"target":"windows-x86","triple":"x86-windows-gnu"},
+              {"target":"macos-x86_64","triple":"x86_64-macos","runner":"macos-latest"},
+              {"target":"macos-aarch64","triple":"aarch64-macos","runner":"macos-latest"}
+            ]
+        run: |
+          zig_version=$(sed -n 's/^[[:space:]]*\.minimum_zig_version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon)
+          [[ "$zig_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid minimum_zig_version in build.zig.zon' >&2; exit 1; }
+          manifest_version=$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon)
+          semver_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          [[ "$manifest_version" =~ $semver_pattern ]] || { echo "Invalid .version in build.zig.zon: $manifest_version" >&2; exit 1; }
+          if [[ "$manifest_version" == *-* ]]; then
+            IFS=. read -ra identifiers <<< "${manifest_version#*-}"
+            for part in "${identifiers[@]}"; do
+              [[ ! "$part" =~ ^0[0-9]+$ ]] || { echo "Invalid prerelease identifier in build.zig.zon: $manifest_version" >&2; exit 1; }
+            done
+          fi
+          jq -e '
+            def token: type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_.-]*$");
+            (type == "array" and length > 0) and
+            all(.[]; all(.target, .triple; token) and (.runner == null or (.runner | token))) and
+            ((map(.target) | unique | length) == length) and
+            ((map(.triple) | unique | length) == length)
+          ' <<< "$RELEASE_TARGETS" >/dev/null || { echo 'Invalid or duplicate release target' >&2; exit 1; }
+          matrix=$(jq -c '{include: map(.runner //= "ubuntu-latest")}' <<< "$RELEASE_TARGETS")
+          tag="v$manifest_version"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            ref_tag=${GITHUB_REF#refs/tags/}
+            [[ "$ref_tag" == "$tag" ]] || {
+              echo "Release tag '$ref_tag' does not match build.zig.zon .version '$manifest_version' (expected '$tag')" >&2
+              exit 1
+            }
+          fi
+          printf 'zig_version=%s\n' "$zig_version" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$manifest_version" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+          printf 'targets=%s\n' "$(jq -c 'map(.target)' <<< "$RELEASE_TARGETS")" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/prepare-dep-sources
+        with:
+          zig-version: ${{ steps.release.outputs.zig_version }}
+
+  package:
+    needs: prepare
+    name: package / ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      BUILD_TRIPLE: ${{ matrix.triple }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      WIZDNS_DEPS_JOBS: 4
+    steps:
+      - uses: actions/checkout@v6
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ needs.prepare.outputs.zig_version }}
+          use-cache: false
+      - name: Configure macOS SDK
+        if: runner.os == 'macOS'
+        run: |
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          [[ -d "$sdk" ]] || { echo "Invalid macOS SDK path: $sdk" >&2; exit 1; }
+          printf 'MACOS_SDK=%s\nMACOSX_DEPLOYMENT_TARGET=15.0\nWIZDNS_DEPS_JOBS=3\n' "$sdk" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-c-tools
+        with:
+          nasm: ${{ matrix.triple == 'x86_64-windows-gnu' || matrix.triple == 'x86-windows-gnu' }}
+      - uses: ./.github/actions/restore-dep-sources
+      - name: Build and verify locked release dependencies
+        run: |
+          args=("-Dtarget=$BUILD_TRIPLE")
+          if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
+          zig build deps "${args[@]}"
+          zig build deps-verify "${args[@]}"
+      - name: Package release
+        run: |
+          args=("-Dtarget=$BUILD_TRIPLE" -Dcpu=baseline --summary all)
+          if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
+          zig build package --release=fast "${args[@]}"
+      - name: Smoke-test packaged binary on compatible runner
+        run: |
+          case "$BUILD_TRIPLE" in
+            x86_64-linux-gnu|x86_64-linux-musl) expected=Linux/X64; exe=wizdns ;;
+            aarch64-macos) expected=macOS/ARM64; exe=wizdns ;;
+            x86_64-windows-gnu) expected=Windows/X64; exe=wizdns.exe ;;
+            *) echo "Skipping execution of cross-compiled $BUILD_TRIPLE"; exit 0 ;;
+          esac
+          [[ "$RUNNER_OS/$RUNNER_ARCH" == "$expected" ]] || { echo "Expected $expected for $BUILD_TRIPLE" >&2; exit 1; }
+          mkdir release-smoke
+          entry="$BUILD_TARGET/$exe"
+          tar -xzf "releases/wizdns-$BUILD_TARGET.tar.gz" -C release-smoke "$entry"
+          version=$("./release-smoke/$entry" --version)
+          version=${version%$'\r'}
+          [[ "$version" == "wizdns $RELEASE_VERSION "* || "$version" == "wizdns $RELEASE_VERSION" ]] || {
+            echo "Expected 'wizdns $RELEASE_VERSION ...', got '$version'" >&2
+            exit 1
+          }
+          "./release-smoke/$entry" --help >/dev/null
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wizdns-package-${{ matrix.target }}
+          compression-level: 0
+          path: |
+            releases/wizdns-${{ matrix.target }}.tar.gz
+            releases/wizdns-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [prepare, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    concurrency:
+      group: release-publication
+      queue: max
+    permissions:
+      contents: write
+    outputs:
+      latest: ${{ steps.latest.outputs.value }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wizdns-package-*
+          path: dist
+      - name: Verify and collect all release assets
+        env:
+          TARGETS: ${{ needs.prepare.outputs.targets }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mapfile -t targets < <(jq -r '.[]' <<< "$TARGETS")
+          ((${#targets[@]} > 0))
+          mkdir release-assets
+          for target in "${targets[@]}"; do
+            name="wizdns-$target.tar.gz"
+            dir="dist/wizdns-package-$target"
+            checksum="$dir/$name.sha256"
+            [[ $(wc -l < "$checksum") -eq 1 ]]
+            read -r hash filename extra < "$checksum"
+            [[ "$hash" =~ ^[[:xdigit:]]{64}$ && "$filename" == "$name" && -z "$extra" ]]
+            (cd "$dir" && sha256sum --strict --check "$name.sha256")
+            cp "$dir/$name" release-assets/
+            cat "$checksum" >> release-assets/SHA256SUMS
+          done
+          cp deps.lock release-assets/DEPENDENCIES
+          jq -n --arg version "$RELEASE_VERSION" --arg tag "$RELEASE_TAG" --arg sha "$GITHUB_SHA" \
+            '{version: $version, tag: $tag, sha: $sha}' > release-assets/release.json
+      - name: Decide whether this stable version is latest
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          latest=false
+          if [[ "$RELEASE_TAG" != *-* ]]; then
+            published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"))')
+            newest=$(printf '%s\n%s\n' "$published" "$RELEASE_TAG" | LC_ALL=C sort -V | tail -n 1)
+            if [[ "$newest" == "$RELEASE_TAG" ]]; then latest=true; fi
+          fi
+          printf 'value=%s\n' "$latest" >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          files: release-assets/*
+          generate_release_notes: true
+          prerelease: ${{ contains(needs.prepare.outputs.version, '-') }}
+          make_latest: ${{ steps.latest.outputs.value }}
+
+  docker:
+    needs: [prepare, publish]
+    uses: ./.github/workflows/docker.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      source_sha: ${{ github.sha }}
+      latest: ${{ needs.publish.outputs.latest == 'true' }}

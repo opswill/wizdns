@@ -1,0 +1,20 @@
+{
+  "global": { "log": { "level": "debug", "output": "dns.log" } },
+  "listeners": [
+    { "name": "case-tcp", "protocol": "tcp", "port": "__TCP_PORT__", "address": "127.0.0.1" }
+  ],
+  "upstreams": [
+    { "server": { "name": "dummy", "address": "127.0.0.1", "protocol": "udp", "port": 9 } }
+  ],
+  "rules": [
+    {
+      "name": "tcp_reject_nxdomain",
+      "request": [
+        {
+          "match": { "qname": { "full": ["tcp.case.test"] } },
+          "actions": [ { "reject": { "rcode": "NXDOMAIN" } } ]
+        }
+      ]
+    }
+  ]
+}

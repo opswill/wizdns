@@ -1,0 +1,23 @@
+- 入门指南
+  - [首页](/cn/)
+  - [快速开始](/cn/quick-start.md)
+  - [安装与部署](/cn/install.md)
+  - [场景示例](/cn/examples.md)
+- 配置参考
+  - [配置总览](/cn/configuration/overview.md)
+  - [全局配置（global）](/cn/configuration/global.md)
+    - [日志（global.log）](/cn/configuration/log.md)
+    - [缓存（global.cache）](/cn/configuration/cache.md)
+    - [监控（global.metrics）](/cn/configuration/metrics.md)
+  - [监听器（listeners）](/cn/configuration/listeners.md)
+  - [上游（upstreams）](/cn/configuration/upstreams.md)
+  - [资源（resources）](/cn/configuration/resources.md)
+  - [规则（rules）](/cn/configuration/rules/overview.md)
+    - [Match 条件参考](/cn/configuration/rules/match.md)
+    - [Action 动作参考](/cn/configuration/rules/actions.md)
+    - [规则示例与常见错误](/cn/configuration/rules/examples.md)
+- 开发与测试
+  - [架构与开发规范](/cn/development/architecture.md)
+  - [构建与打包](/cn/development/build.md)
+  - [测试体系](/cn/development/testing.md)
+  - [基准测试与内存工具](/cn/development/benchmark.md)

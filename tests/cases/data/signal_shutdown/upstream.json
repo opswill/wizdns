@@ -1,0 +1,20 @@
+{
+  "global": { "log": { "level": "debug" } },
+  "listeners": [
+    { "name": "udp-blackhole", "protocol": "udp", "address": "127.0.0.1", "port": @upstream_port@ }
+  ],
+  "upstreams": [
+    { "server": { "name": "unused", "protocol": "udp", "address": "127.0.0.1", "port": 9 } }
+  ],
+  "rules": [
+    {
+      "name": "drop-pending",
+      "request": [
+        {
+          "match": { "qname": { "full": ["pending.shutdown.test", "reused.shutdown.test"] } },
+          "actions": [ { "reject": { "drop": true } } ]
+        }
+      ]
+    }
+  ]
+}

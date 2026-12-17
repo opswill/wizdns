@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WizDNS Docs</title>
+  <meta name="description" content="WizDNS 使用、配置与参数说明文档" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/docsify@4/lib/themes/vue.css" />
+</head>
+
+<body>
+  <div id="app">WizDNS 文档加载中...</div>
+  <script>
+    // 先配置 Docsify，避免插件加载时读取不到全局配置
+    window.$docsify = {
+      name: 'WizDNS',
+      coverpage: '_coverpage.md',
+      onlyCover: true,
+      repo: 'https://github.com/opswill/wizdns',
+      loadNavbar: true,
+      loadSidebar: true,
+      subMaxLevel: 2,
+      auto2top: true,
+      search: {
+        maxAge: 86400000,
+        paths: 'auto',
+        placeholder: {
+          '/cn/': '搜索文档',
+          '/en/': 'Search docs',
+          '/': 'Search / 搜索文档',
+        },
+        noData: {
+          '/cn/': '没有找到相关内容',
+          '/en/': 'No results found',
+          '/': 'No results found / 没有找到相关内容',
+        },
+        depth: 4,
+      },
+      mermaidConfig: {
+        querySelector: '.mermaid',
+      },
+      tabs: {
+        persist: true,
+        sync: true,
+        theme: 'classic',
+        tabComments: true,
+        tabHeadings: true,
+      },
+      copyCode: {
+        buttonText: {
+          '/cn/': '点击复制',
+          '/en/': 'Copy to clipboard',
+          '/': 'Copy',
+        },
+        errorText: {
+          '/cn/': '复制错误',
+          '/en/': 'Copy failed',
+          '/': 'Error',
+        },
+        successText: {
+          '/cn/': '复制成功',
+          '/en/': 'Copied',
+          '/': 'Copied',
+        },
+      },
+    };
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+  <script>
+    // Mermaid 库加载完成后再初始化，避免 ReferenceError
+    mermaid.initialize({ startOnLoad: false });
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify@4"></script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify/lib/plugins/search.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify-copy-code@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify-tabs@1"></script>
+  <script src="https://cdn.jsdelivr.net/npm/prismjs@1/components/prism-json.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/prismjs@1/components/prism-bash.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/prismjs@1/components/prism-powershell.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify-mermaid@latest/dist/docsify-mermaid.js"></script>
+</body>
+
+</html>

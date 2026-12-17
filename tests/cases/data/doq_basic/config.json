@@ -1,0 +1,27 @@
+{
+  "global": { "log": { "level": "debug", "output": "dns.log" } },
+  "listeners": [
+    {
+      "name": "case-doq",
+      "protocol": "doq",
+      "port": "__DOQ_PORT__",
+      "address": "127.0.0.1",
+      "tls": { "cert_file": "server.crt", "key_file": "server.key", "min_version": "1.3" }
+    }
+  ],
+  "upstreams": [
+    { "server": { "name": "dummy", "address": "127.0.0.1", "protocol": "udp", "port": 9 } }
+  ],
+  "rules": [
+    {
+      "name": "doq_reject_nxdomain",
+      "request": [
+        {
+          "match": { "qname": { "full": ["doq.case.test"] } },
+          "actions": [ { "reject": { "rcode": "NXDOMAIN" } } ]
+        }
+      ]
+    },
+    {"name": "reply_aaaa", "request": [{"match": {"qname": {"full": ["answer.doq.case.test"]}}, "actions": [{"reply": {"rcode": "NOERROR", "answer": [{"type": "AAAA", "ttl": 60, "data": "::1"}]}}]}]}
+  ]
+}

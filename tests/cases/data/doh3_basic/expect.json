@@ -1,0 +1,6 @@
+{
+  "expect": [
+    { "rcode": 3 },
+    {"rcode": 0, "answer_ip": "::1", "answer_ttl": 60}
+  ]
+}

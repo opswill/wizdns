@@ -1,0 +1,5 @@
+{
+  "queries": [
+    { "protocol": "udp", "qname": "forward.udp.to.mock.case.test", "qtype": 1, "timeout_ms": 5000 }
+  ]
+}

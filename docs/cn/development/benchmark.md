@@ -1,0 +1,81 @@
+# 基准测试与内存工具
+
+本页介绍如何使用 WizDNS 内置的本机基准测试（`zig build bench`）以及面向协议/内存分析的可选手动工具。
+
+## 1. 本机基准测试（`zig build bench`）
+
+在仓库根目录运行 `zig build bench`。Zig 会自动编译所选目标的产品二进制与测量程序，Python 3（Windows 下使用 `py -3`）负责参数解析、执行和生成报告。基准测试仅使用本机回环和临时配置，不进入产品发布包或 `test-all`。
+
+### 可用场景
+
+| 命令 | 每轮测量 | 适用场景 |
+| --- | --- | --- |
+| `zig build bench` | 默认 `quick`（102 项） | 14 组代理、21 组入站、9 组上游传输、58 项模块操作 |
+| `zig build bench -- proxy` | 14 组 | 对比直连 UDP、规则拦截、本地回复、缓存命中、转发与跨协议路径 |
+| `zig build bench -- listener` | 135 组 | 七协议 × 三种负载 × W=1/2/4 × 1/4 客户端，含混合 HTTP、重连与会话恢复 |
+| `zig build bench -- upstream` | 16 组 | 七协议、自动协商 H1/H2 与七种双服务器组策略 |
+| `zig build bench -- cache` | 14 组 | 命中率、工作集、淘汰、负缓存、过期、陈旧应答与并发竞争 |
+| `zig build bench -- core` | 58 项 | 14 个源码模块的代表性操作 |
+| `zig build bench -- rules` | 9 项 | 十万域名索引构建与查找、千条 CIDR、精确/后缀规则与百条正则 |
+| `zig build bench -- all` | 246 项 | 依次运行上述六个常规专项 |
+| `zig build bench -- pressure` | 129 组 | 单独测量过载与恢复（发生连接关闭等样本失败时返回非零） |
+
+### 常用参数
+
+Zig 构建参数放在 `--` 之前，场景和测量参数放在 `--` 之后（完整选项见 `zig build bench -- --help`）：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--samples` | `1` | 每项独立计时的轮数，汇总取完整样本的中位数 |
+| `--queries` | `100` | 每个网络客户端预热后计时的查询数（重连/会话恢复每轮上限 32） |
+| `--inflight` | `16` | 每个网络客户端的并发窗口（`1~16`） |
+| `--output` | `.zig-cache/bench-<场景>.jsonl` | 原始 JSONL 报告路径，同时生成 `.summary.csv` 汇总文件 |
+
+```sh
+# 正式性能对比建议使用 -Doptimize=fast 并多次采样
+zig build bench -Doptimize=fast -- core --samples 5
+zig build bench -Doptimize=fast -- upstream --queries 1000 --inflight 12
+zig build bench -Doptimize=fast -Dtest-timeout=3600 -- listener --samples 3 --queries 5000 --output .zig-cache/run.jsonl
+```
+
+### 改动前后离线对比
+
+改动前后分别运行并输出到不同文件：
+
+```sh
+zig build bench -Doptimize=fast -- proxy --samples 5 --queries 1000 --output .zig-cache/before.jsonl
+# 应用代码改动后再次运行，输出到 .zig-cache/after.jsonl
+python3 -B tests/bench/report.py compare .zig-cache/before.jsonl .zig-cache/after.jsonl
+```
+
+对比工具会校验报告版本、运行环境、计划、参数、事件后端以及成功/拒绝/缓存/规则计数；条件不一致或存在失败样本时拒绝比较。网络场景重点关注成功 QPS、p50/p99 延迟和单请求 CPU（μs），模块场景重点关注单次操作耗时。
+
+### 报告文件说明
+
+- **JSONL**：第 1 行记录版本、主机、工具链与参数摘要；第 2 行记录执行计划；后续为逐样本记录（含 `/stats` 快照与转发计数）。
+- **CSV（`.summary.csv`）**：仅用完整样本计算中位数 QPS、延迟分位数（成功数不足 100 时 p99 取最大值）、单请求前端 CPU 与峰值 RSS（MiB），同时保留 `submitted`、`completed`、`unfinished`、各类拒绝与队列丢弃诊断列。
+
+## 2. 可选开发与内存账本工具
+
+仓库 `tests/tools/` 提供若干不纳入默认测试套件的手动诊断与向量工具（内存账本工具面向 Linux x86_64 GNU，需先运行 `zig build deps-verify` 准备受管理静态库）：
+
+| 工具 | 用途 |
+| --- | --- |
+| `tests/tools/gen_srs_vectors.zig` | 校验 zlib 往返一致性并生成 SRS 测试向量（`zig run tests/tools/gen_srs_vectors.zig`） |
+| `tests/tools/quic_memory_ledger.c` | 测量受管理 `ngtcp2` 的 ROB/RTB 请求字节、排空保留量与峰值 |
+| `tests/tools/tls_handshake_memory.c` / `.cc` | 测量 BoringSSL 握手密钥交换、证书链、CA 共享与 SPKI 内存占用 |
+| `tests/tools/quic_connection_memory.c` | 测量完整 QUIC/TLS 连接、丢包重传、会话恢复与 BIO 背压的联合内存账本 |
+| `tests/tools/quic_native_memory.py` | 验证生产共享 QUIC/H3 字节额度在控制压力下触发 `NOMEM` 并安全关闭 |
+| `tests/tools/listener_memory_ledger.py` | 挂钩真实集成回归，汇总应用、BoringSSL、TLS record buffer、PCRE2 与协议库的联合峰值 |
+| `tests/tools/qpack_memory_ledger.c` | 测量 `nghttp3` QPACK 编码器/解码器与控制压力的内存上限 |
+| `tests/tools/http2_memory_ledger.c` | 测量 `nghttp2` session 与 HPACK 编解码器的原生请求字节 |
+
+各工具的编译参数与使用说明见对应源码头部注释（位于 `tests/tools/`）。
+
+---
+
+相关文档：
+
+- [架构与开发规范](/cn/development/architecture.md)
+- [构建与打包](/cn/development/build.md)
+- [测试体系](/cn/development/testing.md)

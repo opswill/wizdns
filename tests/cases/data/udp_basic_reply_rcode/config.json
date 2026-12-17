@@ -1,0 +1,20 @@
+{
+  "global": { "log": { "level": "debug", "output": "dns.log" } },
+  "listeners": [
+    { "name": "case-udp", "protocol": "udp", "port": "__UDP_PORT__", "address": "127.0.0.1" }
+  ],
+  "upstreams": [
+    { "server": { "name": "dummy", "address": "127.0.0.1", "protocol": "udp", "port": 9 } }
+  ],
+  "rules": [
+    {
+      "name": "reply_refused",
+      "request": [
+        {
+          "match": { "qname": { "full": ["reply.case.test"] } },
+          "actions": [ { "reply": { "rcode": "REFUSED" } } ]
+        }
+      ]
+    }
+  ]
+}

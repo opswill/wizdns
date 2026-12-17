@@ -1,0 +1,19 @@
+{
+  "global": { "log": { "level": "info" }, "metrics": { "address": "127.0.0.1", "port": @metrics_port@ } },
+  "listeners": [
+    { "name": "udp-main", "protocol": "udp", "address": "127.0.0.1", "port": @listen_port@ },
+    { "name": "tcp-main", "protocol": "tcp", "address": "127.0.0.1", "port": @listen_port@ },
+    { "name": "dot-main", "protocol": "dot", "address": "127.0.0.1", "port": @upstream_port@,
+      "tls": { "cert_file": "server.crt", "key_file": "server.key" } },
+    { "name": "doh-main", "protocol": "doh", "address": "127.0.0.1", "port": @doh_port@,
+      "tls": { "cert_file": "server.crt", "key_file": "server.key", "alpn_protocols": ["h2", "http/1.1"] } },
+    { "name": "doq-main", "protocol": "doq", "address": "127.0.0.1", "port": @metrics_port@,
+      "tls": { "cert_file": "server.crt", "key_file": "server.key", "min_version": "1.3", "alpn_protocols": ["doq"] } },
+    { "name": "h3-main", "protocol": "doh", "address": "127.0.0.1", "port": @doh_port@,
+      "tls": { "cert_file": "server.crt", "key_file": "server.key", "min_version": "1.3", "alpn_protocols": ["h3"] } }
+  ],
+  "upstreams": [
+    { "server": { "name": "blackhole", "protocol": "udp", "address": "127.0.0.1", "port": @upstream_port@, "timeout": 60000 } }
+  ],
+  "rules": []
+}

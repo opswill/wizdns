@@ -1,0 +1,240 @@
+name: manual-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Target platform(s)
+        type: choice
+        default: all
+        options:
+          - all
+          - macos
+          - linux-gnu
+          - linux-musl
+          - linux-all
+          - windows
+      suite:
+        description: Test suite to run
+        type: choice
+        default: test-all
+        options:
+          - test-all
+          - test
+          - test-events
+          - test-integration
+          - test-build-system
+          - test-network
+      test_filter:
+        description: Optional test name substring filter (-Dtest-filter)
+        type: string
+        default: ''
+      optimize:
+        description: Zig optimize level (-Doptimize)
+        type: choice
+        default: Debug
+        options:
+          - Debug
+          - ReleaseSafe
+          - ReleaseFast
+          - ReleaseSmall
+      repeat:
+        description: Repeat count (1-50, stops on first failure)
+        type: string
+        default: '1'
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_GENERATOR: Ninja
+  ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      zig_version: ${{ steps.zig.outputs.version }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      needs_deps: ${{ steps.plan.outputs.needs_deps }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Read Zig version
+        id: zig
+        shell: bash
+        run: |
+          version=$(sed -n 's/^[[:space:]]*\.minimum_zig_version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid minimum_zig_version in build.zig.zon' >&2; exit 1; }
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Build execution plan
+        id: plan
+        shell: bash
+        env:
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_SUITE: ${{ inputs.suite }}
+          INPUT_REPEAT: ${{ inputs.repeat }}
+        run: |
+          [[ "$INPUT_REPEAT" =~ ^[1-9][0-9]*$ ]] && ((INPUT_REPEAT >= 1 && INPUT_REPEAT <= 50)) || {
+            echo "Invalid repeat count (must be integer 1..50): $INPUT_REPEAT" >&2
+            exit 1
+          }
+          case "$INPUT_SUITE" in
+            test-events|test-build-system) needs_deps=false ;;
+            *) needs_deps=true ;;
+          esac
+          case "$INPUT_PLATFORM" in
+            all)
+              matrix='{"include":[{"runner":"ubuntu-latest","targets":"x86_64-linux-gnu x86_64-linux-musl"},{"runner":"windows-latest","targets":"x86_64-windows-gnu"},{"runner":"macos-latest","targets":"aarch64-macos"}]}'
+              ;;
+            macos)
+              matrix='{"include":[{"runner":"macos-latest","targets":"aarch64-macos"}]}'
+              ;;
+            linux-gnu)
+              matrix='{"include":[{"runner":"ubuntu-latest","targets":"x86_64-linux-gnu"}]}'
+              ;;
+            linux-musl)
+              matrix='{"include":[{"runner":"ubuntu-latest","targets":"x86_64-linux-musl"}]}'
+              ;;
+            linux-all)
+              matrix='{"include":[{"runner":"ubuntu-latest","targets":"x86_64-linux-gnu x86_64-linux-musl"}]}'
+              ;;
+            windows)
+              matrix='{"include":[{"runner":"windows-latest","targets":"x86_64-windows-gnu"}]}'
+              ;;
+            *)
+              echo "Unsupported platform: $INPUT_PLATFORM" >&2
+              exit 1
+              ;;
+          esac
+          printf 'needs_deps=%s\n' "$needs_deps" >> "$GITHUB_OUTPUT"
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/prepare-dep-sources
+        if: steps.plan.outputs.needs_deps == 'true'
+        with:
+          zig-version: ${{ steps.zig.outputs.version }}
+          use-cache: 'true'
+
+  test:
+    needs: prepare
+    name: ${{ inputs.suite }} (${{ inputs.optimize }}) / ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_TARGETS: ${{ matrix.targets }}
+      TEST_SUITE: ${{ inputs.suite }}
+      TEST_FILTER: ${{ inputs.test_filter }}
+      TEST_OPTIMIZE: ${{ inputs.optimize }}
+      TEST_REPEAT: ${{ inputs.repeat }}
+      NEEDS_DEPS: ${{ needs.prepare.outputs.needs_deps }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ needs.prepare.outputs.zig_version }}
+          cache-key: ci-${{ matrix.runner }}
+      - name: Check runner architecture and set dependency parallelism
+        run: |
+          read -ra targets <<< "$BUILD_TARGETS"
+          ((${#targets[@]} > 0)) || { echo 'No targets configured' >&2; exit 1; }
+          for triple in "${targets[@]}"; do
+            case "$RUNNER_OS/$RUNNER_ARCH/$triple" in
+              Linux/X64/x86_64-linux-gnu|Linux/X64/x86_64-linux-musl) ;;
+              Windows/X64/x86_64-windows-gnu|macOS/ARM64/aarch64-macos) ;;
+              *) echo "Cannot run native tests for $triple on $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+            esac
+          done
+          case "$RUNNER_OS" in
+            Linux) jobs=$(nproc) ;;
+            Windows) jobs=$NUMBER_OF_PROCESSORS ;;
+            macOS) jobs=$(sysctl -n hw.logicalcpu) ;;
+          esac
+          [[ "$jobs" =~ ^[1-9][0-9]*$ ]]
+          if ((jobs > 4)); then jobs=4; fi
+          printf 'WIZDNS_DEPS_JOBS=%s\n' "$jobs" >> "$GITHUB_ENV"
+      - name: Configure macOS SDK
+        if: runner.os == 'macOS'
+        run: |
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          [[ -d "$sdk" ]] || { echo "Invalid macOS SDK path: $sdk" >&2; exit 1; }
+          printf 'MACOS_SDK=%s\nMACOSX_DEPLOYMENT_TARGET=13.0\n' "$sdk" >> "$GITHUB_ENV"
+      - name: Compute dependency fingerprint
+        if: env.NEEDS_DEPS == 'true'
+        id: fingerprint
+        run: |
+          read -ra targets <<< "$BUILD_TARGETS"
+          hashes=()
+          paths=()
+          for triple in "${targets[@]}"; do
+            args=("-Dtarget=$triple")
+            if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
+            hash=$(zig build deps-fingerprint "${args[@]}")
+            [[ "$hash" =~ ^[[:xdigit:]]{64}$ ]] || { echo "Invalid dependency fingerprint for $triple: $hash" >&2; exit 1; }
+            hashes+=("$hash")
+            paths+=("deps/install/$triple")
+          done
+          {
+            (IFS=-; printf 'hash=%s\n' "${hashes[*]}")
+            printf '%s\n' 'paths<<END_PATHS' "${paths[@]}" 'END_PATHS'
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v5
+        if: env.NEEDS_DEPS == 'true'
+        id: deps-cache
+        with:
+          path: ${{ steps.fingerprint.outputs.paths }}
+          key: wizdns-ci-deps-v7-${{ matrix.runner }}-${{ runner.arch }}-${{ steps.fingerprint.outputs.hash }}
+      - uses: ./.github/actions/setup-c-tools
+        if: (env.NEEDS_DEPS == 'true' && steps.deps-cache.outputs.cache-hit != 'true') || (runner.os == 'Linux' && (inputs.suite == 'test-integration' || inputs.suite == 'test-all'))
+        with:
+          nasm: ${{ runner.os == 'Windows' && env.NEEDS_DEPS == 'true' && steps.deps-cache.outputs.cache-hit != 'true' }}
+          strace: ${{ runner.os == 'Linux' && (inputs.suite == 'test-integration' || inputs.suite == 'test-all') }}
+      - uses: ./.github/actions/restore-dep-sources
+        if: env.NEEDS_DEPS == 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+      - name: Build dependencies from prepared sources
+        if: env.NEEDS_DEPS == 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          read -ra targets <<< "$BUILD_TARGETS"
+          for triple in "${targets[@]}"; do
+            args=("-Dtarget=$triple")
+            if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
+            zig build deps "${args[@]}"
+          done
+      - name: Verify installed dependencies
+        if: env.NEEDS_DEPS == 'true'
+        run: |
+          read -ra targets <<< "$BUILD_TARGETS"
+          for triple in "${targets[@]}"; do
+            args=("-Dtarget=$triple")
+            if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
+            zig build deps-verify "${args[@]}"
+          done
+      - uses: actions/cache/save@v5
+        if: env.NEEDS_DEPS == 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ steps.fingerprint.outputs.paths }}
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - name: Run selected tests
+        run: |
+          read -ra targets <<< "$BUILD_TARGETS"
+          for triple in "${targets[@]}"; do
+            args=("-Dtarget=$triple" "-Doptimize=$TEST_OPTIMIZE" -Dcpu=baseline --prefix "zig-out/$triple" --summary all)
+            if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
+            if [[ -n "$TEST_FILTER" ]]; then args+=("-Dtest-filter=$TEST_FILTER"); fi
+            for ((run_idx = 1; run_idx <= TEST_REPEAT; run_idx++)); do
+              echo "::group::$TEST_SUITE ($TEST_OPTIMIZE) / $triple [run $run_idx/$TEST_REPEAT]"
+              if ! zig build "$TEST_SUITE" "${args[@]}"; then
+                echo "::error::$TEST_SUITE failed for $triple on run $run_idx/$TEST_REPEAT"
+                echo '::endgroup::'
+                exit 1
+              fi
+              echo '::endgroup::'
+            done
+          done

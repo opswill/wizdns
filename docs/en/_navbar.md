@@ -1,0 +1,2 @@
+* [Home](/en/)
+* [Chinese](/cn/)

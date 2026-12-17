@@ -1,0 +1,22 @@
+{
+  "listeners": [
+    { "name": "local", "protocol": "udp", "port": 53621, "address": "127.0.0.1" }
+  ],
+  "upstreams": [
+    { "server": { "name": "u1", "address": "127.0.0.1", "protocol": "udp", "port": 53 } }
+  ],
+  "rules": [
+    {
+      "name": "r1",
+      "request": [
+        {
+          "match": { "qname": { "full": ["a.test"] } },
+          "actions": [
+            { "modify": { "remove": ["edns.ecs"] } },
+            { "forward": { "upstream": "u1" } }
+          ]
+        }
+      ]
+    }
+  ]
+}

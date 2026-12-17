@@ -1,0 +1,13 @@
+{
+  "global": {
+    "log": { "level": "info" },
+    "metrics": { "address": "127.0.0.1", "port": 18081 }
+  },
+  "listeners": [
+    { "name": "tcp-main", "protocol": "tcp", "address": "127.0.0.1", "port": 18081 }
+  ],
+  "upstreams": [
+    { "server": { "name": "u1", "protocol": "udp", "address": "127.0.0.1", "port": 53 } }
+  ],
+  "rules": []
+}

@@ -1,0 +1,6 @@
+{
+  "queries": [
+    { "protocol": "doh3", "qname": "doh3.case.test", "qtype": 1, "timeout_ms": 8000 },
+    {"protocol": "doh3", "qname": "answer.doh3.case.test", "qtype": 28, "timeout_ms": 8000, "edns": {"dnssec_ok": true}}
+  ]
+}

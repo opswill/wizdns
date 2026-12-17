@@ -1,0 +1,29 @@
+{
+  "global": { "log": { "level": "info", "output": "dns.log" } },
+  "listeners": [
+    { "name": "udp-main", "protocol": "udp", "address": "127.0.0.1", "port": "__UDP_PORT__" }
+  ],
+  "upstreams": [
+    { "server": { "name": "mock", "address": "127.0.0.1", "protocol": "udp", "port": "__MOCK_UDP_UPSTREAM_PORT__" } }
+  ],
+  "rules": [
+    {
+      "name": "reply-and-modify",
+      "request": [
+        {
+          "match": { "qname": { "full": ["answer-modify.test"] } },
+          "actions": [ { "forward": { "upstream": "mock" } } ]
+        }
+      ],
+      "response": [
+        {
+          "match": { "answer": { "type": ["A"] } },
+          "actions": [
+            { "modify": { "set": { "rdata": { "addr": ["5.6.7.8"] } } } },
+            { "accept": {} }
+          ]
+        }
+      ]
+    }
+  ]
+}

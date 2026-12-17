@@ -1,0 +1,29 @@
+{
+  "global": { "log": { "level": "info", "output": "dns.log" } },
+  "listeners": [
+    { "name": "udp-main", "protocol": "udp", "address": "127.0.0.1", "port": "__UDP_PORT__" }
+  ],
+  "upstreams": [
+    { "server": { "name": "dummy", "address": "127.0.0.1", "protocol": "udp", "port": 9 } }
+  ],
+  "rules": [
+    {
+      "name": "edns-dnssec",
+      "request": [
+        {
+          "match": { "and": [ { "qname": { "full": ["edns-case.test"] } }, { "edns": { "dnssec_ok": true } } ] },
+          "actions": [ { "reject": { "rcode": "REFUSED" } } ]
+        }
+      ]
+    },
+    {
+      "name": "edns-fallback",
+      "request": [
+        {
+          "match": { "qname": { "full": ["edns-case.test"] } },
+          "actions": [ { "reject": { "rcode": "NXDOMAIN" } } ]
+        }
+      ]
+    }
+  ]
+}

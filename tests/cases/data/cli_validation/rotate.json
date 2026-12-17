@@ -1,0 +1,16 @@
+{
+  "global": {
+    "log": {
+      "level": "info",
+      "output": "dns.log",
+      "rotate": { "max_size": 0, "max_files": 1 }
+    }
+  },
+  "listeners": [
+    { "name": "udp-main", "protocol": "udp", "address": "127.0.0.1", "port": 15353 }
+  ],
+  "upstreams": [
+    { "server": { "name": "u1", "protocol": "udp", "address": "127.0.0.1", "port": 53 } }
+  ],
+  "rules": []
+}

@@ -1,0 +1,5 @@
+{
+  "queries": [
+    { "protocol": "udp", "qname": "drop-case.test", "qtype": 1, "timeout_ms": 700 }
+  ]
+}

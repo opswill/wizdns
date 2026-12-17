@@ -1,0 +1,5 @@
+{
+  "expect": [
+    { "rcode": 0, "answer_ip": "10.10.10.10", "answer_ttl": 45 }
+  ]
+}

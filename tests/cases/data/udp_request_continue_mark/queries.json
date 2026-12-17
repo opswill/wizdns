@@ -1,0 +1,5 @@
+{
+  "queries": [
+    { "protocol": "udp", "qname": "continue.mark.case.test", "qtype": 1, "timeout_ms": 5000 }
+  ]
+}

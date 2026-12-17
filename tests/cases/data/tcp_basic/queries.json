@@ -1,0 +1,5 @@
+{
+  "queries": [
+    { "protocol": "tcp", "qname": "tcp.case.test", "qtype": 1, "timeout_ms": 5000 }
+  ]
+}

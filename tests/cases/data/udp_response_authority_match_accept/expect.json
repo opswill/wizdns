@@ -1,0 +1,38 @@
+{
+  "expect": [
+    {
+      "rcode": 0,
+      "answer_ip": "10.0.0.9",
+      "answer_ttl": 90
+    }
+  ],
+  "mock_udp": {
+    "reply": {
+      "answer": [
+        {
+          "name": "authority-accept.test",
+          "rtype": "A",
+          "ttl": 90,
+          "rdata": {
+            "A": [
+              10,
+              0,
+              0,
+              9
+            ]
+          }
+        }
+      ],
+      "authority": [
+        {
+          "name": "authority-accept.test",
+          "rtype": "NS",
+          "ttl": 90,
+          "rdata": {
+            "NS": "ns1.authority-accept.test"
+          }
+        }
+      ]
+    }
+  }
+}

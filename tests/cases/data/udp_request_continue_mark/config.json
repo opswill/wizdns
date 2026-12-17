@@ -1,0 +1,29 @@
+{
+  "global": { "log": { "level": "info", "output": "dns.log" } },
+  "listeners": [
+    { "name": "case-udp", "protocol": "udp", "port": "__UDP_PORT__", "address": "127.0.0.1" }
+  ],
+  "upstreams": [
+    { "server": { "name": "dummy", "address": "127.0.0.1", "protocol": "udp", "port": 9 } }
+  ],
+  "rules": [
+    {
+      "name": "mark",
+      "request": [
+        {
+          "match": { "qname": { "full": ["continue.mark.case.test"] } },
+          "actions": [ { "continue": { "mark": "seen" } } ]
+        }
+      ]
+    },
+    {
+      "name": "match-mark",
+      "request": [
+        {
+          "match": { "mark": "seen" },
+          "actions": [ { "reply": { "rcode": "NOERROR", "answer": [ { "name": "continue.mark.case.test", "type": "A", "data": "10.10.10.10", "ttl": 45 } ] } } ]
+        }
+      ]
+    }
+  ]
+}

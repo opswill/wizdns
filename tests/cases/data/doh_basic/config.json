@@ -1,0 +1,27 @@
+{
+  "global": { "log": { "level": "debug", "output": "dns.log" } },
+  "listeners": [
+    {
+      "name": "case-doh",
+      "protocol": "doh",
+      "port": "__DOH_PORT__",
+      "address": "127.0.0.1",
+      "tls": { "cert_file": "server.crt", "key_file": "server.key", "min_version": "1.2", "alpn_protocols": ["h2"] }
+    }
+  ],
+  "upstreams": [
+    { "server": { "name": "dummy", "address": "127.0.0.1", "protocol": "udp", "port": 9 } }
+  ],
+  "rules": [
+    {
+      "name": "doh_reject_nxdomain",
+      "request": [
+        {
+          "match": { "qname": { "full": ["doh.case.test"] } },
+          "actions": [ { "reject": { "rcode": "NXDOMAIN" } } ]
+        }
+      ]
+    },
+    {"name": "reply_aaaa", "request": [{"match": {"qname": {"full": ["answer.doh.case.test"]}}, "actions": [{"reply": {"rcode": "NOERROR", "answer": [{"type": "AAAA", "ttl": 60, "data": "::1"}]}}]}]}
+  ]
+}

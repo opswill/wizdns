@@ -1,0 +1,20 @@
+{
+  "global": { "log": { "level": "debug", "output": "dns.log" } },
+  "listeners": [
+    { "name": "case-udp", "protocol": "udp", "port": "__UDP_PORT__", "address": "127.0.0.1" }
+  ],
+  "upstreams": [
+    { "server": { "name": "mock", "address": "127.0.0.1", "protocol": "udp", "port": "__MOCK_UDP_UPSTREAM_PORT__" } }
+  ],
+  "rules": [
+    {
+      "name": "forward_all",
+      "request": [
+        {
+          "match": { "qname": { "full": ["forward.udp.to.mock.case.test"] } },
+          "actions": [ { "forward": { "upstream": "mock" } } ]
+        }
+      ]
+    }
+  ]
+}

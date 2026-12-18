@@ -3,25 +3,6 @@ const std = @import("std");
 
 const compat = @import("../../../platform/compat/mod.zig");
 
-pub fn processIncoming(
-    loop: anytype,
-    batch_size: usize,
-    comptime init_fn: anytype,
-    comptime append_fn: anytype,
-    comptime close_fn: anytype,
-) void {
-    std.debug.assert(batch_size == 0 or loop.incoming_drain.capacity != 0);
-    loop.incoming_drain.items.len = loop.incoming.drainTo(loop.incoming_drain.allocatedSlice()[0..@min(batch_size, loop.incoming_drain.capacity)]);
-
-    for (loop.incoming_drain.items) |job| {
-        const conn = init_fn(loop, job) catch continue;
-        append_fn(loop, conn) catch {
-            close_fn(conn);
-            continue;
-        };
-    }
-}
-
 pub fn processResults(
     loop: anytype,
     batch_size: usize,

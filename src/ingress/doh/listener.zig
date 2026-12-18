@@ -14,58 +14,29 @@ const lifecycle = @import("../../runtime/listener/lifecycle.zig");
 const stream_runtime = @import("../../runtime/listener/stream_runtime.zig");
 const platform = @import("../../platform/mod.zig");
 const dns_resolve = platform.compat.dns_resolve;
-const doh_http1 = @import("h1/connection.zig");
 const doh_http2 = @import("h2/connection.zig");
-const stream_handoff = @import("stream/handoff.zig");
 const doh_stream_runtime = @import("stream/runtime.zig");
 const stream_router = @import("stream/router.zig");
 
 const SCOPE = "listener.doh";
 
-// DoH listener 仍然属于 StreamRuntime。
-// ownership 边界如下：
+// DoH stream listener 属于 StreamRuntime：
 // - stream runtime 负责 listen/accept/stop/drain
-// - stream/router 决定 TLS ALPN，stream/runtime 将连接交给对应 poller
-// - H1/H2 poller pool 分别负责已归位的 HTTP/1.1、HTTP/2 连接
+// - W 个统一 StreamPoller 线程同线程完成 TLS ALPN 路由及已归位的 HTTP/1.1、HTTP/2 连接驱动
 
 const MetricsRuntimeCtx = struct {
     runtime: *stream_runtime.Runtime,
-    handoff_storage: *stream_handoff.Queue.Storage,
-    router_pool: ?*doh_stream_runtime.RouterPool = null,
-    h1_poller_pool: ?*doh_http1.PollerPool = null,
-    h2_poller_pool: ?*doh_http2.PollerPool = null,
+    stream_pool: *doh_stream_runtime.StreamPool,
+    h2_streams: ?*doh_http2.StreamStorage = null,
     ingress_peak: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     result_peak: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     fn snapshot(ctx_ptr: *anyopaque) metrics_lib.ListenerRuntimeSnapshot {
         const ctx: *MetricsRuntimeCtx = @ptrCast(@alignCast(ctx_ptr));
-        var ingress: runtime_metrics.QueueMetrics = .{};
-        var result: runtime_metrics.QueueMetrics = .{};
+        const queue_stats = ctx.stream_pool.queueStats();
+        var ingress = queue_stats.ingress;
+        var result = queue_stats.result;
 
-        if (ctx.router_pool) |pool| {
-            const queue_stats = pool.queueStats();
-            ingress.depth += queue_stats.ingress.depth;
-            ingress.dropped += queue_stats.ingress.dropped;
-            ingress.max_len += queue_stats.ingress.max_len;
-        }
-        if (ctx.h1_poller_pool) |pool| {
-            const queue_stats = pool.queueStats();
-            ingress.depth += queue_stats.ingress.depth;
-            ingress.dropped += queue_stats.ingress.dropped;
-            result.depth += queue_stats.result.depth;
-            result.dropped += queue_stats.result.dropped;
-            result.max_len += queue_stats.result.max_len;
-        }
-        if (ctx.h2_poller_pool) |pool| {
-            const queue_stats = pool.queueStats();
-            ingress.depth += queue_stats.ingress.depth;
-            ingress.dropped += queue_stats.ingress.dropped;
-            result.depth += queue_stats.result.depth;
-            result.dropped += queue_stats.result.dropped;
-            result.max_len += queue_stats.result.max_len;
-        }
-
-        ingress.max_len += ctx.handoff_storage.slots.len;
         ingress.peak = runtime_metrics.observePeak(&ctx.ingress_peak, ingress.depth);
         result.peak = runtime_metrics.observePeak(&ctx.result_peak, result.depth);
 
@@ -74,34 +45,29 @@ const MetricsRuntimeCtx = struct {
             ingress,
             result,
         );
-        if (ctx.h2_poller_pool) |pool| {
-            const streams = pool.pollers[0].streams.snapshot();
-            snapshot_value.h2_stream_capacity = streams.capacity;
-            snapshot_value.h2_stream_used = streams.used;
-            snapshot_value.h2_stream_rejected = streams.rejected;
+        if (ctx.h2_streams) |streams| {
+            const h2_stats = streams.snapshot();
+            snapshot_value.h2_stream_capacity = h2_stats.capacity;
+            snapshot_value.h2_stream_used = h2_stats.used;
+            snapshot_value.h2_stream_rejected = h2_stats.rejected;
         }
         return snapshot_value;
     }
 };
 
-pub const MAX_ROUTER_POLLER_COUNT: usize = 2;
-
 pub const StreamTopology = struct {
-    router_pollers: usize,
-    h1_pollers: usize,
-    h2_pollers: usize,
+    pollers: usize,
+    http1: bool,
+    http2: bool,
     total_pollers: usize,
 };
 
 pub fn streamTopology(workers: usize, http: @import("../../wire/mod.zig").alpn.DohVersions) StreamTopology {
-    const router_pollers = @min(workers, MAX_ROUTER_POLLER_COUNT);
-    const h1_pollers = if (http.http1) workers else 0;
-    const h2_pollers = if (http.http2) workers else 0;
     return .{
-        .router_pollers = router_pollers,
-        .h1_pollers = h1_pollers,
-        .h2_pollers = h2_pollers,
-        .total_pollers = router_pollers + h1_pollers + h2_pollers,
+        .pollers = workers,
+        .http1 = http.http1,
+        .http2 = http.http2,
+        .total_pollers = workers,
     };
 }
 
@@ -124,11 +90,6 @@ pub fn run(
     const runtime_budget = runtime_core;
     const h2_max_concurrent_streams: u32 = @intCast(runtime_budget.capacity);
     const topology = streamTopology(runtime_core.workers, http);
-    const router_poller_count = topology.router_pollers;
-    const h1_enabled = http.http1;
-    const h2_enabled = http.http2;
-    const h1_poller_count = topology.h1_pollers;
-    const h2_poller_count = topology.h2_pollers;
 
     var runtime = try stream_runtime.Runtime.init(allocator, .{
         .poller_count = topology.total_pollers,
@@ -140,90 +101,32 @@ pub fn run(
         (2 * runtime_budget.capacity),
     );
     runtime.runtime_metrics.report_query_capacity = context.report_query_capacity;
-    logger.info(SCOPE, "DoH stream 拓扑: router_pollers={d} h1_pollers={d} h2_pollers={d}", .{ router_poller_count, h1_poller_count, h2_poller_count });
+    logger.info(SCOPE, "DoH stream 拓扑: pollers={d} http1={} http2={}", .{ topology.pollers, topology.http1, topology.http2 });
 
-    var handoff_storage = try stream_handoff.Queue.Storage.init(allocator, runtime_core.capacity);
-    defer handoff_storage.deinit();
-
-    var h2_streams: ?doh_http2.StreamStorage = if (h2_enabled) try doh_http2.StreamStorage.init(allocator, 2 * runtime_core.capacity) else null;
+    var h2_streams: ?doh_http2.StreamStorage = if (http.http2) try doh_http2.StreamStorage.init(allocator, 2 * runtime_core.capacity) else null;
     defer if (h2_streams) |*streams| streams.deinit();
 
-    var h2_poller_pool: doh_http2.PollerPool = undefined;
-    if (h2_enabled) h2_poller_pool.init(
-        allocator,
-        h2_poller_count,
-        .{
-            .allocator = allocator,
-            .runtime = &runtime,
-            .incoming_storage = &handoff_storage,
-            .max_concurrent_streams = h2_max_concurrent_streams,
-            .streams = &h2_streams.?,
-        },
-    ) catch |err| {
-        logger.err(SCOPE, "初始化 poller 池失败: protocol=http2 error={s}", .{@errorName(err)});
-        return err;
-    };
-    defer if (h2_enabled) h2_poller_pool.stop();
-
-    var h2_handoff_target = stream_handoff.Target{
-        .context = @ptrCast(&h2_poller_pool),
-        .submit_fn = struct {
-            fn f(ctx: *anyopaque, job: stream_handoff.ConnectionJob) !void {
-                const pool: *doh_http2.PollerPool = @ptrCast(@alignCast(ctx));
-                try pool.submit(job);
-            }
-        }.f,
-    };
-
-    var h1_poller_pool: doh_http1.PollerPool = undefined;
-    if (h1_enabled) h1_poller_pool.init(
-        allocator,
-        h1_poller_count,
-        .{
-            .allocator = allocator,
-            .runtime = &runtime,
-            .dispatcher = dispatcher,
-            .listener_name = listener_name,
-            .incoming_storage = &handoff_storage,
-        },
-    ) catch |err| {
-        logger.err(SCOPE, "初始化 poller 池失败: protocol=http1 error={s}", .{@errorName(err)});
-        return err;
-    };
-    defer if (h1_enabled) h1_poller_pool.stop();
-
-    var h1_handoff_target = stream_handoff.Target{
-        .context = @ptrCast(&h1_poller_pool),
-        .submit_fn = struct {
-            fn f(ctx: *anyopaque, job: stream_handoff.ConnectionJob) !void {
-                const pool: *doh_http1.PollerPool = @ptrCast(@alignCast(ctx));
-                try pool.submit(job);
-            }
-        }.f,
-    };
-
-    var router_pool: doh_stream_runtime.RouterPool = undefined;
-    router_pool.init(
+    var stream_pool: doh_stream_runtime.StreamPool = undefined;
+    stream_pool.init(
         allocator,
         &runtime,
-        router_poller_count,
+        topology.pollers,
+        http,
         dispatcher,
         listener_name,
         &tls_ctx,
-        if (h1_enabled) &h1_handoff_target else null,
-        if (h2_enabled) &h2_handoff_target else null,
+        h2_max_concurrent_streams,
+        if (h2_streams != null) &h2_streams.? else null,
     ) catch |err| {
-        logger.err(SCOPE, "初始化 DoH stream router 失败: error={s}", .{@errorName(err)});
+        logger.err(SCOPE, "初始化 DoH stream poller 池失败: error={s}", .{@errorName(err)});
         return err;
     };
-    defer router_pool.stop();
+    defer stream_pool.stop();
 
     var metrics_runtime_ctx = MetricsRuntimeCtx{
         .runtime = &runtime,
-        .handoff_storage = &handoff_storage,
-        .router_pool = &router_pool,
-        .h1_poller_pool = if (h1_enabled) &h1_poller_pool else null,
-        .h2_poller_pool = if (h2_enabled) &h2_poller_pool else null,
+        .stream_pool = &stream_pool,
+        .h2_streams = if (h2_streams != null) &h2_streams.? else null,
     };
     const runtime_metrics_collector = metrics_registry.metricsCollector();
     if (runtime_metrics_collector) |collector| {
@@ -231,5 +134,5 @@ pub fn run(
     }
     defer if (runtime_metrics_collector) |collector| collector.detachListenerRuntime(listener_name, @ptrCast(&metrics_runtime_ctx));
 
-    try doh_stream_runtime.run(&runtime, addr, listener_name, context.startup_latch, &router_pool);
+    try doh_stream_runtime.run(&runtime, addr, listener_name, context.startup_latch, &stream_pool);
 }

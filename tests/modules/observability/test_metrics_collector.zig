@@ -32,18 +32,15 @@ test "global.metrics: initialization allocation failures release resources once"
     try std.testing.checkAllAllocationFailures(std.testing.allocator, initCollectorWithAllocationFailures, .{});
 }
 
-test "global.metrics: sampler stop interrupts the sampling wait and clears history" {
+test "global.metrics: process sampler records samples and reset clears history" {
     const collector = try metrics.MetricsCollector.init(std.testing.io, std.testing.allocator, &.{}, &.{}, &.{});
     defer collector.deinit();
-    // Queue a wakeup without stopping, then verify shutdown remains independent of the sample deadline.
-    collector.process_sampler.wakeup.trigger();
-    const start = wizdns.platform.compat.time.monotonicNs();
-    collector.process_sampler.stop();
-    const elapsed = wizdns.platform.compat.time.monotonicNs() - start;
-    try std.testing.expect(elapsed < 5 * std.time.ns_per_s);
-    try std.testing.expect(collector.process_sampler.thread == null);
+    try std.testing.expectEqual(@as(usize, 1), collector.process_sampler.cpu_samples_len);
+    collector.process_sampler.recordCpuSample();
+    try std.testing.expectEqual(@as(usize, 2), collector.process_sampler.cpu_samples_len);
+    collector.process_sampler.reset();
     try std.testing.expectEqual(@as(usize, 0), collector.process_sampler.cpu_samples_len);
-    collector.process_sampler.stop();
+    collector.process_sampler.reset();
 }
 
 test "global.metrics: top domain tracker keeps strongest candidates" {

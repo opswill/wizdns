@@ -111,7 +111,7 @@ fn shutdown(fault: ?process_trace.Fault) !void {
     }
     if (fault != null) {
         try process.expectPollBackend(&tmp, "wizdns-config.json.stderr.log");
-        for ([_][]const u8{ "metrics_http", "UDP", "TCP", "DoT", "DoH-stream", "HTTP/1.1", "HTTP/2", "QUIC-socket", "QUIC-connection", "resolver" }) |owner| try std.testing.expect(std.mem.indexOf(u8, log, try a.print("event backend: owner={s} id=", .{owner})) != null);
+        for ([_][]const u8{ "metrics_http", "UDP", "TCP", "DoT", "DoH-stream", "QUIC-socket", "QUIC-connection", "resolver" }) |owner| try std.testing.expect(std.mem.indexOf(u8, log, try a.print("event backend: owner={s} id=", .{owner})) != null);
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "event backend: owner=QUIC-socket id=0 kind=poll"));
         for (0..2) |id| try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, try a.print("event backend: owner=QUIC-connection id={d} kind=poll", .{id})));
     }

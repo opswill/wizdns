@@ -2,20 +2,14 @@
 
 const std = @import("std");
 const platform = @import("../platform/mod.zig");
-const logger = @import("logger.zig");
 const snapshots = @import("metrics_snapshots.zig");
-const runtime_threading = @import("../runtime/threading.zig");
 
-const SCOPE = "observability.metrics_process";
-
-const compat_poll = platform.compat.poll;
 const compat_process = platform.compat.process;
 const compat_socket = platform.compat.socket;
 const compat_time = platform.compat.time;
-const compat_wakeup = platform.compat.wakeup;
 
 const PROCESS_CPU_WINDOW_NS: u64 = 30 * std.time.ns_per_s;
-const PROCESS_SAMPLE_INTERVAL_NS: u64 = 10 * std.time.ns_per_s;
+pub const PROCESS_SAMPLE_INTERVAL_NS: u64 = 10 * std.time.ns_per_s;
 const PROCESS_SAMPLE_CAPACITY: usize = PROCESS_CPU_WINDOW_NS / PROCESS_SAMPLE_INTERVAL_NS + 1;
 
 const ProcessSnapshot = snapshots.ProcessSnapshot;
@@ -27,38 +21,24 @@ const ProcessCpuSample = struct {
 
 pub const ProcessSampler = struct {
     io: std.Io,
-    stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    thread: ?std.Thread = null,
-    wakeup: compat_wakeup.WakeupSocket,
     mutex: std.Io.Mutex = .init,
     cpu_samples: [PROCESS_SAMPLE_CAPACITY]ProcessCpuSample = @splat(.{}),
     cpu_samples_len: usize = 0,
     cpu_samples_next: usize = 0,
 
-    pub fn init(io: std.Io) !ProcessSampler {
-        return .{
-            .io = io,
-            .wakeup = try compat_wakeup.WakeupSocket.init(),
-        };
+    pub fn init(io: std.Io) ProcessSampler {
+        return .{ .io = io };
     }
 
     pub fn deinit(self: *ProcessSampler) void {
-        self.stop();
-        self.wakeup.deinit();
+        self.reset();
     }
 
-    pub fn start(self: *ProcessSampler) !void {
-        self.stop_requested.store(false, .release);
-        self.thread = try runtime_threading.spawn(samplerMain, .{self});
-    }
-
-    pub fn stop(self: *ProcessSampler) void {
-        self.stop_requested.store(true, .release);
-        self.wakeup.trigger();
-        if (self.thread) |thread| {
-            thread.join();
-            self.thread = null;
-        }
+    pub fn reset(self: *ProcessSampler) void {
+        self.mutex.lockUncancelable(self.io);
+        self.cpu_samples_len = 0;
+        self.cpu_samples_next = 0;
+        self.mutex.unlock(self.io);
     }
 
     pub fn recordCpuSample(self: *ProcessSampler) void {
@@ -132,47 +112,6 @@ pub const ProcessSampler = struct {
         } else |_| {}
 
         return process_snapshot;
-    }
-
-    fn samplerMain(self: *ProcessSampler) void {
-        defer {
-            self.mutex.lockUncancelable(self.io);
-            self.cpu_samples_len = 0;
-            self.cpu_samples_next = 0;
-            self.mutex.unlock(self.io);
-        }
-
-        var next_sample_ns = compat_time.monotonicNs() + PROCESS_SAMPLE_INTERVAL_NS;
-        while (!self.stop_requested.load(.acquire)) {
-            var fds = [_]compat_poll.pollfd{.{
-                .fd = self.wakeup.recv_sock,
-                .events = @intCast(compat_poll.POLL.IN),
-                .revents = 0,
-            }};
-            const timeout_ms = compat_time.pollTimeoutMs(next_sample_ns -| compat_time.monotonicNs());
-            const ready = compat_poll.poll(&fds, timeout_ms) catch |err| {
-                if (err == error.Interrupted) continue;
-                logger.err(SCOPE, "进程指标采样 poll 失败: error={s}", .{@errorName(err)});
-                break;
-            };
-            if (ready != 0 and compat_poll.hasError(fds[0].revents)) {
-                logger.err(SCOPE, "进程指标采样 wakeup fd 失效: revents={d}", .{fds[0].revents});
-                break;
-            }
-            const input_mask: compat_poll.Revents = @intCast(compat_poll.POLL.IN);
-            if (ready != 0 and (fds[0].revents & input_mask) != 0) {
-                self.wakeup.drain() catch |err| {
-                    logger.err(SCOPE, "进程指标采样 wakeup 消费失败: error={s}", .{@errorName(err)});
-                    break;
-                };
-            }
-            if (self.stop_requested.load(.acquire)) break;
-            const now_ns = compat_time.monotonicNs();
-            if (now_ns < next_sample_ns) continue;
-
-            self.recordCpuSample();
-            next_sample_ns = compat_time.monotonicNs() + PROCESS_SAMPLE_INTERVAL_NS;
-        }
     }
 
     fn computeCpuUsagePercent(self: *const ProcessSampler, current_cpu: compat_process.ProcessCpuStats, current_monotonic_ns: u64, logical_cpu_count: usize) f64 {

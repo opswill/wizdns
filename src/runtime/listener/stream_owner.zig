@@ -23,6 +23,7 @@ pub const Owner = struct {
         pending_ready: ?i16 = null,
         ready_link: intrusive_list.Link(@This()) = .{},
         expired: bool = false,
+        tag: u8 = 0,
         expired_link: intrusive_list.Link(@This()) = .{},
     };
     ready: intrusive_list.List(Record, "ready_link") = .{},
@@ -56,6 +57,29 @@ pub const Owner = struct {
     pub fn connection(self: *Owner, comptime T: type, slot: usize) ?*T {
         const record = self.registration(slot) orelse return null;
         return @ptrCast(@alignCast(record.connection.?));
+    }
+
+    pub fn setTag(self: *Owner, slot: usize, tag_value: u8) void {
+        const record = self.registration(slot) orelse return;
+        record.tag = tag_value;
+    }
+
+    pub fn tag(self: *const Owner, slot: usize) u8 {
+        _ = self.loop.objectForSlot(slot) orelse return 0;
+        return self.loop.payloads[slot].tag;
+    }
+
+    /// Rebind an adopted socket slot to a new protocol object on the same owner thread without detaching.
+    pub fn rebind(self: *Owner, slot: usize, fd: compat.socket.socket_t, connection_ptr: *anyopaque, tag_value: u8) !void {
+        const record = self.registration(slot) orelse return error.UnknownRegistration;
+        if (record.fd != fd) return error.SocketIdentityChanged;
+        if (record.detaching) return error.UnknownRegistration;
+        self.clearReady(record);
+        self.clearExpired(record);
+        try self.loop.setDeadline(record.object.?, null);
+        record.deadline_ns = null;
+        record.connection = connection_ptr;
+        record.tag = tag_value;
     }
 
     fn registration(self: *Owner, slot: usize) ?*Record {

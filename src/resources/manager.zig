@@ -491,6 +491,21 @@ pub const ResourceManager = struct {
         return .{ .response = response };
     }
 
+    /// 检查是否存在需要后台自动更新或重载的资源。
+    pub fn hasAutoUpdateResources(self: *ResourceManager) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var iter = self.resources.iterator();
+        while (iter.next()) |entry| {
+            const res = entry.value_ptr.*;
+            if (res.auto_update_interval_seconds) |interval_sec| {
+                if (interval_sec > 0) return true;
+            }
+        }
+        return false;
+    }
+
     /// 启动自动更新线程（用于 remote 和 local auto_reload）
     pub fn startAutoUpdate(self: *ResourceManager) !std.Thread {
         const context: auto_update.Context = .{

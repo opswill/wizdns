@@ -167,8 +167,7 @@ pub const MetricsCollector = struct {
             counter.* = compat_atomic.Value(u64).init(0);
         }
 
-        var process_sampler = try metrics_process.ProcessSampler.init(io);
-        errdefer process_sampler.deinit();
+        const process_sampler = metrics_process.ProcessSampler.init(io);
 
         var instance_id: [16]u8 = undefined;
         platform.compat.random.bytes(&instance_id);
@@ -219,7 +218,6 @@ pub const MetricsCollector = struct {
         }
 
         self.process_sampler.recordCpuSample();
-        try self.process_sampler.start();
         return self;
     }
 

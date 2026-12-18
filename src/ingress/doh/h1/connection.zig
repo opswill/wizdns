@@ -12,7 +12,6 @@ const platform = @import("../../../platform/mod.zig");
 const response_body_mod = @import("../../../runtime/response_body.zig");
 const runtime_common = @import("../../../runtime/listener/mod.zig");
 const owner_mailbox = @import("../../../runtime/owner_mailbox.zig");
-const shared_queue = @import("../../../runtime/shared_queue.zig");
 const stream_connection = @import("../../../runtime/listener/stream_connection.zig");
 const stream_runtime = @import("../../../runtime/listener/stream_runtime.zig");
 const stream_vtable_runtime = @import("../../../runtime/listener/stream_vtable_runtime.zig");
@@ -24,9 +23,8 @@ const close_mod = @import("close.zig");
 const connection_flow = @import("connection_flow.zig");
 const connection_resources = @import("connection_resources.zig");
 const pending_request = @import("pending_request.zig");
-const pool_mod = @import("../stream/poller_pool.zig");
+const poller_logging = @import("poller_logging.zig");
 const poller_work = @import("poller_work.zig");
-const poller_loop = @import("poller_loop.zig");
 const poller_state = @import("poller_state.zig");
 const reader = @import("reader.zig");
 const adapter = @import("adapter.zig");
@@ -50,7 +48,6 @@ const HTTP1_MAX_READ_STEPS_PER_EVENT: usize = 8;
 const HTTP1_MAX_WRITE_STEPS_PER_EVENT: usize = 8;
 
 const ConnectionJob = stream_handoff.ConnectionJob;
-const IncomingQueue = shared_queue.Queue(ConnectionJob);
 
 const ConnPhase = enum {
     reading,
@@ -275,34 +272,18 @@ const Request = adapter.Request;
 const connBufferedLen = reader.connBufferedLen;
 const connHasPendingInput = reader.connHasPendingInput;
 
-const Poller = poller_state.Poller(struct {
+pub const Poller = poller_state.Poller(struct {
     pub const StreamRuntime = stream_runtime.Runtime;
     pub const Dispatcher = query_mod.Dispatcher;
     pub const ConnState = ConnectionState;
-    pub const ConnJob = ConnectionJob;
-    pub const InQueue = IncomingQueue;
     pub const ResQueue = ResultQueue;
     pub const MboxEvent = MailboxEvent;
     pub const AsyncEvent = AsyncResultEvent;
     pub const InlineResultCtx = Http1InlineResultCtx;
     pub const Stats = PollerStats;
-
-    pub const runMain = pollerMain;
 });
 
-fn initPoller(poller: *Poller, poller_id: usize, init_ctx: anytype) !void {
-    try poller.init(
-        init_ctx.base.allocator,
-        init_ctx.base.runtime,
-        poller_id,
-        init_ctx.base.dispatcher,
-        init_ctx.base.listener_name,
-        init_ctx.base.incoming_storage,
-        init_ctx.result_storage,
-    );
-}
-
-pub const PollerPool = pool_mod.Pool(Poller, ConnectionJob, initPoller);
+pub const ResultStorage = Poller.ResultStorage;
 
 const RequestFlow = request_flow.Handler(struct {
     pub const scope = SCOPE;
@@ -446,24 +427,61 @@ const HTTP1_STREAM_VTABLE = vtable_mod.make(
     closeConnWithStreamReason,
 );
 
-fn pollerMain(loop: *Poller) void {
-    poller_loop.run(
-        ConnectionState,
+pub fn processWork(loop: *Poller) void {
+    poller_work.processResults(
         loop,
-        SCOPE,
-        HTTP1_STREAM_VTABLE,
         platform.compat.events.MAX_BATCH_EVENTS,
-        initIncomingConnection,
-        appendIncomingConnection,
-        closeAndFinalizeImmediately,
         applyAsyncResult,
+        finalizeClosedConnection,
+    );
+    poller_work.processDeferred(
+        loop,
+        platform.compat.events.MAX_BATCH_EVENTS,
         driveDeferredConnection,
         finalizeClosedConnection,
-        timeoutReason,
-        timeoutReasonLabel,
-        closeAllOpenConnections,
-        driveErrorReason,
     );
+}
+
+pub fn handleReady(loop: *Poller, slot: usize, flags: i16) void {
+    const conn = loop.event_backend.connection(ConnectionState, slot) orelse return;
+    stream_vtable_runtime.handleVTablePollEvent(ConnectionState, loop, SCOPE, "HTTP/1.1", HTTP1_STREAM_VTABLE, @ptrCast(loop), conn, flags, driveErrorReason);
+}
+
+pub fn handleExpired(loop: *Poller, slot: usize, now_ns: u64) void {
+    const conn = loop.event_backend.connection(ConnectionState, slot) orelse return;
+    const state = HTTP1_STREAM_VTABLE.current_state(@ptrCast(loop), @ptrCast(conn));
+    if (state.closed) return;
+    const deadline_ns = state.deadline_ns orelse return;
+    if (deadline_ns > now_ns) {
+        loop.event_backend.setDeadline(slot, deadline_ns) catch {
+            http1CloseConnection(loop, conn, .internal_error, "更新超时定时器失败");
+        };
+        return;
+    }
+    http1CloseConnection(loop, conn, timeoutReason(conn), timeoutReasonLabel(conn));
+}
+
+pub fn closeAll(loop: *Poller) void {
+    closeAllOpenConnections(loop);
+}
+
+pub fn finish(loop: *Poller) void {
+    closeAllOpenConnections(loop);
+    poller_work.processResults(
+        loop,
+        platform.compat.events.MAX_BATCH_EVENTS,
+        applyAsyncResult,
+        finalizeClosedConnection,
+    );
+    poller_logging.logPollerStats(loop);
+}
+
+pub fn hasPendingWork(loop: *const Poller) bool {
+    return loop.results.hasPending() or loop.deferred.len != 0;
+}
+
+pub fn isDrained(loop: *Poller) bool {
+    return loop.all_conns.len == 0 and loop.results.state().live == 0 and loop.deferred.len == 0;
 }
 
 fn driveReadable(loop: *Poller, conn: *ConnectionState) void {
@@ -551,18 +569,15 @@ fn finalizeClosedConnection(loop: *Poller, conn: *ConnectionState) void {
     stream_vtable_runtime.finalizeVTableConnection(ConnectionState, loop, HTTP1_STREAM_VTABLE, @ptrCast(loop), conn);
 }
 
-fn appendConnection(loop: *Poller, conn: *ConnectionState) !void {
-    try stream_vtable_runtime.appendVTableConnection(ConnectionState, loop, HTTP1_STREAM_VTABLE, @ptrCast(loop), conn);
-}
-
 fn http1UpdatePollRegistration(loop: *Poller, conn: *ConnectionState) !void {
     try stream_vtable_runtime.refreshVTablePollRegistration(ConnectionState, loop, HTTP1_STREAM_VTABLE, @ptrCast(loop), conn);
 }
 
-fn initIncomingConnection(loop: *Poller, job: ConnectionJob) !*ConnectionState {
-    const conn = loop.allocator.create(ConnectionState) catch |err| {
-        stream_handoff.cleanupConnectionJob(job, false);
-        return err;
+pub fn adoptRouted(loop: *Poller, slot: usize, tag_value: u8, job: ConnectionJob) void {
+    const conn = loop.allocator.create(ConnectionState) catch {
+        loop.event_backend.unregister(slot);
+        stream_handoff.cleanupAdoptedJob(job);
+        return;
     };
     conn.* = ConnectionState.init(
         loop.allocator,
@@ -570,26 +585,44 @@ fn initIncomingConnection(loop: *Poller, job: ConnectionJob) !*ConnectionState {
         loop.dispatcher,
         loop.listener_name,
         job,
-    ) catch |err| {
+    ) catch {
         loop.allocator.destroy(conn);
-        stream_handoff.cleanupConnectionJob(job, false);
-        return err;
+        loop.event_backend.unregister(slot);
+        stream_handoff.cleanupAdoptedJob(job);
+        return;
     };
     conn.admission = job.admission;
     conn.owner_poller = loop;
-    return conn;
-}
+    conn.socket_owned = false;
 
-fn appendIncomingConnection(loop: *Poller, conn: *ConnectionState) !void {
-    try appendConnection(loop, conn);
+    loop.connections_index.add(conn) catch {
+        loop.event_backend.unregister(slot);
+        conn.markClosed(false);
+        stream_connection.destroy(conn);
+        return;
+    };
+    loop.event_backend.rebind(slot, conn.tls_session.socket_fd, conn, tag_value) catch {
+        _ = loop.connections_index.remove(conn);
+        loop.event_backend.unregister(slot);
+        conn.markClosed(false);
+        stream_connection.destroy(conn);
+        return;
+    };
+    conn.slot_index = slot;
+    loop.all_conns.push(conn);
     loop.stats.accepted += 1;
     loop.stats.live_peak = @max(loop.stats.live_peak, loop.all_conns.len);
     if (metrics_registry.metricsCollector()) |collector| {
         collector.noteConnectionAccepted(conn.listener_name);
     }
-}
 
-fn closeAndFinalizeImmediately(conn: *ConnectionState) void {
-    conn.markClosed(false);
-    stream_connection.destroy(conn);
+    http1UpdatePollRegistration(loop, conn) catch {
+        http1CloseConnection(loop, conn, .internal_error, "更新 HTTP/1.1 事件失败");
+        return;
+    };
+    if (conn.tls_session.hasPendingPlaintext()) {
+        loop.event_backend.requestWork(slot) catch {
+            http1CloseConnection(loop, conn, .internal_error, "调度 HTTP/1.1 待读事件失败");
+        };
+    }
 }

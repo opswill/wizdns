@@ -20,12 +20,12 @@ fn printHelp() void {
         \\
     ;
 
-    platform.compat.console.print("{s}", .{msg});
+    platform.compat.console.printStdout("{s}", .{msg});
 }
 
 fn printVersion() void {
     const v = builtin.zig_version;
-    platform.compat.console.print(
+    platform.compat.console.printStdout(
         "wizdns {s} (built with zig {d}.{d}.{d})\n",
         .{ build_options.version, v.major, v.minor, v.patch },
     );

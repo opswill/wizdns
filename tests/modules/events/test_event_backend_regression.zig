@@ -25,7 +25,7 @@ test "event backend: readiness retirement and repeated token slot reuse" {
     const backend = &backend_state.backend;
     var output: [2]events.Event = undefined;
     for (0..8) |generation| {
-        const token: u64 = std.math.maxInt(u64) - generation;
+        const token: u64 = std.math.maxInt(u64) - @as(u64, generation);
         try backend.register(endpoint.recv_sock, .{ .slot = 0, .token = token }, .{ .read = true });
         try std.testing.expectError(error.CapacityExceeded, backend.register(endpoint.send_sock, .{ .slot = 1, .token = 100 }, .{ .read = true }));
         endpoint.trigger();

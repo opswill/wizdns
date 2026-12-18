@@ -48,12 +48,13 @@ Images support `linux/amd64` and `linux/arm64`. Save your configuration as `conf
 docker run -d \
   --name wizdns \
   --restart unless-stopped \
+  -e TZ=Asia/Shanghai \
   -p 53:53/udp \
   -v "$(pwd)/config.json:/etc/wizdns/config.json:ro" \
   ghcr.io/opswill/wizdns:latest
 ```
 
-This maps only UDP 53. The container configuration should listen on `0.0.0.0:53`; adjust the localhost port 5353 configuration from Quick Start accordingly. Add mappings for other configured protocols and ports. `latest` tracks stable releases; use a specific version tag to pin deployments. Provide separate writable mounts for logs, resource caches and other writable paths.
+This maps only UDP 53. The container configuration should listen on `0.0.0.0:53`; adjust the localhost port 5353 configuration from Quick Start accordingly. Add mappings for other configured protocols and ports. The image includes `tzdata`: set `-e TZ=Asia/Shanghai` (or `UTC+08:00`, or mount `/etc/localtime`) to configure the default timezone for log timestamps, daily rotation, and `time_range` rules that omit `timezone`; rules may also specify IANA timezone names directly. `latest` tracks stable releases; use a specific version tag to pin deployments. Provide separate writable mounts for logs, resource caches and other writable paths.
 
 ## Install from source
 

@@ -2,7 +2,7 @@ FROM alpine:3.22
 
 ARG TARGETARCH
 
-RUN apk add --no-cache ca-certificates
+RUN apk add --no-cache ca-certificates tzdata
 
 COPY --chmod=0755 docker-bin/${TARGETARCH}/wizdns /usr/local/bin/wizdns
 COPY config.json /etc/wizdns/config.json

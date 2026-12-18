@@ -143,6 +143,11 @@ const windows_time = if (builtin.os.tag == .windows)
         // Zig 0.16 的 std.os.windows.kernel32 不再稳定暴露所有符号，
         // 所以这里显式声明需要的 API，避免随 stdlib 结构变化而编译失败。
         extern "kernel32" fn SleepEx(dwMilliseconds: u32, bAlertable: i32) callconv(.winapi) u32;
+        extern "kernel32" fn GetEnvironmentVariableW(
+            lpName: [*:0]const u16,
+            lpBuffer: [*]u16,
+            nSize: u32,
+        ) callconv(.winapi) u32;
 
         pub const TIME_ZONE_ID_INVALID: u32 = 0xFFFFFFFF;
         pub const TIME_ZONE_ID_UNKNOWN: u32 = 0;
@@ -198,27 +203,79 @@ pub const Timezone = union(enum) {
     }
 };
 
+const SystemTimezone = union(enum) {
+    os_native,
+    fixed: i32,
+    iana: tzlib.TZInfo,
+};
+
 var system_timezone_mutex: std.Io.Mutex = .init;
 var system_timezone_ready: std.atomic.Value(bool) = .init(false);
-var system_timezone_is_utc: bool = false;
-var system_timezone: tzlib.TZInfo = undefined;
+var system_timezone: SystemTimezone = .os_native;
 
-// Published once and retained for the process lifetime; falls back to UTC when /etc/localtime is absent.
-fn getSystemTimezone() !?*const tzlib.TZInfo {
-    if (system_timezone_ready.load(.acquire)) return if (system_timezone_is_utc) null else &system_timezone;
+fn readTzEnv(buf: []u8) ?[]const u8 {
+    if (builtin.os.tag == .windows) {
+        var wbuf: [128]u16 = undefined;
+        const name = std.unicode.utf8ToUtf16LeStringLiteral("TZ");
+        const n = windows_time.GetEnvironmentVariableW(name, &wbuf, wbuf.len);
+        if (n == 0 or n >= wbuf.len) return null;
+        const len = std.unicode.utf16LeToUtf8(buf, wbuf[0..n]) catch return null;
+        return if (len == 0) null else buf[0..len];
+    }
+
+    const raw = std.c.getenv("TZ") orelse return null;
+    const slice = std.mem.sliceTo(raw, 0);
+    if (slice.len == 0 or slice.len > buf.len) return null;
+    @memcpy(buf[0..slice.len], slice);
+    return buf[0..slice.len];
+}
+
+fn resolveTzEnv(allocator: std.mem.Allocator, value: []const u8) ?SystemTimezone {
+    const trimmed = if (value[0] == ':') value[1..] else value;
+    if (trimmed.len == 0) return null;
+
+    const cfg = parseTimezoneConfig(trimmed) catch |err| {
+        console.print("忽略不支持的 TZ 环境变量 '{s}': {}\n", .{ value, err });
+        return null;
+    };
+    return switch (cfg.kind) {
+        .fixed_offset => .{ .fixed = cfg.offset_seconds },
+        .iana_name => .{
+            .iana = tzlib.loadTimeZoneByName(allocator, cfg.name) catch |err| {
+                console.print("加载 TZ 环境变量时区 '{s}' 失败: {}，将回退到系统默认时区\n", .{ value, err });
+                return null;
+            },
+        },
+    };
+}
+
+// Published once and retained for the process lifetime.
+// Checks TZ first (converged syntax), then falls back to OS local timezone (/etc/localtime or Win32; UTC if absent).
+fn getSystemTimezone() !*const SystemTimezone {
+    if (system_timezone_ready.load(.acquire)) return &system_timezone;
     system_timezone_mutex.lockUncancelable(std.Options.debug_io);
     defer system_timezone_mutex.unlock(std.Options.debug_io);
     if (!system_timezone_ready.load(.monotonic)) {
-        if (tzlib.loadTimeZoneByName(std.heap.page_allocator, null)) |loaded| {
-            system_timezone = loaded;
-            system_timezone_is_utc = false;
+        var env_buf: [256]u8 = undefined;
+        if (readTzEnv(&env_buf)) |env_value| {
+            if (resolveTzEnv(std.heap.page_allocator, env_value)) |resolved| {
+                system_timezone = resolved;
+                system_timezone_ready.store(true, .release);
+                return &system_timezone;
+            }
+        }
+
+        if (builtin.os.tag == .windows) {
+            system_timezone = .os_native;
+        } else if (tzlib.loadTimeZoneByName(std.heap.page_allocator, null)) |loaded| {
+            system_timezone = .{ .iana = loaded };
         } else |err| switch (err) {
-            error.FileNotFound => system_timezone_is_utc = true,
+            error.FileNotFound => system_timezone = .os_native,
             else => return err,
         }
         system_timezone_ready.store(true, .release);
     }
-    return if (system_timezone_is_utc) null else &system_timezone;
+    return &system_timezone;
 }
 
 /// Monotonic nanoseconds for timeouts and interval measurements.
@@ -347,38 +404,62 @@ pub fn getLocalTime() LocalTime {
     };
 }
 
+fn windowsLocalTimeAtEpochSeconds(epoch_seconds: i64) !LocalTime {
+    if (builtin.os.tag != .windows) unreachable;
+    const utc = try tzlib.timeFromEpoch(epoch_seconds);
+    if (utc.year < 1601 or utc.year > 30827) return error.TimeOutOfRange;
+    var utc_st: windows_time.SYSTEMTIME = .{
+        .wYear = @intCast(utc.year),
+        .wMonth = @intCast(@backingInt(utc.month)),
+        .wDayOfWeek = 0,
+        .wDay = @intCast(utc.day),
+        .wHour = @intCast(utc.hour),
+        .wMinute = @intCast(utc.minute),
+        .wSecond = @intCast(utc.second),
+        .wMilliseconds = 0,
+    };
+    var st: windows_time.SYSTEMTIME = undefined;
+    if (windows_time.SystemTimeToTzSpecificLocalTime(null, &utc_st, &st) == 0) {
+        return error.TimezoneConversionFailed;
+    }
+    return .{
+        .year = st.wYear,
+        .month = @intCast(st.wMonth),
+        .day = @intCast(st.wDay),
+        .hour = @intCast(st.wHour),
+        .minute = @intCast(st.wMinute),
+        .second = @intCast(st.wSecond),
+    };
+}
+
+fn windowsTimezoneOffsetSeconds() i32 {
+    if (builtin.os.tag != .windows) unreachable;
+    var tzi: windows_time.TIME_ZONE_INFORMATION = undefined;
+    const id = windows_time.GetTimeZoneInformation(&tzi);
+    if (id == windows_time.TIME_ZONE_ID_INVALID) return 0;
+
+    var bias_minutes: i32 = tzi.Bias;
+    switch (id) {
+        windows_time.TIME_ZONE_ID_DAYLIGHT => bias_minutes += tzi.DaylightBias,
+        windows_time.TIME_ZONE_ID_STANDARD => bias_minutes += tzi.StandardBias,
+        windows_time.TIME_ZONE_ID_UNKNOWN => {},
+        else => {},
+    }
+    return -bias_minutes * 60;
+}
+
 /// 将 Unix Epoch 秒转换为系统本地时间。
 /// 数值溢出返回 Overflow；年份超出日历或目标平台表示范围返回 TimeOutOfRange。
 pub fn getLocalTimeAtEpochSeconds(epoch_seconds: i64) !LocalTime {
-    if (builtin.os.tag == .windows) {
-        const utc = try tzlib.timeFromEpoch(epoch_seconds);
-        if (utc.year < 1601 or utc.year > 30827) return error.TimeOutOfRange;
-        var utc_st: windows_time.SYSTEMTIME = .{
-            .wYear = @intCast(utc.year),
-            .wMonth = @intCast(@backingInt(utc.month)),
-            .wDayOfWeek = 0,
-            .wDay = @intCast(utc.day),
-            .wHour = @intCast(utc.hour),
-            .wMinute = @intCast(utc.minute),
-            .wSecond = @intCast(utc.second),
-            .wMilliseconds = 0,
-        };
-        var st: windows_time.SYSTEMTIME = undefined;
-        if (windows_time.SystemTimeToTzSpecificLocalTime(null, &utc_st, &st) == 0) {
-            return error.TimezoneConversionFailed;
-        }
-        return .{
-            .year = st.wYear,
-            .month = @intCast(st.wMonth),
-            .day = @intCast(st.wDay),
-            .hour = @intCast(st.wHour),
-            .minute = @intCast(st.wMinute),
-            .second = @intCast(st.wSecond),
-        };
-    }
-
-    const tz = (try getSystemTimezone()) orelse return localTimeFromTzTime(try tzlib.timeFromEpoch(epoch_seconds));
-    return localTimeFromTzTime(try tzlib.timeFromEpoch((try tz.adjust(epoch_seconds)).timestamp));
+    const tz = try getSystemTimezone();
+    return switch (tz.*) {
+        .fixed => |offset| localTimeFromTzTime(try tzlib.timeFromEpoch(try std.math.add(i64, epoch_seconds, offset))),
+        .iana => |zone| localTimeFromTzTime(try tzlib.timeFromEpoch((try zone.adjust(epoch_seconds)).timestamp)),
+        .os_native => if (builtin.os.tag == .windows)
+            windowsLocalTimeAtEpochSeconds(epoch_seconds)
+        else
+            localTimeFromTzTime(try tzlib.timeFromEpoch(epoch_seconds)),
+    };
 }
 
 fn localTimeFromTzTime(dt: tzlib.Time) !LocalTime {
@@ -394,25 +475,19 @@ fn localTimeFromTzTime(dt: tzlib.Time) !LocalTime {
 
 /// 获取当前系统时区偏移（秒）；读取失败时返回 0。
 pub fn getTimezoneOffsetSeconds() i32 {
-    if (builtin.os.tag == .windows) {
-        var tzi: windows_time.TIME_ZONE_INFORMATION = undefined;
-        const id = windows_time.GetTimeZoneInformation(&tzi);
-        if (id == windows_time.TIME_ZONE_ID_INVALID) return 0;
-
-        var bias_minutes: i32 = tzi.Bias;
-        switch (id) {
-            windows_time.TIME_ZONE_ID_DAYLIGHT => bias_minutes += tzi.DaylightBias,
-            windows_time.TIME_ZONE_ID_STANDARD => bias_minutes += tzi.StandardBias,
-            windows_time.TIME_ZONE_ID_UNKNOWN => {},
-            else => {},
-        }
-        return -bias_minutes * 60;
-    }
-
-    const tz = (getSystemTimezone() catch return 0) orelse return 0;
-    const now = epochSeconds();
-    const adjusted = tz.adjust(now) catch return 0;
-    return @intCast(adjusted.timestamp - now);
+    const tz = getSystemTimezone() catch return 0;
+    return switch (tz.*) {
+        .fixed => |offset| offset,
+        .iana => |zone| blk: {
+            const now = epochSeconds();
+            const adjusted = zone.adjust(now) catch return 0;
+            break :blk @intCast(adjusted.timestamp - now);
+        },
+        .os_native => if (builtin.os.tag == .windows)
+            windowsTimezoneOffsetSeconds()
+        else
+            0,
+    };
 }
 
 /// Formats Unix epoch seconds in the current local timezone offset (`YYYY-MM-DD HH:MM:SS +08:00`).

@@ -89,4 +89,4 @@ This measures the log tracking span. Timing restarts after more than 60 seconds 
 - File output appends to existing files by default.
 - A configured `rotate` requires at least one trigger (`daily = true` or `max_size > 0`).
 
-On Linux/macOS, the system timezone is loaded on first use. Restart WizDNS after changing the timezone or updating the timezone database so log timestamps and daily rotation use the new data.
+The default system timezone is resolved on first use (checking `TZ` with the supported timezone syntax before falling back to the OS local timezone). Restart WizDNS after changing the timezone, `TZ`, or timezone database so log timestamps and daily rotation use the new data.

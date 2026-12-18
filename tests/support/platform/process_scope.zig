@@ -285,6 +285,8 @@ pub const ProcessScope = struct {
         } else {
             std.posix.kill(-self.group, .KILL) catch |err| switch (err) {
                 error.ProcessNotFound => {},
+                // Darwin/XNU returns EPERM from kill(-pgid, SIGKILL) when only zombie/exiting processes remain in the group.
+                error.PermissionDenied => if (!builtin.os.tag.isDarwin()) return err,
                 else => return err,
             };
         }

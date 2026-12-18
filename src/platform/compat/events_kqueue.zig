@@ -1,4 +1,4 @@
-// BSD kqueue edge readiness with per-filter mutation receipts and native user wakeup.
+// BSD kqueue persistent readiness with per-filter mutation receipts and native user wakeup.
 const std = @import("std");
 const api = @import("events.zig");
 const socket = @import("socket.zig");
@@ -32,8 +32,9 @@ pub const Native = struct {
         const want_read_filter = interest.read or interest.terminal;
         const had_read_filter = state.* & bit_read_filter != 0;
         const had_read_interest = state.* & bit_read_interest != 0;
-        // Re-arm EV_CLEAR when transitioning terminal-only -> read so already-buffered bytes deliver a fresh edge.
-        const need_read_change = (had_read_filter != want_read_filter) or (interest.read and !had_read_interest and had_read_filter);
+        // Read/write filters are persistent level-triggered to match epoll, IOCP and poll.
+        // Terminal-only monitoring uses EV_CLEAR on EVFILT_READ so unread socket data cannot spin while reads are paused.
+        const need_read_change = (had_read_filter != want_read_filter) or (had_read_filter and had_read_interest != interest.read);
 
         const want_write_filter = interest.write;
         const had_write_filter = state.* & bit_write_filter != 0;
@@ -42,11 +43,17 @@ pub const Native = struct {
         var changes: [2]std.c.Kevent = undefined;
         var count: usize = 0;
         if (need_read_change) {
-            changes[count] = make(@intCast(fd), key, std.c.EVFILT.READ, if (want_read_filter) std.c.EV.ADD | std.c.EV.CLEAR else std.c.EV.DELETE);
+            const read_flags: u16 = if (!want_read_filter)
+                std.c.EV.DELETE
+            else if (interest.read)
+                std.c.EV.ADD
+            else
+                std.c.EV.ADD | std.c.EV.CLEAR;
+            changes[count] = make(@intCast(fd), key, std.c.EVFILT.READ, read_flags);
             count += 1;
         }
         if (need_write_change) {
-            changes[count] = make(@intCast(fd), key, std.c.EVFILT.WRITE, if (want_write_filter) std.c.EV.ADD | std.c.EV.CLEAR else std.c.EV.DELETE);
+            changes[count] = make(@intCast(fd), key, std.c.EVFILT.WRITE, if (want_write_filter) std.c.EV.ADD else std.c.EV.DELETE);
             count += 1;
         }
         if (count != 0) try self.applyChanges(changes[0..count]);

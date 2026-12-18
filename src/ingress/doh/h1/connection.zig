@@ -620,9 +620,8 @@ pub fn adoptRouted(loop: *Poller, slot: usize, tag_value: u8, job: ConnectionJob
         http1CloseConnection(loop, conn, .internal_error, "更新 HTTP/1.1 事件失败");
         return;
     };
-    if (conn.tls_session.hasPendingPlaintext()) {
-        loop.event_backend.requestWork(slot) catch {
-            http1CloseConnection(loop, conn, .internal_error, "调度 HTTP/1.1 待读事件失败");
-        };
-    }
+    // Schedule an immediate drive after handshake handoff so data already queued in TLS or the socket is read.
+    loop.event_backend.requestWork(slot) catch {
+        http1CloseConnection(loop, conn, .internal_error, "调度 HTTP/1.1 待读事件失败");
+    };
 }

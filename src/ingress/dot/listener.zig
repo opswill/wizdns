@@ -439,7 +439,7 @@ fn appendConnection(poller: *Poller, conn: *Connection) !void {
 
 fn updatePollRegistration(poller: *Poller, conn: *Connection) !void {
     try stream_vtable_runtime.refreshVTablePollRegistration(Connection, poller, DOT_STREAM_VTABLE, @ptrCast(poller), conn);
-    if (conn.phase == .reading_len and conn.input.hasBuffered()) try poller.event_backend.requestWork(conn.slot_index.?);
+    if (conn.phase == .reading_len and (conn.input.hasBuffered() or conn.tls_session.hasPendingPlaintext())) try poller.event_backend.requestWork(conn.slot_index.?);
 }
 
 fn initIncomingConnection(poller: *Poller, job: stream_acceptor.AcceptedConnectionJob) !*Connection {

@@ -149,3 +149,42 @@ test "event backend: fully disabled HUP registrations leave native wait and resu
         try fixture.expectDetached(backend, 74);
     }
 }
+
+test "event backend: read and write remain level-triggered while terminal-only stays quiet on unread data" {
+    const PollBackend = events.EventBackend(@import("wizdns").internals.platform.events_poll.Native);
+    inline for (.{ events.Backend, PollBackend }) |Backend| {
+        var backend_state = try fixture.initBackend(Backend, std.testing.allocator, 1);
+        defer backend_state.deinit();
+        const backend = &backend_state.backend;
+        const pair = try @import("../../support/core/tcp_pair.zig").TcpPair.init();
+        defer compat.socket.close(pair.local);
+        defer compat.socket.close(pair.peer);
+        const payload = "level-triggered-read";
+        try std.testing.expectEqual(payload.len, try compat.net.send(pair.peer, payload, 0));
+        try backend.register(pair.local, .{ .slot = 0, .token = 81 }, .{ .read = true });
+        var output: [2]events.Event = undefined;
+        // Consecutive waits without draining must keep reporting read readiness across every backend.
+        for (0..2) |_| {
+            try std.testing.expectEqual(@as(usize, 1), try backend.wait(&output, 100));
+            try std.testing.expectEqual(@as(u64, 81), output[0].ready.token);
+            try std.testing.expect(output[0].ready.flags.read);
+        }
+        // Switching to terminal-only with unread data must not spin, and switching back to read must resume.
+        try backend.modify(pair.local, .{ .slot = 0, .token = 81 }, .{ .terminal = true });
+        try std.testing.expectEqual(@as(usize, 0), try backend.wait(&output, 0));
+        try std.testing.expectEqual(@as(usize, 0), try backend.wait(&output, 0));
+        try backend.modify(pair.local, .{ .slot = 0, .token = 81 }, .{ .read = true });
+        try std.testing.expectEqual(@as(usize, 1), try backend.wait(&output, 100));
+        try std.testing.expectEqual(@as(u64, 81), output[0].ready.token);
+        try std.testing.expect(output[0].ready.flags.read);
+        // Writable readiness also remains level-triggered across consecutive waits.
+        try backend.modify(pair.local, .{ .slot = 0, .token = 81 }, .{ .write = true, .terminal = false });
+        for (0..2) |_| {
+            try std.testing.expectEqual(@as(usize, 1), try backend.wait(&output, 100));
+            try std.testing.expectEqual(@as(u64, 81), output[0].ready.token);
+            try std.testing.expect(output[0].ready.flags.write);
+        }
+        try backend.unregister(pair.local, .{ .slot = 0, .token = 81 });
+        try fixture.expectDetached(backend, 81);
+    }
+}

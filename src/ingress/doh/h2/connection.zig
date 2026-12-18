@@ -230,6 +230,10 @@ const ConnectionIo = connection_io.Handler(struct {
     pub fn closeConnection(loop: *Poller, conn: *ConnectionState, reason: stream_connection.StreamCloseReason, label: []const u8) void {
         stream_vtable_runtime.closeVTableConnection(ConnectionState, loop, SCOPE, "HTTP/2", HTTP2_STREAM_VTABLE, @ptrCast(loop), conn, reason, label);
     }
+
+    pub fn requestWork(loop: *Poller, conn: *ConnectionState) !void {
+        if (conn.slot_index) |slot| try loop.event_backend.requestWork(slot);
+    }
 });
 const PollerResults = result_processor.Handler(struct {
     pub const scope = SCOPE;
@@ -454,11 +458,10 @@ pub fn adoptRouted(loop: *Poller, slot: usize, tag_value: u8, job: ConnectionJob
         stream_vtable_runtime.closeVTableConnection(ConnectionState, loop, SCOPE, "HTTP/2", HTTP2_STREAM_VTABLE, @ptrCast(loop), conn, .internal_error, "更新 HTTP/2 事件失败");
         return;
     };
-    if (conn.tls_session.hasPendingPlaintext()) {
-        loop.event_backend.requestWork(slot) catch {
-            stream_vtable_runtime.closeVTableConnection(ConnectionState, loop, SCOPE, "HTTP/2", HTTP2_STREAM_VTABLE, @ptrCast(loop), conn, .internal_error, "调度 HTTP/2 待读事件失败");
-        };
-    }
+    // Schedule an immediate drive after handshake handoff so data already queued in TLS or the socket is read.
+    loop.event_backend.requestWork(slot) catch {
+        stream_vtable_runtime.closeVTableConnection(ConnectionState, loop, SCOPE, "HTTP/2", HTTP2_STREAM_VTABLE, @ptrCast(loop), conn, .internal_error, "调度 HTTP/2 待读事件失败");
+    };
 }
 
 pub fn processWork(loop: *Poller) void {

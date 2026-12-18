@@ -60,6 +60,9 @@ pub fn Handler(comptime Ctx: type) type {
                 try Ctx.flushSendNonBlocking(&conn.tls_session, conn.allocator, &conn.pending_send, &conn.pending_send_off, &conn.pending_send_wait, conn.session);
                 if (maybeCloseConnection(loop, conn)) return;
             }
+            if (!conn.closed.load(.acquire)) {
+                if (@hasDecl(Ctx, "requestWork")) try Ctx.requestWork(loop, conn);
+            }
         }
 
         pub fn driveWritable(loop: anytype, conn: anytype) !void {

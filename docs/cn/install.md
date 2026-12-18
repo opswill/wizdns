@@ -48,12 +48,13 @@ cd linux-x86_64-musl
 docker run -d \
   --name wizdns \
   --restart unless-stopped \
+  -e TZ=Asia/Shanghai \
   -p 53:53/udp \
   -v "$(pwd)/config.json:/etc/wizdns/config.json:ro" \
   ghcr.io/opswill/wizdns:latest
 ```
 
-该命令只映射 UDP 53，容器内配置应监听 `0.0.0.0:53`；快速开始的本机 5353 配置需相应调整。配置其他协议和端口后，应增加对应映射。`latest` 指向稳定版本，需要固定部署时改用具体版本标签。日志、资源缓存或其他需写文件的路径，应单独提供可写挂载目录。
+该命令只映射 UDP 53，容器内配置应监听 `0.0.0.0:53`；快速开始的本机 5353 配置需相应调整。配置其他协议和端口后，应增加对应映射。镜像已内置 `tzdata`，可通过 `-e TZ=Asia/Shanghai`（或 `UTC+08:00`、挂载 `/etc/localtime`）指定默认时区，供日志时间戳、按天轮转与省略 `timezone` 的 `time_range` 规则使用；规则中也可直接使用 IANA 时区名。`latest` 指向稳定版本，需要固定部署时改用具体版本标签。日志、资源缓存或其他需写文件的路径，应单独提供可写挂载目录。
 
 ## 从源码安装
 

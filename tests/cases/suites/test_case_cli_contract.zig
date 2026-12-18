@@ -11,7 +11,12 @@ fn contains(text: []const u8, needle: []const u8) !void {
     }
 }
 
-fn capture(a: std.mem.Allocator, dir: std.Io.Dir, args: []const []const u8, code: u8) ![]const u8 {
+const Capture = struct {
+    stdout: []const u8,
+    stderr: []const u8,
+};
+
+fn capture(a: std.mem.Allocator, dir: std.Io.Dir, args: []const []const u8, code: u8) !Capture {
     const binary = try process.resolveBinaryPath(a);
     const argv = try std.mem.concat(a, []const u8, &.{ &.{binary}, args });
     var nonce: [12]u8 = undefined;
@@ -24,13 +29,13 @@ fn capture(a: std.mem.Allocator, dir: std.Io.Dir, args: []const []const u8, code
     const stderr = try dir.createFile(std.testing.io, stderr_name, .{});
     defer stderr.close(std.testing.io);
     var child = try std.process.spawn(std.testing.io, .{ .argv = argv, .cwd = .{ .dir = dir }, .stdout = .{ .file = stdout }, .stderr = .{ .file = stderr } });
-    defer process.cleanupChild(&child);
+    defer child.kill(std.testing.io);
     const term = try process.waitForExit(&child, 10000);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = code }, term);
-    return std.mem.concat(a, u8, &.{
-        try dir.readFileAlloc(std.testing.io, stdout_name, a, .limited(16 * 1024 * 1024)),
-        try dir.readFileAlloc(std.testing.io, stderr_name, a, .limited(16 * 1024 * 1024)),
-    });
+    return .{
+        .stdout = try dir.readFileAlloc(std.testing.io, stdout_name, a, .limited(16 * 1024 * 1024)),
+        .stderr = try dir.readFileAlloc(std.testing.io, stderr_name, a, .limited(16 * 1024 * 1024)),
+    };
 }
 
 test "CLI: help version and failures expose one concise diagnostic" {
@@ -40,25 +45,28 @@ test "CLI: help version and failures expose one concise diagnostic" {
     var tmp = tmpdir.Tmp.init();
     defer tmp.deinit();
     const help = try capture(a, tmp.dir(), &.{"--help"}, 0);
-    for ([_][]const u8{ "wizDNS - DNS 代理服务器", "用法:", "--version" }) |message| try contains(help, message);
+    try std.testing.expectEqualStrings("", help.stderr);
+    for ([_][]const u8{ "wizDNS - DNS 代理服务器", "用法:", "--version" }) |message| try contains(help.stdout, message);
     const version = try capture(a, tmp.dir(), &.{"--version"}, 0);
-    try contains(version, "wizdns " ++ @import("test_paths").version);
-    try contains(version, "built with zig");
+    try std.testing.expectEqualStrings("", version.stderr);
+    try contains(version.stdout, "wizdns " ++ @import("test_paths").version);
+    try contains(version.stdout, "built with zig");
     const failures = [_]struct { args: []const []const u8, messages: []const []const u8 }{
         .{ .args = &.{"--bad-arg"}, .messages = &.{ "未知参数: --bad-arg", "使用 --help 查看可用参数", "UnknownArgument" } },
         .{ .args = &.{"-c"}, .messages = &.{ "--config/-c 需要指定配置文件路径", "MissingConfigPath" } },
         .{ .args = &.{ "-c", "does-not-exist.json" }, .messages = &.{ "does-not-exist.json", "error: FileNotFound" } },
     };
     for (failures) |failure| {
-        const text = try capture(a, tmp.dir(), failure.args, 1);
-        for (failure.messages) |message| try contains(text, message);
-        var lines = std.mem.splitScalar(u8, text, '\n');
+        const result = try capture(a, tmp.dir(), failure.args, 1);
+        try std.testing.expectEqualStrings("", result.stdout);
+        for (failure.messages) |message| try contains(result.stderr, message);
+        var lines = std.mem.splitScalar(u8, result.stderr, '\n');
         var errors: usize = 0;
         while (lines.next()) |line| if (std.mem.startsWith(u8, line, "error: ")) {
             errors += 1;
         };
         try std.testing.expectEqual(@as(usize, 1), errors);
-        try std.testing.expect(std.mem.indexOf(u8, text, ".zig:") == null);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, ".zig:") == null);
     }
 }
 
@@ -79,8 +87,9 @@ test "CLI: malformed configuration and validation fail before opening the log" {
     };
     for (cases) |case| {
         try tmpdir.writeFile(tmp.dir(), "config.json", case.data);
-        const text = try capture(a, tmp.dir(), &.{ "-c", "config.json" }, 1);
-        for (case.messages) |message| try contains(text, message);
+        const result = try capture(a, tmp.dir(), &.{ "-c", "config.json" }, 1);
+        try std.testing.expectEqualStrings("", result.stdout);
+        for (case.messages) |message| try contains(result.stderr, message);
         try std.testing.expectError(error.FileNotFound, tmp.dir().access(std.testing.io, "dns.log", .{}));
     }
 }
@@ -122,5 +131,64 @@ test "CLI: default cwd config and explicit config record startup and graceful sh
             try contains(log, "服务主循环退出");
             try contains(log, "开始优雅关闭服务");
         } else try contains(log, "收到退出信号");
+    }
+}
+
+test "CLI: TZ environment variable controls default local timezone and falls back on invalid value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const binary = try process.resolveBinaryPath(a);
+    const Case = struct { tz: []const u8, expected_offset: ?[]const u8, expect_warning: bool };
+    const cases: []const Case = if (@import("builtin").os.tag == .windows)
+        &.{
+            .{ .tz = "UTC+05:45", .expected_offset = " +05:45] ", .expect_warning = false },
+            .{ .tz = ":UTC-03:30", .expected_offset = " -03:30] ", .expect_warning = false },
+            .{ .tz = "Asia/Shanghai", .expected_offset = null, .expect_warning = true },
+        }
+    else
+        &.{
+            .{ .tz = "UTC+05:45", .expected_offset = " +05:45] ", .expect_warning = false },
+            .{ .tz = ":UTC-03:30", .expected_offset = " -03:30] ", .expect_warning = false },
+            .{ .tz = "Etc/GMT-5", .expected_offset = " +05:00] ", .expect_warning = false },
+            .{ .tz = ":Etc/GMT+4", .expected_offset = " -04:00] ", .expect_warning = false },
+            .{ .tz = "Etc/WizdnsMissingZoneForRegression", .expected_offset = null, .expect_warning = true },
+        };
+    for (cases) |case| {
+        var tmp = tmpdir.Tmp.init();
+        defer tmp.deinit();
+        try tmpdir.writeFile(
+            tmp.dir(),
+            "config.json",
+            \\{"global":{"log":{"level":"info","output":"dns.log"}},
+            \\"listeners":[{"name":"tz-test","protocol":"udp","address":"127.0.0.1","port":0}],
+            \\"upstreams":[{"server":{"name":"bootstrap","protocol":"udp","address":"127.0.0.1","port":53}}],"rules":[]}
+            ,
+        );
+        var env = try std.testing.environ.createMap(a);
+        try env.put("TZ", case.tz);
+        {
+            const stderr_file = try tmp.dir().createFile(std.testing.io, "stderr.log", .{});
+            defer stderr_file.close(std.testing.io);
+            var child = try std.process.spawn(std.testing.io, .{
+                .argv = &.{ binary, "-c", "config.json" },
+                .cwd = .{ .dir = tmp.dir() },
+                .environ_map = &env,
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .{ .file = stderr_file },
+            });
+            defer child.kill(std.testing.io);
+            try process.waitForStartup(&tmp, "dns.log");
+        }
+        const log = try tmp.dir().readFileAlloc(std.testing.io, "dns.log", a, .limited(1024 * 1024));
+        try contains(log, "服务已启动");
+        if (case.expected_offset) |offset| try contains(log, offset);
+        const stderr_text = try tmp.dir().readFileAlloc(std.testing.io, "stderr.log", a, .limited(1024 * 1024));
+        if (case.expect_warning) {
+            try contains(stderr_text, case.tz);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, stderr_text, "TZ") == null);
+        }
     }
 }

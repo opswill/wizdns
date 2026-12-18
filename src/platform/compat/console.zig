@@ -15,6 +15,7 @@ const windows_console = if (builtin.os.tag == .windows)
         const DWORD = u32;
         const BOOL = i32;
 
+        pub const STD_OUTPUT_HANDLE: i32 = -11;
         pub const STD_ERROR_HANDLE: i32 = -12;
 
         extern "kernel32" fn GetStdHandle(nStdHandle: i32) callconv(.winapi) ?HANDLE;
@@ -29,33 +30,68 @@ const windows_console = if (builtin.os.tag == .windows)
 else
     struct {};
 
+const Stream = enum {
+    stdout,
+    stderr,
+};
+
 pub fn print(comptime fmt: []const u8, args: anytype) void {
+    printTo(.stderr, fmt, args);
+}
+
+pub fn printStdout(comptime fmt: []const u8, args: anytype) void {
+    printTo(.stdout, fmt, args);
+}
+
+pub fn writeAll(msg: []const u8) void {
+    writeAllTo(.stderr, msg);
+}
+
+pub fn writeAllStdout(msg: []const u8) void {
+    writeAllTo(.stdout, msg);
+}
+
+fn printTo(stream: Stream, comptime fmt: []const u8, args: anytype) void {
     var stack_buf: [1024]u8 = undefined;
     if (std.mem.print(&stack_buf, fmt, args)) |msg| {
-        writeAll(msg);
+        writeAllTo(stream, msg);
         return;
     } else |_| {}
 
     const msg = std.heap.page_allocator.print(fmt, args) catch {
-        writeAll("[console] format output failed\n");
+        writeAllTo(.stderr, "[console] format output failed\n");
         return;
     };
     defer std.heap.page_allocator.free(msg);
-    writeAll(msg);
+    writeAllTo(stream, msg);
 }
 
-pub fn writeAll(msg: []const u8) void {
+fn writeFallback(stream: Stream, msg: []const u8) void {
+    switch (stream) {
+        .stderr => std.debug.print("{s}", .{msg}),
+        .stdout => {
+            var writer = std.Io.File.stdout().writerStreaming(std.Options.debug_io, &.{});
+            writer.interface.writeAll(msg) catch {};
+        },
+    }
+}
+
+fn writeAllTo(stream: Stream, msg: []const u8) void {
     if (builtin.os.tag != .windows) {
-        std.debug.print("{s}", .{msg});
+        writeFallback(stream, msg);
         return;
     }
 
-    const h = windows_console.GetStdHandle(windows_console.STD_ERROR_HANDLE) orelse {
-        std.debug.print("{s}", .{msg});
+    const handle_id = switch (stream) {
+        .stdout => windows_console.STD_OUTPUT_HANDLE,
+        .stderr => windows_console.STD_ERROR_HANDLE,
+    };
+    const h = windows_console.GetStdHandle(handle_id) orelse {
+        writeFallback(stream, msg);
         return;
     };
     if (h == std.os.windows.INVALID_HANDLE_VALUE) {
-        std.debug.print("{s}", .{msg});
+        writeFallback(stream, msg);
         return;
     }
 
@@ -66,7 +102,7 @@ pub fn writeAll(msg: []const u8) void {
 
         var wbuf: [4096]u16 = undefined;
         const wlen = std.unicode.utf8ToUtf16Le(&wbuf, chunk) catch {
-            std.debug.print("{s}", .{remaining});
+            writeFallback(stream, remaining);
             return;
         };
 
@@ -75,7 +111,7 @@ pub fn writeAll(msg: []const u8) void {
             var written: windows_console.DWORD = 0;
             const ok = windows_console.WriteConsoleW(h, wbuf[offset..wlen].ptr, @intCast(wlen - offset), &written, null);
             if (ok == 0 or written == 0) {
-                std.debug.print("{s}", .{remaining});
+                writeFallback(stream, remaining);
                 return;
             }
             offset += written;

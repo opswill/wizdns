@@ -34,7 +34,7 @@ pub const Native = struct {
         if (library == null) return error.UnsupportedEventBackend;
         errdefer _ = c.FreeLibrary(library);
         const symbol = GetProcAddress(library, "ProcessSocketNotifications") orelse return error.UnsupportedEventBackend;
-        const notifications: Notifications = @ptrCast(symbol);
+        const notifications: Notifications = @ptrCast(@alignCast(symbol));
         const port = c.CreateIoCompletionPort(c.INVALID_HANDLE_VALUE, null, 0, 1);
         if (port == null) return error.EventBackendFailed;
         errdefer _ = c.CloseHandle(port);

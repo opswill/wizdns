@@ -182,7 +182,7 @@ test "case: listener Q is available to one H2 owner with W greater than Q" {
         try process.stopGracefully(&child);
         const log = try tmp.dir().readFileAlloc(std.testing.io, "dns.log", a, .limited(1024 * 1024));
         defer a.free(log);
-        const topology = try a.print("router_pollers={d} h1_pollers=0 h2_pollers={d}", .{ @min(case.workers, @as(usize, 2)), case.workers });
+        const topology = try a.print("DoH stream 拓扑: pollers={d} http1=false http2=true", .{case.workers});
         defer a.free(topology);
         try std.testing.expect(std.mem.find(u8, log, topology) != null);
     }

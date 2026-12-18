@@ -790,3 +790,33 @@ test "resource.manager: invalid downloaded content preserves the ready snapshot"
     try std.testing.expectEqual(old_update, resource.last_update);
     try std.testing.expectEqual(@as(u64, 1), resource.update_ok_total.load(.monotonic));
 }
+
+test "resources.manager: hasAutoUpdateResources only returns true when refresh interval is active" {
+    const allocator = std.testing.allocator;
+    var tmp = tmpdir.Tmp.init();
+    defer tmp.deinit();
+    try tmpdir.writeFile(tmp.dir(), "static.txt", "example.com\n");
+    const path = try tmp.pathAlloc(allocator, "static.txt");
+    defer allocator.free(path);
+
+    var mgr = try resources.ResourceManager.init(std.testing.io, allocator, null);
+    defer mgr.deinit();
+
+    try std.testing.expect(!mgr.hasAutoUpdateResources());
+
+    try mgr.addResource(.{
+        .name = "static-local",
+        .type = .local,
+        .format = .domain_list,
+        .source = .{ .local = .{ .path = path, .auto_reload = false } },
+    });
+    try std.testing.expect(!mgr.hasAutoUpdateResources());
+
+    try mgr.addResource(.{
+        .name = "reload-local",
+        .type = .local,
+        .format = .domain_list,
+        .source = .{ .local = .{ .path = path, .auto_reload = true } },
+    });
+    try std.testing.expect(mgr.hasAutoUpdateResources());
+}

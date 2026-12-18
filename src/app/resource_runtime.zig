@@ -46,11 +46,14 @@ pub const ResourceRuntime = struct {
         }
 
         mgr.freeze();
-        runtime.update_thread = try mgr.startAutoUpdate();
+        const auto_update_enabled = mgr.hasAutoUpdateResources();
+        if (auto_update_enabled) {
+            runtime.update_thread = try mgr.startAutoUpdate();
+        }
         if (metrics_collector) |collector| {
             collector.attachResourceSource(mgr, metrics_sources.snapshotResourceMetrics);
         }
-        logger.info(SCOPE, "Resource manager started: auto_update=true", .{});
+        logger.info(SCOPE, "Resource manager started: auto_update={}", .{auto_update_enabled});
         return runtime;
     }
 

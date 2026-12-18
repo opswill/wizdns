@@ -10,13 +10,11 @@ const skip = @import("../../support/core/skip.zig");
 const Topology = struct {
     protocol: []const u8,
     alpn: ?[]const u8 = null,
-    stream_pools: usize = 0,
-    doh_router: bool = false,
+    stream: bool = false,
     datagram: bool = false,
 
     fn owners(self: Topology, workers: usize) usize {
-        const router: usize = if (self.doh_router) @min(workers, @as(usize, 2)) else 0;
-        const stream = self.stream_pools * workers + router;
+        const stream: usize = if (self.stream) workers else 0;
         const datagram = if (!self.datagram)
             0
         else if (workers == 1)
@@ -91,25 +89,25 @@ test "case: actual W=1 2 4 8 thread topology matches every listener and enabled 
     const common = baseline - 1;
     const topologies = [_]Topology{
         .{ .protocol = "udp", .datagram = true },
-        .{ .protocol = "tcp", .stream_pools = 1 },
-        .{ .protocol = "dot", .alpn = "[\"dot\"]", .stream_pools = 1 },
-        .{ .protocol = "doh", .alpn = "[\"http/1.1\"]", .stream_pools = 1, .doh_router = true },
-        .{ .protocol = "doh", .alpn = "[\"h2\"]", .stream_pools = 1, .doh_router = true },
-        .{ .protocol = "doh", .alpn = "[\"h2\",\"http/1.1\"]", .stream_pools = 2, .doh_router = true },
+        .{ .protocol = "tcp", .stream = true },
+        .{ .protocol = "dot", .alpn = "[\"dot\"]", .stream = true },
+        .{ .protocol = "doh", .alpn = "[\"http/1.1\"]", .stream = true },
+        .{ .protocol = "doh", .alpn = "[\"h2\"]", .stream = true },
+        .{ .protocol = "doh", .alpn = "[\"h2\",\"http/1.1\"]", .stream = true },
         .{ .protocol = "doh", .alpn = "[\"h3\"]", .datagram = true },
         .{ .protocol = "doq", .alpn = "[\"doq\"]", .datagram = true },
-        .{ .protocol = "doh", .alpn = "[\"h3\",\"h2\",\"http/1.1\"]", .stream_pools = 2, .doh_router = true, .datagram = true },
+        .{ .protocol = "doh", .alpn = "[\"h3\",\"h2\",\"http/1.1\"]", .stream = true, .datagram = true },
     };
     for (topologies) |topology| for ([_]usize{ 1, 2, 4, 8 }) |workers| {
         const expected = topology.owners(workers);
         const actual = try measure(topology, workers, expected);
-        const acceptor: usize = @intFromBool(topology.stream_pools != 0);
+        const acceptor: usize = @intFromBool(topology.stream);
         try expectThreadTopology(common + expected + acceptor, expected + acceptor, actual);
     };
 
-    // Omitted worker_count uses per-protocol defaults (mixed DoH: stream W=4 with 2 routers, H3 W=2).
-    const mixed_doh: Topology = .{ .protocol = "doh", .alpn = "[\"h3\",\"h2\",\"http/1.1\"]", .stream_pools = 2, .doh_router = true, .datagram = true };
-    const default_mixed_owners: usize = (2 + 4 + 4) + (2 + 1);
+    // Omitted worker_count uses per-protocol defaults (mixed DoH: unified stream W=4, H3 W=2).
+    const mixed_doh: Topology = .{ .protocol = "doh", .alpn = "[\"h3\",\"h2\",\"http/1.1\"]", .stream = true, .datagram = true };
+    const default_mixed_owners: usize = 4 + (2 + 1);
     const actual_default_mixed = try measure(mixed_doh, null, default_mixed_owners);
     try expectThreadTopology(common + default_mixed_owners + 1, default_mixed_owners + 1, actual_default_mixed);
 }

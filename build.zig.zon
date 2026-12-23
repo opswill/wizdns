@@ -1,7 +1,7 @@
 // Declares package identity, minimum Zig version and source archive contents.
 .{
     .name = .wizdns,
-    .version = "1.0.0",
+    .version = "1.1.0",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x4ae9cc4d34ad1123,
     .dependencies = .{},

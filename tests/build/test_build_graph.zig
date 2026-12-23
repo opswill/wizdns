@@ -16,11 +16,7 @@ test "build graph: native and explicit targets retain dependency, execution and 
     try checkHelp(native_help.stdout);
 
     try f.tmp.dir().createDirPath(std.testing.io, "caller");
-    const outside_help = try std.process.run(f.arena.allocator(), std.testing.io, .{
-        .argv = &.{ paths.zig, "build", "--build-file", try f.path("build.zig"), "--help", "-Dlocal-deps=false", "-Dexpected-native=true" },
-        .cwd = .{ .path = try f.path("caller") },
-        .environ_map = &f.env,
-    });
+    const outside_help = try f.runIn(try f.path("caller"), &.{ paths.zig, "build", "--build-file", try f.path("build.zig"), "--help", "-Dlocal-deps=false", "-Dexpected-native=true" });
     errdefer std.debug.print("{s}\n{s}\n", .{ outside_help.stdout, outside_help.stderr });
     try std.testing.expect(outside_help.term.success());
     try checkHelp(outside_help.stdout);

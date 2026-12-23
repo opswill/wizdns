@@ -67,17 +67,19 @@ pub const Fixture = struct {
     }
 
     pub fn run(self: *Fixture, argv: []const []const u8) !std.process.RunResult {
+        return self.runIn(self.root, argv);
+    }
+
+    pub fn runIn(self: *Fixture, cwd: []const u8, argv: []const []const u8) !std.process.RunResult {
         const allocator = self.arena.allocator();
         const resolved = try allocator.dupe([]const u8, argv);
         if (!std.Io.Dir.path.isAbsolute(argv[0]) and std.Io.Dir.path.dirname(argv[0]) != null) {
             resolved[0] = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, argv[0], allocator);
         }
-        return std.process.run(allocator, std.testing.io, .{
+        return @import("build_tools").host_io.runCollect(allocator, std.testing.io, .{
             .argv = resolved,
-            .cwd = .{ .path = self.root },
-            .environ_map = &self.env,
-            .stdout_limit = .limited(16 * 1024 * 1024),
-            .stderr_limit = .limited(16 * 1024 * 1024),
+            .cwd = .{ .path = cwd },
+            .env = &self.env,
         });
     }
 

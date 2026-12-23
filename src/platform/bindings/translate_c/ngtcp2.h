@@ -1,4 +1,4 @@
-// src/platform/bindings/translate_c/ngtcp2.h - ngtcp2 translate-c 入口头
+// src/platform/bindings/translate_c/ngtcp2.h - ngtcp2 translate-c entry point
 
 #pragma once
 

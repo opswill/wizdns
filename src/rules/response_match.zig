@@ -1,4 +1,4 @@
-// rules/response_match.zig - 响应阶段 match 评估
+// DNS response and record matching.
 const std = @import("std");
 const types = @import("../config/mod.zig").types;
 const dns_match = @import("dns_match.zig");
@@ -15,21 +15,15 @@ const ResourceManager = @import("../resources/mod.zig").ResourceManager;
 
 const SCOPE = "rules.match.response";
 
-/// 响应匹配上下文
 pub const ResponseMatchContext = struct {
     request_id: ?[]const u8 = null,
-
-    // 资源管理器（用于 response 中的 resource 匹配）
     resource_manager: ?*ResourceManager = null,
     regex_store: ?*const RegexStore = null,
-
-    // 响应字段
-    response_packet: ?[]const u8 = null, // 响应 DNS 包
-    response_header: ?packet.DnsHeader = null, // 响应 Header
-    response_edns: ?edns.EdnsOpt = null, // 响应 EDNS
+    response_packet: ?[]const u8 = null,
+    response_header: ?packet.DnsHeader = null,
+    response_edns: ?edns.EdnsOpt = null,
 };
 
-/// 评估 ResponseMatch 条件
 pub fn evaluateResponseMatch(
     match: *const types.ResponseMatch,
     context: *const ResponseMatchContext,
@@ -90,7 +84,6 @@ pub fn evaluateResponseMatchWithCache(
     };
 }
 
-/// 匹配 exists（响应阶段）
 fn matchExists(exists_match: types.ResponseExistsMatch, context: *const ResponseMatchContext) bool {
     const header = context.response_header orelse return false;
 
@@ -109,38 +102,10 @@ fn matchExists(exists_match: types.ResponseExistsMatch, context: *const Response
         if (has_additional != should_exist) return false;
     }
 
-    if (exists_match.edns) |edns_exists| {
-        switch (edns_exists) {
-            .present => |should_present| {
-                const has_edns = context.response_edns != null;
-                if (has_edns != should_present) return false;
-            },
-            .fields => |fields| {
-                // 子字段条件隐含 EDNS 必须存在。
-                const edns_opt = context.response_edns orelse return false;
-
-                if (fields.ecs) |should_have_ecs| {
-                    const has_ecs = edns.hasEdnsOption(&edns_opt, .CLIENT_SUBNET);
-                    if (has_ecs != should_have_ecs) return false;
-                }
-
-                if (fields.cookie) |should_have_cookie| {
-                    const has_cookie = edns.hasEdnsOption(&edns_opt, .COOKIE);
-                    if (has_cookie != should_have_cookie) return false;
-                }
-
-                if (fields.padding) |should_have_padding| {
-                    const has_padding = edns.hasEdnsOption(&edns_opt, .PADDING);
-                    if (has_padding != should_have_padding) return false;
-                }
-            },
-        }
-    }
-
-    return true;
+    const expected = exists_match.edns orelse return true;
+    return dns_match.matchEdnsExists(expected, context.response_edns);
 }
 
-/// 匹配 Section（answer/authority/additional）
 fn matchSection(
     section: packet.response_sections.Section,
     rr_match: *const types.RRMatch,
@@ -162,14 +127,12 @@ fn matchSection(
     return false;
 }
 
-/// 匹配单条 RR
 fn matchRR(
     rr: *const packet.DnsResourceRecord,
     rr_match: *const types.RRMatch,
     context: *const ResponseMatchContext,
     allocator: std.mem.Allocator,
 ) !bool {
-    // 匹配 type（可选）
     if (rr_match.type) |type_list| {
         var type_matched = false;
         for (type_list) |type_str| {
@@ -182,7 +145,6 @@ fn matchRR(
         if (!type_matched) return false;
     }
 
-    // 匹配 name（owner name）
     if (rr_match.name) |name_matcher| {
         const domain_ctx = request_match.DomainValueMatchContext{
             .request_id = context.request_id,
@@ -194,7 +156,6 @@ fn matchRR(
         }
     }
 
-    // 匹配 rdata
     if (rr_match.rdata) |rdata_matcher| {
         if (!try matchRdata(rr, &rdata_matcher, context, allocator)) {
             return false;
@@ -204,56 +165,39 @@ fn matchRR(
     return true;
 }
 
-/// 匹配 RDATA
 fn matchRdata(
     rr: *const packet.DnsResourceRecord,
     rdata_matcher: *const types.RdataMatcher,
     context: *const ResponseMatchContext,
     allocator: std.mem.Allocator,
 ) !bool {
-    // addr: 匹配 A/AAAA
     if (rdata_matcher.addr) |addr_matcher| {
-        if (rr.rtype == QueryType.A.toU16() or rr.rtype == QueryType.AAAA.toU16()) { // A or AAAA
-            // 检查直接地址列表
-            if (addr_matcher.addrs) |addr_patterns| {
-                if (rr.rtype == QueryType.A.toU16() and rr.rdata.len == 4) {
-                    const ip = dns_resolve.IpBytes{ .ip4 = rr.rdata[0..4].* };
-                    if (request_ip_match.matchIpAgainstPatterns(ip, addr_patterns)) {
-                        return true;
-                    }
-                } else if (rr.rtype == QueryType.AAAA.toU16() and rr.rdata.len == 16) {
-                    const ip = dns_resolve.IpBytes{ .ip6 = rr.rdata[0..16].* };
-                    if (request_ip_match.matchIpAgainstPatterns(ip, addr_patterns)) {
-                        return true;
-                    }
-                }
+        const ip: ?dns_resolve.IpBytes = if (rr.rtype == QueryType.A.toU16() and rr.rdata.len == 4)
+            .{ .ip4 = rr.rdata[0..4].* }
+        else if (rr.rtype == QueryType.AAAA.toU16() and rr.rdata.len == 16)
+            .{ .ip6 = rr.rdata[0..16].* }
+        else
+            null;
+        if (ip) |bytes| {
+            if (addr_matcher.addrs) |patterns| {
+                if (request_ip_match.matchIpAgainstPatterns(bytes, patterns)) return true;
             }
-
-            // 检查资源匹配（支持多个资源，OR 逻辑）
-            if (addr_matcher.resource) |resource_names| {
+            if (addr_matcher.resource) |names| {
                 const resources = context.resource_manager orelse {
                     rules_log.debugWithOptionalId(SCOPE, context.request_id, "资源管理器未初始化，跳过 resource 匹配", .{});
                     return false;
                 };
-
-                for (resource_names) |resource_name| {
-                    if (rr.rtype == QueryType.A.toU16() and rr.rdata.len == 4) {
-                        const addr = dns_resolve.initIp4(rr.rdata[0..4].*, 0);
-                        if (resources.isAddrInResource(resource_name, addr)) {
-                            return true;
-                        }
-                    } else if (rr.rtype == QueryType.AAAA.toU16() and rr.rdata.len == 16) {
-                        const addr = dns_resolve.initIp6(rr.rdata[0..16].*, 0, 0, 0);
-                        if (resources.isAddrInResource(resource_name, addr)) {
-                            return true;
-                        }
-                    }
+                const addr = switch (bytes) {
+                    .ip4 => |v4| dns_resolve.initIp4(v4, 0),
+                    .ip6 => |v6| dns_resolve.initIp6(v6, 0, 0, 0),
+                };
+                for (names) |name| {
+                    if (resources.isAddrInResource(name, addr)) return true;
                 }
             }
         }
     }
 
-    // domain: 匹配 CNAME/NS/PTR/MX 的 rdata 域名
     if (rdata_matcher.domain) |domain_matcher| {
         const response_packet = context.response_packet orelse return false;
         const domain = try packet.extractDomainFromRdata(rr, response_packet, allocator);
@@ -270,9 +214,8 @@ fn matchRdata(
         }
     }
 
-    // text: 匹配 TXT 记录
     if (rdata_matcher.text) |text_matcher| {
-        if (rr.rtype == QueryType.TXT.toU16()) { // TXT
+        if (rr.rtype == QueryType.TXT.toU16()) {
             const text = try packet.extractTextFromRdata(rr, allocator);
             if (text) |t| {
                 defer allocator.free(t);
@@ -286,27 +229,23 @@ fn matchRdata(
     return false;
 }
 
-/// 匹配文本
 fn matchText(
     text_matcher: *const types.TextMatcher,
     text: []const u8,
     context: *const ResponseMatchContext,
 ) !bool {
-    // full
     if (text_matcher.full) |full_list| {
         for (full_list) |f| {
             if (std.mem.eql(u8, f, text)) return true;
         }
     }
 
-    // keyword
     if (text_matcher.keyword) |keywords| {
         for (keywords) |keyword| {
             if (std.mem.find(u8, text, keyword) != null) return true;
         }
     }
 
-    // regex
     if (text_matcher.regex) |patterns| {
         const regex_store = context.regex_store orelse return error.UncompiledRegex;
         if (try regex_store.text.matchAny(patterns, text)) return true;

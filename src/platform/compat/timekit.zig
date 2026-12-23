@@ -4,41 +4,14 @@ const compat_atomic = @import("atomic.zig");
 const builtin = @import("builtin");
 const console = @import("console.zig");
 
-/// 时区配置语法（收敛版）
-///
-/// 目标：减少歧义、跨平台一致。
-///
-/// - Linux/macOS：支持 IANA 时区名（必须包含 '/'，例如 "Asia/Shanghai"）或 "UTC±HH:MM"。
-/// - Windows：仅支持 "UTC±HH:MM"（以及 "UTC"/"GMT"）。
-/// - 不支持 POSIX TZ（如 "CST-8"/"EST5EDT"）与 zoneinfo 绝对路径。
-const TimezoneConfig = struct {
-    const Kind = enum { fixed_offset, iana_name };
-
-    kind: Kind,
-    /// fixed_offset：东区为正，西区为负；单位秒。
-    offset_seconds: i32 = 0,
-    /// iana_name：例如 "Asia/Shanghai"。
-    name: []const u8 = "",
+/// Windows accepts fixed offsets only. Unix also accepts IANA zone names.
+const TimezoneConfig = union(enum) {
+    fixed: i32,
+    iana: []const u8,
 };
 
 pub fn isSafeIanaName(tz: []const u8) bool {
-    if (tz.len == 0 or tz[0] == '/' or tz[tz.len - 1] == '/') return false;
-    var segments: usize = 0;
-    var it = std.mem.splitScalar(u8, tz, '/');
-    while (it.next()) |seg| {
-        if (seg.len == 0 or seg[0] == '.') return false;
-        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
-        for (seg) |ch| {
-            const ok = std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-' or ch == '+' or ch == '.';
-            if (!ok) return false;
-        }
-        segments += 1;
-    }
-    return segments >= 2;
-}
-
-fn isIanaName(tz: []const u8) bool {
-    return isSafeIanaName(tz);
+    return std.mem.findScalar(u8, tz, '/') != null and tzlib.isSafeZoneName(tz);
 }
 
 // Fixed-width date/time fields must not accept integer signs or separators.
@@ -48,7 +21,6 @@ fn parseDecimalDigits(comptime T: type, bytes: []const u8) !T {
 }
 
 fn parseUtcOffsetSeconds(tz: []const u8) !?i32 {
-    // 支持："UTC"/"GMT"/"UTC+08:00"/"UTC-07:00"/"GMT+00:00"
     if (tz.len == 0) return error.InvalidTimezoneFormat;
 
     if (std.mem.eql(u8, tz, "UTC") or std.mem.eql(u8, tz, "GMT")) {
@@ -58,7 +30,6 @@ fn parseUtcOffsetSeconds(tz: []const u8) !?i32 {
     if (!std.mem.startsWith(u8, tz, "UTC") and !std.mem.startsWith(u8, tz, "GMT")) return null;
 
     const rest = tz[3..];
-    if (rest.len == 0) return 0;
     if (rest.len != 6) return error.InvalidTimezoneFormat;
 
     const sign_ch = rest[0];
@@ -75,25 +46,20 @@ fn parseUtcOffsetSeconds(tz: []const u8) !?i32 {
 
 fn parseTimezoneConfig(tz: []const u8) !TimezoneConfig {
     if (try parseUtcOffsetSeconds(tz)) |off| {
-        return .{ .kind = .fixed_offset, .offset_seconds = off };
+        return .{ .fixed = off };
     }
 
-    // 非 UTC±offset：Linux/macOS 允许 IANA 名，Windows 禁止。
     if (builtin.os.tag == .windows) return error.InvalidTimezoneFormat;
 
-    if (!isIanaName(tz)) return error.InvalidTimezoneFormat;
-    return .{ .kind = .iana_name, .name = tz };
+    if (!isSafeIanaName(tz)) return error.InvalidTimezoneFormat;
+    return .{ .iana = tz };
 }
 
-/// 校验 timezone 字符串是否符合当前平台支持的“收敛语法”。
-///
-/// 说明：此函数只做语法/平台约束校验（不做 zoneinfo 文件存在性检查）。
+/// Checks syntax and platform support without loading zone data.
 pub fn validateTimezoneConfigSyntax(tz: []const u8) !void {
     _ = try parseTimezoneConfig(tz);
 }
 
-// Zig 0.16 的 std.os.windows 不再稳定暴露所有 Win32 类型别名。
-// 这里直接声明我们需要的最小 Win32 API，避免依赖 stdlib 内部结构。
 const windows_time = if (builtin.os.tag == .windows)
     struct {
         const SYSTEMTIME = extern struct {
@@ -133,15 +99,10 @@ const windows_time = if (builtin.os.tag == .windows)
 
         extern "kernel32" fn GetTimeZoneInformation(lpTimeZoneInformation: *TIME_ZONE_INFORMATION) callconv(.winapi) u32;
 
-        // QueryPerformanceCounter/Frequency：用于获取高精度单调时钟。
-        // Zig 的 std.time.Instant 在 Windows 下 timestamp 单位不是纳秒。
-        // 为了让上层（例如 logger 的 +Xms）跨平台尺度一致，这里显式换算为纳秒。
+        // Convert performance counter ticks to nanoseconds.
         extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) i32;
         extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) i32;
 
-        // SleepEx：用于跨平台 sleepNs 的 Windows 实现。
-        // Zig 0.16 的 std.os.windows.kernel32 不再稳定暴露所有符号，
-        // 所以这里显式声明需要的 API，避免随 stdlib 结构变化而编译失败。
         extern "kernel32" fn SleepEx(dwMilliseconds: u32, bAlertable: i32) callconv(.winapi) u32;
         extern "kernel32" fn GetEnvironmentVariableW(
             lpName: [*:0]const u16,
@@ -157,7 +118,6 @@ const windows_time = if (builtin.os.tag == .windows)
 else
     struct {};
 
-/// 本地日历时间；负年份不可表示。
 pub const LocalTime = struct {
     year: u32,
     month: u8,
@@ -176,9 +136,9 @@ pub const Timezone = union(enum) {
     /// The name borrows configuration storage; IANA data owns allocator allocations.
     pub fn init(allocator: std.mem.Allocator, name: []const u8) !Timezone {
         const cfg = try parseTimezoneConfig(name);
-        return switch (cfg.kind) {
-            .fixed_offset => .{ .fixed = cfg.offset_seconds },
-            .iana_name => .{ .iana = .{ .name = name, .zone = try tzlib.loadTimeZoneByName(allocator, name) } },
+        return switch (cfg) {
+            .fixed => |offset| .{ .fixed = offset },
+            .iana => .{ .iana = .{ .name = name, .zone = try tzlib.loadTimeZoneByName(allocator, name) } },
         };
     }
 
@@ -238,10 +198,10 @@ fn resolveTzEnv(allocator: std.mem.Allocator, value: []const u8) ?SystemTimezone
         console.print("忽略不支持的 TZ 环境变量 '{s}': {}\n", .{ value, err });
         return null;
     };
-    return switch (cfg.kind) {
-        .fixed_offset => .{ .fixed = cfg.offset_seconds },
-        .iana_name => .{
-            .iana = tzlib.loadTimeZoneByName(allocator, cfg.name) catch |err| {
+    return switch (cfg) {
+        .fixed => |offset| .{ .fixed = offset },
+        .iana => |name| .{
+            .iana = tzlib.loadTimeZoneByName(allocator, name) catch |err| {
                 console.print("加载 TZ 环境变量时区 '{s}' 失败: {}，将回退到系统默认时区\n", .{ value, err });
                 return null;
             },
@@ -293,7 +253,6 @@ pub fn monotonicNs() u64 {
     };
 }
 
-// Windows QPC 频率缓存：避免每次 monotonicNs() 都调用 QueryPerformanceFrequency。
 var qpc_freq_hz: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0);
 var qpc_init_mutex: std.Io.Mutex = .init;
 
@@ -333,13 +292,10 @@ fn windowsMonotonicNsFromQpc() u64 {
     return @max(@as(u64, 1), @as(u64, @intCast(@min(ns, @as(u128, std.math.maxInt(u64))))));
 }
 
-/// Unix Epoch 秒（wall clock）。
-///
-/// 仅用于日志/本地时间转换等；不要用于超时。
+/// Wall time can jump. Use monotonic time for deadlines.
 pub fn epochSeconds() i64 {
     if (builtin.os.tag == .windows) {
-        // Windows: FILETIME 是自 1601-01-01 以来的 100ns tick。
-        // Unix epoch (1970-01-01) 与 Windows epoch 相差 11644473600 秒。
+        // FILETIME counts 100 ns intervals since 1601.
         var ft: windows_time.FILETIME = undefined;
         windows_time.GetSystemTimeAsFileTime(&ft);
         const ticks: u64 = (@as(u64, ft.dwHighDateTime) << 32) | @as(u64, ft.dwLowDateTime);
@@ -347,21 +303,16 @@ pub fn epochSeconds() i64 {
         return seconds_since_1601 - 11_644_473_600;
     }
 
-    // Zig 0.16：std.posix.clock_gettime 已不再作为公开 API；统一走 std.Io.Clock.real。
     const ts = std.Io.Clock.real.now(std.Options.debug_io);
     return ts.toSeconds();
 }
 
-/// 将纳秒时长向上取整为 poll 使用的毫秒超时。
 pub fn pollTimeoutMs(duration_ns: u64) i32 {
     const milliseconds = duration_ns / std.time.ns_per_ms + @intFromBool(duration_ns % std.time.ns_per_ms != 0);
     return @intCast(@min(milliseconds, @as(u64, std.math.maxInt(i32))));
 }
 
-/// 休眠指定纳秒。
-///
-/// - POSIX：nanosleep（处理 EINTR）
-/// - Windows：SleepEx（毫秒粒度，向上取整）
+/// Windows rounds up to whole milliseconds.
 pub fn sleepNs(ns: u64) void {
     if (ns == 0) return;
 
@@ -388,10 +339,8 @@ pub fn sleepNs(ns: u64) void {
     }
 }
 
-/// 获取系统本地时区的当前时间
 pub fn getLocalTime() LocalTime {
     return getLocalTimeAtEpochSeconds(epochSeconds()) catch |err| {
-        // platform.compat 层不依赖 application logger，统一使用底层 stderr 输出兜底信息。
         console.print("获取本地时间失败: {}\n", .{err});
         return .{
             .year = 1970,
@@ -448,8 +397,6 @@ fn windowsTimezoneOffsetSeconds() i32 {
     return -bias_minutes * 60;
 }
 
-/// 将 Unix Epoch 秒转换为系统本地时间。
-/// 数值溢出返回 Overflow；年份超出日历或目标平台表示范围返回 TimeOutOfRange。
 pub fn getLocalTimeAtEpochSeconds(epoch_seconds: i64) !LocalTime {
     const tz = try getSystemTimezone();
     return switch (tz.*) {
@@ -473,7 +420,6 @@ fn localTimeFromTzTime(dt: tzlib.Time) !LocalTime {
     };
 }
 
-/// 获取当前系统时区偏移（秒）；读取失败时返回 0。
 pub fn getTimezoneOffsetSeconds() i32 {
     const tz = getSystemTimezone() catch return 0;
     return switch (tz.*) {
@@ -522,18 +468,11 @@ pub fn formatTimezoneOffset(buf: []u8, offset_seconds: i32) ![]const u8 {
     return std.mem.print(buf, "{c}{d:0>2}:{d:0>2}", .{ sign, abs_hours, abs_mins });
 }
 
-/// 获取当前系统本地时区偏移字符串，格式为 `+08:00`。
 pub fn formatCurrentTimezoneOffset(buf: []u8) ![]const u8 {
     return formatTimezoneOffset(buf, getTimezoneOffsetSeconds());
 }
 
-// ============================================================================
-// 辅助函数（兼容现有代码）
-// ============================================================================
-
-/// 计算从 Unix Epoch (1970-01-01) 到指定日期的天数
 pub fn daysFromEpoch(year: u32, month: u8, day: u8) i64 {
-    // 改为复用同文件 tzlib 的纯整数 civil->days 转换，避免浮点精度风险。
     const date: tzlib.Date = .{
         .year = @intCast(year),
         .month = @fromBackingInt(@intCast(month)),
@@ -542,47 +481,42 @@ pub fn daysFromEpoch(year: u32, month: u8, day: u8) i64 {
     return @intCast(tzlib.daysFromCivil(date));
 }
 
-/// 判断是否为闰年
-///
-/// 说明：供日期计算与校验路径复用。
 pub fn isLeapYear(year: u32) bool {
-    return (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0);
+    return tzlib.isLeapYear(year);
 }
 
-/// 计算星期几（1-7，1=周一，7=周日）
+/// Monday is 1 and Sunday is 7.
 pub fn getWeekday(year: u32, month: u8, day: u8) u8 {
     const days = daysFromEpoch(year, month, day);
-    // 1970-01-01 是周四（4）
-    // 所以 (days + 3) % 7 给出 0=周一, 1=周二, ..., 6=周日
+    // The Unix epoch was a Thursday.
     const weekday_raw = @mod(days + 3, 7);
     return @as(u8, @intCast(weekday_raw + 1));
 }
 
-/// 将日期转换为整数（便于比较）格式：YYYYMMDD
+/// YYYYMMDD.
 pub fn dateToInt(year: u32, month: u8, day: u8) u32 {
     return year * 10000 + @as(u32, month) * 100 + day;
 }
 
-/// 解析日期字符串 "YYYY-MM-DD" 为整数 YYYYMMDD
+/// Convert YYYY-MM-DD to YYYYMMDD.
 pub fn parseDateToInt(date_str: []const u8) !u32 {
     if (date_str.len != 10 or date_str[4] != '-' or date_str[7] != '-') {
         return error.InvalidDateFormat;
     }
 
-    // 解析失败（包含非法字符等）统一视为格式错误，避免把底层 parseInt 的错误细节暴露到上层。
     const year = parseDecimalDigits(u32, date_str[0..4]) catch return error.InvalidDateFormat;
     const month = parseDecimalDigits(u8, date_str[5..7]) catch return error.InvalidDateFormat;
     const day = parseDecimalDigits(u8, date_str[8..10]) catch return error.InvalidDateFormat;
 
     if (year < 1970 or year > 2100) return error.InvalidDateFormat;
     if (month < 1 or month > 12) return error.InvalidDateFormat;
-    if (day < 1 or day > 31) return error.InvalidDateFormat;
-    if (day > daysInMonth(year, month)) return error.InvalidDateFormat;
+    const calendar_month: tzlib.Month = @fromBackingInt(@intCast(month));
+    if (day < 1 or day > calendar_month.lastDay(@intCast(year))) return error.InvalidDateFormat;
 
     return dateToInt(year, month, day);
 }
 
-/// 解析时间字符串 "HH:MM" 为分钟数（0-1439）
+/// Minutes since midnight.
 pub fn parseTimeToMinutes(time_str: []const u8) !u16 {
     if (time_str.len != 5 or time_str[2] != ':') {
         return error.InvalidTimeFormat;
@@ -598,16 +532,4 @@ pub fn parseTimeToMinutes(time_str: []const u8) !u16 {
     return @as(u16, hour) * 60 + minute;
 }
 
-fn daysInMonth(year: u32, month: u8) u8 {
-    return switch (month) {
-        1, 3, 5, 7, 8, 10, 12 => 31,
-        4, 6, 9, 11 => 30,
-        2 => if (isLeapYear(year)) 29 else 28,
-        else => unreachable,
-    };
-}
-
-// ============================================================================
-
-// tzlib 已拆分到独立文件，降低 timekit.zig 维护复杂度。
 const tzlib = @import("timekit_tzlib.zig").tzlib;

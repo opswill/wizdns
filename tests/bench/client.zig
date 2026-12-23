@@ -3,11 +3,12 @@ const std = @import("std");
 const runtime = @import("../cases/support/dns_client_runtime.zig");
 const query = @import("../support/dns/async_query.zig");
 const plan = @import("plan.zig");
-const Request = @import("proxy.zig").Request;
+const quic = @import("wizdns").platform.bindings.quic;
+const proxy = @import("proxy.zig");
 const Driver = runtime.client_mod.async_driver.AsyncDriver;
 const a = std.heap.c_allocator;
 
-pub fn connect(protocol: plan.Protocol, port: u16) !Driver {
+fn connect(protocol: plan.Protocol, port: u16) !Driver {
     return runtime.client_factory.createAsyncDriver(std.testing.io, a, .{
         .protocol = protocol,
         .request_capacity = 128,
@@ -18,7 +19,7 @@ pub fn connect(protocol: plan.Protocol, port: u16) !Driver {
     });
 }
 
-pub fn probe(protocol: plan.Protocol, port: u16, request: Request) !void {
+pub fn probe(protocol: plan.Protocol, port: u16, request: proxy.Request) !void {
     var driver = try connect(protocol, port);
     defer driver.deinit();
     const response = try query.query(driver, request.packet, a, 5000, 1, "BENCH001".*);
@@ -26,32 +27,122 @@ pub fn probe(protocol: plan.Protocol, port: u16, request: Request) !void {
     if (try request.rejected(response, false)) return error.ProbeRejected;
 }
 
+pub const Round = struct {
+    peers: [4]Worker = undefined,
+    threads: [4]std.Thread = undefined,
+    count: usize = 0,
+    started: usize = 0,
+    ready: std.Io.Event = .unset,
+    start: std.Io.Event = .unset,
+    done: std.Io.Event = .unset,
+    ready_count: std.atomic.Value(usize) = .init(0),
+    done_count: std.atomic.Value(usize) = .init(0),
+    enabled: bool = false,
+
+    pub fn prepare(self: *Round, case: plan.Scenario, port: u16, traffic: proxy.Traffic, latencies: []u64, rejections: []bool) ![]Worker {
+        const queries = case.queries_per_client;
+        const peers = self.peers[0..case.clients];
+        for (peers, 0..) |*peer, i| {
+            const transport = if (case.profile == .mixed_http) ([_]plan.Protocol{ .doh1, .doh2, .doh3 })[i] else case.protocol;
+            peer.* = .{
+                .driver = try connect(transport, port),
+                .protocol = transport,
+                .port = port,
+                .scenario = case,
+                .traffic = traffic,
+                .latencies = latencies[i * queries ..][0..queries],
+                .rejections = rejections[i * queries ..][0..queries],
+                .round = self,
+            };
+            self.count += 1;
+        }
+        // Do not saturate shared budgets during preloading.
+        if (case.suite == .pressure) for (peers) |*peer| peer.warmup();
+        for (peers, self.threads[0..self.count]) |*peer, *thread| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{peer});
+            self.started += 1;
+        }
+        self.ready.waitUncancelable(std.testing.io);
+        return peers;
+    }
+
+    fn join(self: *Round) void {
+        for (self.threads[0..self.started]) |thread| thread.join();
+        self.started = 0;
+    }
+
+    pub fn deinit(self: *Round) void {
+        if (self.started != 0) {
+            self.start.set(std.testing.io);
+            self.join();
+        }
+        for (self.peers[0..self.count]) |*peer| peer.driver.deinit();
+        self.count = 0;
+    }
+
+    fn waitForStart(self: *Round) bool {
+        if (self.ready_count.fetchAdd(1, .acq_rel) + 1 == self.count) self.ready.set(std.testing.io);
+        self.start.waitUncancelable(std.testing.io);
+        return self.enabled;
+    }
+
+    pub fn measure(self: *Round) !struct { elapsed: u64, cpu_ns: u128 } {
+        const cpu = @import("wizdns").platform.compat.process;
+        const io = std.testing.io;
+        var warmed = true;
+        for (self.peers[0..self.count]) |*peer| warmed = warmed and peer.failure == null;
+        const before = try cpu.readProcessCpu(io);
+        // Cleanup also signals start, without authorizing timed requests.
+        self.enabled = warmed;
+        const begin = runtime.time.monotonicNs();
+        self.start.set(io);
+        self.done.waitUncancelable(io);
+        const elapsed = runtime.time.monotonicNs() - begin;
+        const after = try cpu.readProcessCpu(io);
+        self.join();
+        return .{ .elapsed = elapsed, .cpu_ns = after.totalNs() -| before.totalNs() };
+    }
+};
+
 pub const Worker = struct {
     driver: Driver,
     protocol: plan.Protocol,
     port: u16,
-    reconnect: bool,
-    resumed: bool = false,
-    warm: []const Request,
+    scenario: plan.Scenario,
+    traffic: proxy.Traffic,
     submitted_count: usize = 0,
     completed_count: usize = 0,
     http_errors: usize = 0,
     servfail: usize = 0,
-    sequence: []const Request,
     latencies: []u64,
     rejections: []bool,
-    allow_rejections: bool,
-    discover: bool,
-    ready: *std.Io.Event,
-    start: *std.Io.Event,
-    done: *std.Io.Event,
-    ready_count: *std.atomic.Value(usize),
-    done_count: *std.atomic.Value(usize),
-    count: usize,
-    window: usize,
+    round: *Round,
     failure: ?anyerror = null,
-    measured: bool = false,
-    skip_measurement: bool = false,
+
+    // Closing a UDP socket alone leaves the listener's connection credit occupied.
+    pub fn closeForRecovery(self: *Worker) !void {
+        switch (self.protocol) {
+            .doq => {
+                const driver: *runtime.client_mod.doq_driver.DoqAsyncDriver = @ptrCast(@alignCast(self.driver.ptr));
+                if (driver.client.conn) |conn| try sendClose(conn.socket, conn.conn.?);
+            },
+            .doh3 => {
+                const driver: *runtime.client_mod.doh3_driver.Doh3AsyncDriver = @ptrCast(@alignCast(self.driver.ptr));
+                if (driver.client.conn) |conn| try sendClose(conn.socket, conn.ngtcp2_conn.?);
+            },
+            else => {},
+        }
+    }
+
+    fn sendClose(socket: runtime.socket.socket_t, conn: *quic.Connection) !void {
+        var packet: [quic.MAX_PKTLEN_IPV4]u8 = undefined;
+        var reason: quic.c.ngtcp2_ccerr = undefined;
+        quic.c.ngtcp2_ccerr_default(&reason);
+        const n = quic.c.ngtcp2_conn_write_connection_close(conn, null, null, &packet, packet.len, &reason, quic.timestamp());
+        if (n <= 0) return error.WriteCloseFailed;
+        const bytes = packet[0..@intCast(n)];
+        if (try runtime.net.sendmsgConnected(socket, bytes, 0) != bytes.len) return error.ShortWrite;
+    }
 
     fn resumeQueries(self: *Worker, driver: anytype) !void {
         const ssl = @import("wizdns").platform.bindings.ssl;
@@ -65,9 +156,9 @@ pub const Worker = struct {
             if (!driver.client.closeIdleConnectionIfQuiescent(deadline)) return error.ConnectionNotIdle;
             const begin = runtime.time.monotonicNs();
             self.submitted_count += 1;
-            const response = try query.query(self.driver, self.sequence[0].packet, a, 5000, i + plan.warmup + 1, "RESUME01".*);
+            const response = try query.query(self.driver, self.traffic.timed[0].packet, a, 5000, i + plan.warmup + 1, "RESUME01".*);
             defer a.free(response);
-            if (try self.sequence[0].rejected(response, false)) return error.ProbeRejected;
+            if (try self.traffic.timed[0].rejected(response, false)) return error.ProbeRejected;
             const connection = driver.client.conn orelse return error.ConnectionClosed;
             if (ssl.SSL_session_reused(connection.ssl) != 1) return error.SessionNotResumed;
             latency.* = runtime.time.monotonicNs() - begin;
@@ -79,7 +170,6 @@ pub const Worker = struct {
     // After the last response the normal caller would keep polling the driver.
     // Deliver delayed ACKs without submitting a probe or extending the QPS window.
     pub fn finishTransport(self: *Worker, deadline: u64) !void {
-        if (self.failure != null or (self.protocol != .doq and self.protocol != .doh3)) return;
         var out: std.ArrayList(runtime.client_mod.async_driver.QueryResponse) = .empty;
         defer {
             for (out.items) |*response| response.body.deinit();
@@ -97,15 +187,16 @@ pub const Worker = struct {
         if (out.items.len != 0) return error.UnexpectedCompletion;
     }
 
-    pub fn warmup(self: *@This()) void {
+    fn warmup(self: *@This()) void {
         self.requests(false) catch |err| {
             self.failure = err;
         };
     }
+
     fn requests(self: *@This(), measured: bool) !void {
-        const sequence = if (measured) self.sequence else self.warm;
+        const sequence = if (measured) self.traffic.timed else self.traffic.warm;
         const total = if (measured) self.latencies.len else plan.warmup;
-        if (self.resumed and measured) {
+        if (measured and self.scenario.profile == .resumed) {
             switch (self.protocol) {
                 .doq => try self.resumeQueries(@as(*runtime.client_mod.doq_driver.DoqAsyncDriver, @ptrCast(@alignCast(self.driver.ptr)))),
                 .doh3 => try self.resumeQueries(@as(*runtime.client_mod.doh3_driver.Doh3AsyncDriver, @ptrCast(@alignCast(self.driver.ptr)))),
@@ -113,7 +204,7 @@ pub const Worker = struct {
             }
             return;
         }
-        if (self.reconnect and measured) {
+        if (measured and self.scenario.profile == .reconnect) {
             for (self.latencies, self.rejections) |*latency, *rejection| {
                 const begin = runtime.time.monotonicNs();
                 self.submitted_count += 1;
@@ -124,7 +215,8 @@ pub const Worker = struct {
             }
             return;
         }
-        const window = @min(if (!measured and self.allow_rejections) 1 else self.window, total);
+        const pressure = self.scenario.suite == .pressure;
+        const window = @min(if (!measured and pressure) 1 else self.scenario.inflight_per_client, total);
         const tokens = try a.alloc(u64, window);
         defer a.free(tokens);
         @memset(tokens, 0);
@@ -142,7 +234,7 @@ pub const Worker = struct {
         var ready: runtime.client_mod.async_driver.DriverReady = .{};
         while (completed < total) {
             // Resolve ALPN on one request, then warm the same connection pool used for timing.
-            const discovering = self.discover and !measured and completed == 0;
+            const discovering = !measured and completed == 0 and self.scenario.upstream.auto();
             // Refill free slots rather than waiting for a whole batch's slowest response.
             for (tokens, starts) |*token, *begin| {
                 if (discovering and submitted != 0) break;
@@ -171,9 +263,11 @@ pub const Worker = struct {
                 const slot = std.mem.indexOfScalar(u64, tokens, response.token) orelse return error.UnexpectedCompletion;
                 if (response.drop) return error.NoResponse;
                 const rejected = if (response.err) |err| http_failure: {
-                    if (!measured or !self.allow_rejections or err != error.HttpError) return err;
+                    if (!measured or !pressure) return err;
+                    const stream_rejected = self.scenario.profile == .streams and (err == error.HttpError or err == error.ConnectionClosed);
+                    if (err != error.HttpError and !stream_rejected) return err;
                     break :http_failure true;
-                } else try sequence[(response.token - 1) % sequence.len].rejected(response.body.slice(), measured and self.allow_rejections);
+                } else try sequence[(response.token - 1) % sequence.len].rejected(response.body.slice(), measured and pressure);
                 if (measured) {
                     if (rejected) {
                         if (response.err != null) self.http_errors += 1 else self.servfail += 1;
@@ -197,16 +291,21 @@ pub const Worker = struct {
         try std.testing.expectEqual(total, submitted);
         for (tokens) |token| try std.testing.expectEqual(0, token);
     }
-    pub fn run(self: *@This()) void {
-        if (!self.allow_rejections) self.warmup();
-        if (self.ready_count.fetchAdd(1, .acq_rel) + 1 == self.count) self.ready.set(std.testing.io);
-        self.start.waitUncancelable(std.testing.io);
-        if (self.failure == null and !self.skip_measurement) {
-            self.measured = true;
+
+    fn run(self: *@This()) void {
+        const round = self.round;
+        if (self.scenario.suite != .pressure) self.warmup();
+        if (round.waitForStart()) {
             self.requests(true) catch |err| {
                 self.failure = err;
             };
         }
-        if (self.done_count.fetchAdd(1, .acq_rel) + 1 == self.count) self.done.set(std.testing.io);
+        if (round.done_count.fetchAdd(1, .acq_rel) + 1 == round.count) round.done.set(std.testing.io);
     }
 };
+
+test "benchmark: cleanup releases a partially started round without sending requests" {
+    var round = Round{ .count = 2 };
+    round.start.set(std.testing.io);
+    try std.testing.expect(!round.waitForStart());
+}

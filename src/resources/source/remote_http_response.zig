@@ -6,6 +6,7 @@ const compat_signal = platform.compat.signal;
 const compat_socket = platform.compat.socket;
 const compat_net = platform.compat.net;
 const http1_wire = @import("../../wire/http1.zig");
+const transport_io = @import("../../transport/io/stream.zig");
 const TLSSession = @import("../../transport/tls/context.zig").TLSSession;
 const source_limits = @import("limits.zig");
 
@@ -91,9 +92,6 @@ pub fn socketReadSome(ctx: *anyopaque, buf: []u8, deadline_ns: ?u64) !usize {
 
 pub fn tlsReadSome(ctx: *anyopaque, buf: []u8, deadline_ns: ?u64) !usize {
     const tls_ctx: *TlsReadContext = @ptrCast(@alignCast(ctx));
-    const ev_read: u32 = @as(u32, @intCast(platform.compat.poll.POLL.IN));
-    const ev_write: u32 = @as(u32, @intCast(platform.compat.poll.POLL.OUT));
-
     while (true) {
         if (isStopping(tls_ctx.stop_requested)) return error.Interrupted;
         const n = tls_ctx.tls_session.read(buf) catch |err| {
@@ -101,15 +99,8 @@ pub fn tlsReadSome(ctx: *anyopaque, buf: []u8, deadline_ns: ?u64) !usize {
                 if (isStopping(tls_ctx.stop_requested)) return error.Interrupted;
                 continue;
             }
-            if (err == error.WouldBlockRead) {
-                try compat_net.waitSocketUntil(tls_ctx.tls_session.socket_fd, ev_read, deadline_ns);
-                continue;
-            }
-            if (err == error.WouldBlockWrite) {
-                try compat_net.waitSocketUntil(tls_ctx.tls_session.socket_fd, ev_write, deadline_ns);
-                continue;
-            }
-            return err;
+            try transport_io.waitForTlsIo(tls_ctx.tls_session, err, deadline_ns);
+            continue;
         };
         return n;
     }

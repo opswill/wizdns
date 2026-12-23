@@ -25,7 +25,6 @@ test "rules.request_match: qname prefix enforces domain boundary" {
     };
     try std.testing.expect(try request_match.evaluateRequestMatch(&m, &ctx_ok, allocator));
 
-    // 中文说明：prefix=api 不应匹配 apidocs.com（域名边界必须是 '.'）
     var ctx_bad = request_match.RequestMatchContext{
         .query_domain = "apidocs.com",
         .query_domain_lower = "apidocs.com",
@@ -48,7 +47,6 @@ test "rules.request_match: qname suffix enforces domain boundary" {
     };
     try std.testing.expect(try request_match.evaluateRequestMatch(&m, &ctx_ok, allocator));
 
-    // 中文说明：suffix=com 不应匹配 examplecom（缺少 '.' 边界）
     var ctx_bad = request_match.RequestMatchContext{
         .query_domain = "examplecom",
         .query_domain_lower = "examplecom",
@@ -117,7 +115,6 @@ test "rules.request_match: time_range typical scenarios" {
     const allocator = std.testing.allocator;
     const timekit = @import("wizdns").platform.compat.time;
 
-    // 1) 基础：当前时间落在一个小窗口内应匹配。
     const local = try timekit.getLocalTimeAtEpochSeconds(timekit.epochSeconds());
     const cur = minutesFromLocal(local);
 
@@ -128,14 +125,12 @@ test "rules.request_match: time_range typical scenarios" {
     var ctx = request_match.RequestMatchContext{};
     try std.testing.expect(try request_match.evaluateRequestMatch(&m_ok, &ctx, allocator));
 
-    // 2) 基础：构造一个明显不包含当前时间的窗口，应不匹配。
     const m_bad = types.RequestMatch{ .time_range = &.{.{
         .start_minutes = (cur + 120) % 1440,
         .end_minutes = (cur + 180) % 1440,
     }} };
     try std.testing.expect(!try request_match.evaluateRequestMatch(&m_bad, &ctx, allocator));
 
-    // 3) 星期几：只允许当前星期几应匹配；不包含当前星期几应不匹配。
     const wd = timekit.getWeekday(local.year, local.month, local.day);
     const other_wd: u8 = if (wd == 1) 2 else 1;
 
@@ -153,7 +148,6 @@ test "rules.request_match: time_range typical scenarios" {
     }} };
     try std.testing.expect(!try request_match.evaluateRequestMatch(&m_wd_bad, &ctx, allocator));
 
-    // 4) 日期范围：当前日期应匹配；明显不包含当前日期的范围应不匹配。
     const today = timekit.dateToInt(local.year, local.month, local.day);
     const m_date_ok = types.RequestMatch{ .time_range = &.{.{
         .start_minutes = 0,
@@ -169,7 +163,6 @@ test "rules.request_match: time_range typical scenarios" {
     }} };
     try std.testing.expect(!try request_match.evaluateRequestMatch(&m_date_bad, &ctx, allocator));
 
-    // 5) 时区：使用固定偏移（UTC+08:00）构造匹配窗口。
     const tz = "UTC+08:00";
     const local_tz = try (try timekit.Timezone.init(std.testing.allocator, tz)).localAt(timekit.epochSeconds());
     const cur_tz = minutesFromLocal(local_tz);

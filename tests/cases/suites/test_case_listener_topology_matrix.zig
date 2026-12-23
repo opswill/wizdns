@@ -59,7 +59,13 @@ fn measure(topology: Topology, workers: ?usize, expected_owners: usize) !usize {
     const count: usize = @intCast(parsed.value.object.get("server").?.object.get("threads").?.integer);
     try std.testing.expect(count > 0);
     const listener = parsed.value.object.get("listeners").?.object.get("topology").?.object;
-    const wait = listener.get("connections").?.object.get("runtime").?.object.get("wait").?.object;
+    const runtime = listener.get("connections").?.object.get("runtime").?.object;
+    if (std.mem.eql(u8, topology.protocol, "udp")) {
+        const sockets = if (wizdns.platform.compat.socket.supportsUdpReusePortLoadBalance()) expected_owners else 1;
+        const result_slots = 8 + 8 + sockets * wizdns.platform.compat.net.max_mmsg_batch;
+        try std.testing.expectEqual(@as(i64, @intCast(result_slots)), runtime.get("result_queue_max_len").?.integer);
+    }
+    const wait = runtime.get("wait").?.object;
     const instances = wait.get("backend_instances").?.object;
     try std.testing.expectEqual(0, instances.get("unknown").?.integer);
     var owners: i64 = 0;

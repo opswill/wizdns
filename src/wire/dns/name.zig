@@ -1,4 +1,4 @@
-// src/wire/dns/name.zig - DNS 域名校验、规范化与匹配辅助
+// DNS name normalization and comparison.
 
 const std = @import("std");
 
@@ -35,29 +35,29 @@ pub fn encodedWireLength(domain: []const u8) !usize {
 
 pub fn appendWire(list: *std.ArrayList(u8), allocator: std.mem.Allocator, domain: []const u8) !void {
     const wire_len = try encodedWireLength(domain);
-    try list.ensureUnusedCapacity(allocator, wire_len);
+    writeLabels(try list.addManyAsSlice(allocator, wire_len), domain);
+}
 
-    if (domain.len == 0 or std.mem.eql(u8, domain, ".")) {
-        list.appendAssumeCapacity(0);
-        return;
+pub fn encodeInto(out: []u8, pos: usize, domain: []const u8) !usize {
+    const len = try encodedWireLength(domain);
+    if (pos > out.len or len > out.len - pos) return error.BufferOverflow;
+    writeLabels(out[pos..][0..len], domain);
+    return pos + len;
+}
+
+fn writeLabels(out: []u8, domain: []const u8) void {
+    var remaining = std.mem.cutSuffix(u8, domain, ".") orelse domain;
+    var pos: usize = 0;
+    while (remaining.len != 0) {
+        const len = std.mem.findScalar(u8, remaining, '.') orelse remaining.len;
+        out[pos] = @intCast(len);
+        pos += 1;
+        @memcpy(out[pos..][0..len], remaining[0..len]);
+        pos += len;
+        if (len == remaining.len) break;
+        remaining = remaining[len + 1 ..];
     }
-
-    var remaining = if (domain[domain.len - 1] == '.') domain[0 .. domain.len - 1] else domain;
-
-    while (remaining.len > 0) {
-        const dot_idx = std.mem.findScalar(u8, remaining, '.') orelse remaining.len;
-        const label = remaining[0..dot_idx];
-        list.appendAssumeCapacity(@intCast(label.len));
-        list.appendSliceAssumeCapacity(label);
-
-        if (dot_idx < remaining.len) {
-            remaining = remaining[dot_idx + 1 ..];
-        } else {
-            break;
-        }
-    }
-
-    list.appendAssumeCapacity(0);
+    out[pos] = 0;
 }
 
 pub const NormalizeError = error{BufferTooSmall};
@@ -85,7 +85,6 @@ pub fn normalizeLowerWithoutTrailingDotAlloc(allocator: std.mem.Allocator, domai
     return out;
 }
 
-/// 将配置中的域名规范化为小写绝对域名。
 pub fn normalizeAbsoluteAlloc(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, name, " \t\r\n");
     if (trimmed.len == 0) return error.InvalidDomainName;

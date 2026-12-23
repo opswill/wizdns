@@ -170,3 +170,49 @@ test "upstreams.group: allocation failures roll back unpublished contexts and re
         try std.testing.checkAllAllocationFailures(allocator, allocationRollback, .{ &members, strategy, packet });
     }
 }
+
+test "upstreams.group: race loser retains its budget until the owner drains cancellation" {
+    const allocator = std.testing.allocator;
+    const packet = try fixtures.buildDnsQuery(allocator, 1, "lifecycle.test", 1);
+    defer allocator.free(packet);
+    var blocker: Capture = .{ .block = true };
+    var winner: Capture = .{};
+    var slow_driver: fixtures.FakeAsyncDriver = .{ .mode = .ok };
+    var fast_driver: fixtures.FakeAsyncDriver = .{ .mode = .ok };
+    var slow_drivers = [_]fixtures.async_driver_mod.AsyncDriver{slow_driver.asDriver()};
+    var fast_drivers = [_]fixtures.async_driver_mod.AsyncDriver{fast_driver.asDriver()};
+    var slow = fixtures.makeServer("slow", allocator, &slow_drivers);
+    defer slow.deinit();
+    var fast = fixtures.makeServer("fast", allocator, &fast_drivers);
+    defer fast.deinit();
+    slow.resolver.query_limit = 1;
+    try slow.resolver.ensureRuntime();
+    try fast.resolver.ensureRuntime();
+    const members = [_]upstream.Upstream{ .{ .server = &slow }, .{ .server = &fast } };
+    {
+        var group = try upstream.Group.init(std.testing.io, "race", allocator, &members, .race);
+        defer group.deinit();
+        defer blocker.release_callback.set(std.testing.io);
+        // Delivery releases the first reservation before entering this callback.
+        const request: async_operation.AsyncSubmitRequest = .{
+            .name = "lifecycle.test",
+            .qtype = 1,
+            .query_packet = packet,
+            .request_id = "BLOCKED1".*,
+            .generation = 1,
+            .completion_ctx = &blocker,
+            .completion_fn = Capture.complete,
+        };
+        _ = try slow.submitAsync(request);
+        try blocker.wait();
+        try std.testing.expectEqual(0, slow.resolver.resolver_inflight_count.load(.acquire));
+
+        var submission: Submission = .{ .group = &group, .packet = packet, .capture = &winner };
+        submission.run();
+        try winner.wait();
+        try std.testing.expectEqual(1, slow.resolver.resolver_inflight_count.load(.acquire));
+        try std.testing.expectError(error.UpstreamBusy, slow.submitAsync(request));
+        try std.testing.expectEqual(1, slow.resolver.transport_budget_rejected_total.load(.acquire));
+    }
+    try std.testing.expectEqual(0, slow.resolver.resolver_inflight_count.load(.acquire));
+}

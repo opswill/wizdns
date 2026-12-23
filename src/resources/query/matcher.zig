@@ -27,7 +27,7 @@ fn consumeAdGuardMatchBudget(budget: *usize) bool {
 pub const DomainMatcher = struct {
     set: SuccinctSet,
 
-    /// 反转域名字节，与构建期使用的 trie key 保持一致。
+    /// Reverse bytes exactly as the index builder does.
     pub fn match(self: *const DomainMatcher, domain: []const u8) bool {
         var reverse_buf: [255]u8 = undefined;
         const reversed = reverseDomain(&reverse_buf, domain) orelse return false;
@@ -35,7 +35,6 @@ pub const DomainMatcher = struct {
     }
 
     fn has(self: *const DomainMatcher, key: []const u8) bool {
-        // 使用 LOUDS 位图在不展开树结构的情况下完成节点跳转。
         var node_id: usize = 0;
         var bm_idx: usize = 0;
         var i: usize = 0;
@@ -94,7 +93,7 @@ pub const AdGuardMatcher = struct {
     }
 
     fn has(self: *const AdGuardMatcher, key: []const u8, node_id: usize, bm_idx: usize, budget: *usize) bool {
-        // 共享预算按“状态展开次数”限流，避免多通配符规则在长域名上指数回溯。
+        // Charge the shared budget per expanded state.
         if (!consumeAdGuardMatchBudget(budget)) return false;
         var cur_node_id = node_id;
         var cur_bm_idx = bm_idx;
@@ -186,7 +185,6 @@ pub const SuccinctSet = struct {
     }
 };
 
-/// 深拷贝 SuccinctSet（包含索引重建）。
 pub fn cloneSuccinctSet(allocator: std.mem.Allocator, set: SuccinctSet) !SuccinctSet {
     const leaves = try allocator.dupe(u64, set.leaves);
     errdefer allocator.free(leaves);
@@ -206,12 +204,10 @@ pub fn cloneSuccinctSet(allocator: std.mem.Allocator, set: SuccinctSet) !Succinc
     return cloned;
 }
 
-/// 深拷贝 DomainMatcher。
 pub fn cloneDomainMatcher(allocator: std.mem.Allocator, matcher: DomainMatcher) !DomainMatcher {
     return .{ .set = try cloneSuccinctSet(allocator, matcher.set) };
 }
 
-/// 深拷贝 AdGuardMatcher。
 pub fn cloneAdGuardMatcher(allocator: std.mem.Allocator, matcher: AdGuardMatcher) !AdGuardMatcher {
     return .{ .set = try cloneSuccinctSet(allocator, matcher.set) };
 }

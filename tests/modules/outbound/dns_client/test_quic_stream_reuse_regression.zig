@@ -14,7 +14,7 @@ fn stateFor(comptime Client: type, comptime h3: bool) type {
         pub const AsyncPollResult = Client.AsyncPollResult;
         pub const ReadyResult = Client.ReadyResult;
     };
-    return if (h3) dns.doh3_stream_state.Handler(Context) else dns.doq_stream_state.Handler(Context);
+    return dns.quic_stream_state.Handler(if (h3) .doh3 else .doq, Context);
 }
 
 fn reuseSequence(comptime Driver: type, owned: bool, terminal: Terminal, reclaim: Reclaim) !void {

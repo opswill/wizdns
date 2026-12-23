@@ -90,3 +90,14 @@ test "shared queue: batch publication preserves FIFO, atomic failure and wake tr
     try std.testing.expect(try second.pushBatch(&.{ 6, 7, 8, 9 }));
     try std.testing.expectEqual(4, second.drainTo(&out));
 }
+
+test "shared queue: activity preserves the oldest age without adding shared capacities or peaks" {
+    var total = @import("wizdns").runtime.metrics.QueueMetrics{ .max_len = 8, .peak = 7 };
+    total.addActivity(.{ .depth = 2, .dropped = 1, .oldest_age_ms = 25, .max_len = 8, .peak = 5 });
+    total.addActivity(.{ .depth = 3, .dropped = 2, .oldest_age_ms = 10, .max_len = 8, .peak = 4 });
+    try std.testing.expectEqual(5, total.depth);
+    try std.testing.expectEqual(3, total.dropped);
+    try std.testing.expectEqual(25, total.oldest_age_ms);
+    try std.testing.expectEqual(8, total.max_len);
+    try std.testing.expectEqual(7, total.peak);
+}

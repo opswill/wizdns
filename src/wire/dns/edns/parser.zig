@@ -1,4 +1,4 @@
-// src/wire/dns/edns/parser.zig - EDNS OPT 记录解析器
+// EDNS OPT record parsing.
 const std = @import("std");
 const types = @import("types.zig");
 const packet_parser = @import("../packet_reader.zig");
@@ -90,8 +90,7 @@ pub fn extendedRcodeFromPacket(dns_packet: []const u8) !u8 {
     return @intCast(opt.ttl >> 24);
 }
 
-/// 从 DNS 包的 Additional Section 中解析 EDNS OPT 记录
-/// 返回 null 表示不存在 EDNS
+/// Returns null when no OPT record is present.
 pub fn parseEdnsFromPacket(
     dns_packet: []const u8,
     allocator: std.mem.Allocator,
@@ -107,7 +106,6 @@ pub fn parseEdnsFromPacket(
     };
 }
 
-/// 解析 EDNS 选项列表（RDATA）
 fn parseEdnsOptions(
     rdata: []const u8,
     allocator: std.mem.Allocator,
@@ -126,7 +124,6 @@ fn parseEdnsOptions(
     return try options.toOwnedSlice(allocator);
 }
 
-/// 查找特定的 EDNS 选项
 pub fn findEdnsOption(edns: *const types.EdnsOpt, code: types.OptionCode) ?types.EdnsOption {
     for (edns.options) |option| {
         if (option.code == code) return option;
@@ -134,7 +131,6 @@ pub fn findEdnsOption(edns: *const types.EdnsOpt, code: types.OptionCode) ?types
     return null;
 }
 
-/// 检查是否存在特定选项
 pub fn hasEdnsOption(edns: *const types.EdnsOpt, code: types.OptionCode) bool {
     return findEdnsOption(edns, code) != null;
 }

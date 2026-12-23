@@ -1,4 +1,4 @@
-// src/runtime/shutdown.zig - 进程停止状态与关闭协调
+// Runtime shutdown coordination.
 
 const std = @import("std");
 

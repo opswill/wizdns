@@ -7,10 +7,16 @@ pub fn make(
     comptime ConnectionState: type,
     comptime Poller: type,
     comptime reading_poll_interest_fn: anytype,
-    comptime drive_readable_fn: anytype,
-    comptime drive_writable_fn: anytype,
+    comptime drive_ready_fn: anytype,
     comptime start_close_fn: anytype,
 ) stream_connection.StreamConnectionVTable {
+    const drive = struct {
+        fn run(ctx_ptr: *anyopaque, conn_ptr: *anyopaque) !void {
+            const loop: *Poller = @ptrCast(@alignCast(ctx_ptr));
+            const conn: *ConnectionState = @ptrCast(@alignCast(conn_ptr));
+            drive_ready_fn(loop, conn);
+        }
+    }.run;
     return .{
         .deinit = struct {
             fn f(_: *anyopaque, conn_ptr: *anyopaque) void {
@@ -26,27 +32,15 @@ pub fn make(
                     .peer_addr = conn.peer_addr,
                     .interest = switch (conn.phase) {
                         .reading => reading_poll_interest_fn(conn),
-                        .writing => state_mod.tlsIoPollInterest(.write, conn.wait_io),
+                        .writing => state_mod.tlsIoPollInterest(conn.wait_io),
                     },
                     .deadline_ns = conn.deadline_ns,
                     .closed = conn.closed.load(.acquire),
                 };
             }
         }.f,
-        .drive_readable = struct {
-            fn f(ctx_ptr: *anyopaque, conn_ptr: *anyopaque) !void {
-                const loop: *Poller = @ptrCast(@alignCast(ctx_ptr));
-                const conn: *ConnectionState = @ptrCast(@alignCast(conn_ptr));
-                drive_readable_fn(loop, conn);
-            }
-        }.f,
-        .drive_writable = struct {
-            fn f(ctx_ptr: *anyopaque, conn_ptr: *anyopaque) !void {
-                const loop: *Poller = @ptrCast(@alignCast(ctx_ptr));
-                const conn: *ConnectionState = @ptrCast(@alignCast(conn_ptr));
-                drive_writable_fn(loop, conn);
-            }
-        }.f,
+        .drive_readable = drive,
+        .drive_writable = drive,
         .start_close = struct {
             fn f(ctx_ptr: *anyopaque, conn_ptr: *anyopaque, reason: stream_connection.StreamCloseReason) void {
                 const loop: *Poller = @ptrCast(@alignCast(ctx_ptr));

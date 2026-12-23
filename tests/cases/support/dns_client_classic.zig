@@ -257,8 +257,7 @@ pub fn queryDnsOverDohKeepAliveTwiceExpectRcode(port: u16, first_qname: []const 
     var conn = try LoopbackTlsClient.init(allocator, port, 3000);
     defer conn.deinit();
 
-    // 中文说明：第一条请求显式 keep-alive，第二条请求再带 close，
-    // 这样可以稳定覆盖同一条 H1/TLS 连接的“响应完成后继续读下一请求”路径。
+    // Keep the first connection open to exercise a second request on the same TLS session.
     const first_req = try buildDohGetRequest(allocator, first_qname, first_id, "keep-alive");
     defer allocator.free(first_req);
     try runtime.transport_io.tlsWriteAll(&conn.tls_session, first_req, 3000);

@@ -149,14 +149,16 @@ test "owner resource failure preserves diagnostics without penalizing a half-ope
     }
 }
 
-test "group terminal owner errors never submit a failover backup" {
+test "group terminal owner and local resource errors never submit a failover backup" {
     const Capture = struct {
         done: std.Io.Event = .unset,
         canceled: bool = false,
+        rejection: ?anyerror = null,
         fn complete(ctx: *anyopaque, _: u64, result: wizdns.upstream.async_operation.UpstreamCompletion) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             var owned = result;
             self.canceled = owned == .canceled;
+            if (owned == .rejected) self.rejection = owned.rejected;
             owned.deinit();
             self.done.set(std.testing.io);
         }
@@ -164,7 +166,7 @@ test "group terminal owner errors never submit a failover backup" {
     const allocator = std.testing.allocator;
     const packet = try buildQuery(allocator, 1, "control.test", 1);
     defer allocator.free(packet);
-    for ([_]anyerror{ error.Canceled, error.Stopping, error.Interrupted }) |err| {
+    for ([_]anyerror{ error.Canceled, error.Stopping, error.Interrupted, error.OutOfMemory, error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded }) |err| {
         for ([_]bool{ false, true }) |during_submit| {
             var primary: ResourceFailureDriver = .{ .failure = err, .reject_on_submit = during_submit };
             var backup: ResourceFailureDriver = .{};
@@ -189,9 +191,60 @@ test "group terminal owner errors never submit a failover backup" {
                 .completion_fn = Capture.complete,
             });
             try capture.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
-            try std.testing.expect(capture.canceled);
+            switch (err) {
+                error.Canceled, error.Stopping, error.Interrupted => try std.testing.expect(capture.canceled),
+                else => try std.testing.expectEqual(@as(?anyerror, err), capture.rejection),
+            }
             try std.testing.expectEqual(@as(usize, 1), primary.submits.load(.acquire));
             try std.testing.expectEqual(@as(usize, 0), backup.submits.load(.acquire));
+            try std.testing.expectEqual(@as(u64, 0), servers[0].resolver.penalty_ms.load(.acquire));
+        }
+    }
+}
+
+test "group race local resource errors stop submission and preserve rejection" {
+    const Capture = struct {
+        done: std.Io.Event = .unset,
+        rejection: ?anyerror = null,
+        fn complete(ctx: *anyopaque, _: u64, result: wizdns.upstream.async_operation.UpstreamCompletion) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var owned = result;
+            if (owned == .rejected) self.rejection = owned.rejected;
+            owned.deinit();
+            self.done.set(std.testing.io);
+        }
+    };
+    const allocator = std.testing.allocator;
+    const packet = try buildQuery(allocator, 2, "race-resource.test", 1);
+    defer allocator.free(packet);
+
+    for ([_]anyerror{ error.OutOfMemory, error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded }) |err| {
+        // Submit-phase and completion-phase local resource failures preserve the rejection instead of AllUpstreamsFailed.
+        for ([_]bool{ true, false }) |during_submit| {
+            var first: ResourceFailureDriver = .{ .failure = err, .reject_on_submit = during_submit };
+            var second: ResourceFailureDriver = .{ .failure = error.ConnectionRefused, .reject_on_submit = false };
+            var drivers = [_][1]ResourceFailureDriver.api.AsyncDriver{ .{first.driver()}, .{second.driver()} };
+            var servers = [_]wizdns.upstream.Server{
+                .{ .name = "first", .allocator = allocator, .resolver = .{ .workers = 1, .name = "first", .allocator = allocator, .protocol_type = .udp, .query_limit = 1, .async_drivers = &drivers[0] } },
+                .{ .name = "second", .allocator = allocator, .resolver = .{ .workers = 1, .name = "second", .allocator = allocator, .protocol_type = .udp, .query_limit = 1, .async_drivers = &drivers[1] } },
+            };
+            defer for (&servers) |*server| server.deinit();
+            for (&servers) |*server| try server.resolver.ensureRuntime();
+            const members = [_]wizdns.upstream.Upstream{ .{ .server = &servers[0] }, .{ .server = &servers[1] } };
+            var group = try wizdns.upstream.Group.init(std.testing.io, "race-resource", allocator, &members, .race);
+            defer group.deinit();
+            var capture: Capture = .{};
+            _ = try group.submitAsync(.{
+                .name = "race-resource.test",
+                .qtype = 1,
+                .query_packet = packet,
+                .request_id = "RACERES1".*,
+                .generation = 1,
+                .completion_ctx = &capture,
+                .completion_fn = Capture.complete,
+            });
+            try capture.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+            try std.testing.expectEqual(@as(?anyerror, err), capture.rejection);
             try std.testing.expectEqual(@as(u64, 0), servers[0].resolver.penalty_ms.load(.acquire));
         }
     }

@@ -1,4 +1,4 @@
-// src/config/mod.zig - 配置模块公共导出入口
+// Configuration types, loading and validation.
 
 pub const types = @import("types.zig");
 pub const loader = @import("loader.zig");

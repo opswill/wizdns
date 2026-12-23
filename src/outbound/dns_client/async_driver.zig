@@ -1,4 +1,4 @@
-// src/outbound/dns_client/async_driver.zig - 出站 DNS client 异步接口
+// Asynchronous DNS driver interface and request ownership.
 
 const std = @import("std");
 pub const ResponseBody = @import("../../runtime/response_body.zig").ResponseBody;
@@ -43,8 +43,6 @@ pub const DriverInterest = packed struct(u8) {
     write: bool = false,
     _reserved: u6 = 0,
 
-    /// Zig 0.16 允许 packed struct 直接作为 switch prong；
-    /// 这里按 backing integer 的零值判断是否还有待处理的 I/O 兴趣。
     pub fn hasAny(self: DriverInterest) bool {
         return switch (self) {
             .{} => false,

@@ -1,14 +1,10 @@
-// runtime/listener/datagram_runtime.zig - UDP/QUIC datagram 运行时调度
+// Datagram listener runtime.
 
 const std = @import("std");
 const Capacity = @import("../capacity.zig").Capacity;
 const metrics = @import("../metrics.zig");
 const shutdown = @import("../shutdown.zig");
 
-//
-// - DatagramRuntime is the shared listener skeleton for UDP / DoH3 / DoQ.
-// - runtime owns the packet socket event loop, stop/drain, and admission/result budgets.
-// - protocol code keeps request parsing, connection maps, flush policy, and protocol-specific stream state.
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     shutdown_state: shutdown.ShutdownController = .{},

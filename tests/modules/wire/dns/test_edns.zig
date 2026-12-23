@@ -78,7 +78,6 @@ fn cloneEdnsOptions(allocator: std.mem.Allocator) !void {
     const q = try buildDnsQuery(allocator, 0x2222, "example.com", 1);
     defer allocator.free(q);
 
-    // 先构造一个带 EDNS 的包
     var b1 = edns.EdnsOptBuilder.init(allocator);
     defer b1.deinit();
     b1.udp_size = 1232;
@@ -127,7 +126,6 @@ test "protocol.edns: modifyEdns can remove existing EDNS" {
     const q = try buildDnsQuery(allocator, 0x3333, "example.com", 1);
     defer allocator.free(q);
 
-    // 先注入一个 EDNS OPT
     var b = edns.EdnsOptBuilder.init(allocator);
     defer b.deinit();
     b.udp_size = 1232;
@@ -138,11 +136,9 @@ test "protocol.edns: modifyEdns can remove existing EDNS" {
     const with_edns = try dns.modifyEdns(q, &opt, allocator);
     defer allocator.free(with_edns);
 
-    // 确认存在 EDNS
     const parsed1 = (try edns.parseEdnsFromPacket(with_edns, allocator)) orelse return error.TestUnexpectedResult;
     defer parsed1.deinitView(allocator);
 
-    // 再移除 EDNS：传 null
     const without_edns = try dns.modifyEdns(with_edns, null, allocator);
     defer allocator.free(without_edns);
 

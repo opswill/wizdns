@@ -12,17 +12,11 @@ pub fn register(
     deps_lock_path: []const u8,
 ) *std.Build.Step {
     const resolve_step = b.step("deps-resolve", "Resolve latest stable upstream commits and atomically update deps.lock (or -Ddeps-lock)");
-    const resolver = b.addRunArtifact(tools.deps);
-    resolver.setCwd(b.path("."));
-    resolver.addArgs(&.{ "resolve", deps_lock_path });
-    resolver.has_side_effects = true;
+    const resolver = dependencyRun(b, tools.deps, "resolve", &.{deps_lock_path});
     resolve_step.dependOn(&resolver.step);
 
     const fetch_step = b.step("deps-fetch", "Synchronize deps/src to exact commits in deps.lock (-Ddeps-lock); prepares cross-target SDK");
-    const fetch = b.addRunArtifact(tools.deps);
-    fetch.setCwd(b.path("."));
-    fetch.addArgs(&.{ "fetch", deps_lock_path });
-    fetch.has_side_effects = true;
+    const fetch = dependencyRun(b, tools.deps, "fetch", &.{deps_lock_path});
 
     const triple = targets.targetTriple(b, selected_target);
     const name = targets.platformDirName(b, selected_target);

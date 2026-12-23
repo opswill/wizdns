@@ -1,8 +1,7 @@
-// src/wire/dns/edns/types.zig - EDNS 数据结构定义
+// EDNS option types and client subnet encoding.
 const std = @import("std");
 const ip_literal = @import("../ip_literal.zig");
 
-/// EDNS 选项代码
 pub const OptionCode = enum(u16) {
     LLQ = 1, // Long-Lived Queries
     UL = 2, // Update Lease
@@ -31,32 +30,20 @@ pub const OptionCode = enum(u16) {
     }
 };
 
-/// EDNS OPT 伪记录
 pub const EdnsOpt = struct {
-    /// UDP payload size (存储在 CLASS 字段)
     udp_size: u16,
-
-    /// Extended RCODE (TTL 高 8 位)
     extended_rcode: u8,
-
-    /// EDNS 版本 (TTL 次高 8 位)
     version: u8,
-
-    /// DNSSEC OK flag (TTL 第 15 位)
     dnssec_ok: bool,
-
-    /// Z bits (TTL 低 15 位，保留，除了 DO 位)
     z: u15,
-
-    /// EDNS 选项列表
     options: []EdnsOption,
 
-    /// 释放 parser.parseEdnsFromPacket 返回的 view：只释放 options 数组，option.data 借用原始 DNS 包。
+    /// Free the parsed list only. Option payloads borrow the original packet.
     pub fn deinitView(self: *const EdnsOpt, allocator: std.mem.Allocator) void {
         allocator.free(self.options);
     }
 
-    /// 释放 builder.build 返回的 owned 值：options 数组和 option.data 都归调用方释放。
+    /// Release the owned option list and its payloads.
     pub fn deinitOwned(self: *const EdnsOpt, allocator: std.mem.Allocator) void {
         for (self.options) |opt| {
             allocator.free(opt.data);
@@ -65,30 +52,18 @@ pub const EdnsOpt = struct {
     }
 };
 
-/// EDNS 选项
 pub const EdnsOption = struct {
-    /// 选项代码
     code: OptionCode,
-
-    /// 选项数据
     data: []const u8,
 };
 
-/// ECS (EDNS Client Subnet) 选项 - RFC 7871
 pub const EcsOption = struct {
-    /// 地址族: 1 = IPv4, 2 = IPv6
+    /// IPv4 uses 1 and IPv6 uses 2.
     family: u16,
-
-    /// 源前缀长度
     source_prefix_length: u8,
-
-    /// 作用域前缀长度
     scope_prefix_length: u8,
-
-    /// 地址数据（截断到前缀长度）
     address: []const u8,
 
-    /// 解析 ECS 选项数据
     pub fn parse(data: []const u8) !EcsOption {
         if (data.len < 4) return error.InvalidEcsData;
 
@@ -116,7 +91,6 @@ pub const EcsOption = struct {
         };
     }
 
-    /// 序列化 ECS 选项
     pub fn serialize(self: EcsOption, allocator: std.mem.Allocator) ![]u8 {
         const addr_len = self.address.len;
         var buf = try allocator.alloc(u8, 4 + addr_len);
@@ -129,8 +103,6 @@ pub const EcsOption = struct {
         return buf;
     }
 
-    /// 从 CIDR 字符串创建 ECS 选项
-    /// 例如: "1.2.3.0/24" 或 "2001:db8::/48"
     pub fn fromCidr(cidr: []const u8, allocator: std.mem.Allocator) !EcsOption {
         const slash_pos = std.mem.find(u8, cidr, "/") orelse return error.MissingPrefixLength;
 
@@ -141,7 +113,6 @@ pub const EcsOption = struct {
 
         const prefix_length = std.fmt.parseInt(u8, prefix_str, 10) catch return error.InvalidPrefixLength;
 
-        // 判断 IPv4 或 IPv6
         if (std.mem.find(u8, ip_str, ":") != null) {
             // IPv6
             if (prefix_length > 128) return error.InvalidPrefixLength;
@@ -149,7 +120,6 @@ pub const EcsOption = struct {
             const parsed_ip = ip_literal.parseIpv6(ip_str) catch return error.InvalidIpAddress;
             const addr_bytes_all = parsed_ip[0..];
 
-            // 截断到前缀长度
             const addr_bytes = prefixByteLength(prefix_length);
             const owned_addr = try allocator.dupe(u8, addr_bytes_all[0..addr_bytes]);
             maskTrailingPrefixBits(owned_addr, prefix_length);
@@ -167,7 +137,6 @@ pub const EcsOption = struct {
             const parsed_ip = ip_literal.parseIpv4(ip_str) catch return error.InvalidIpAddress;
             const addr_bytes_all = parsed_ip[0..];
 
-            // 截断到前缀长度
             const addr_bytes = prefixByteLength(prefix_length);
             const owned_addr = try allocator.dupe(u8, addr_bytes_all[0..addr_bytes]);
             maskTrailingPrefixBits(owned_addr, prefix_length);
@@ -185,7 +154,7 @@ pub const EcsOption = struct {
         const rem_bits = prefix_length % 8;
         if (address.len == 0 or rem_bits == 0) return;
 
-        // ECS ADDRESS 只保留 source prefix 覆盖的网络位，最后一个字节的主机位必须清零。
+        // Clear host bits in the last partial prefix byte.
         const host_bits: u3 = @intCast(8 - rem_bits);
         const mask: u8 = @as(u8, 0xff) << host_bits;
         address[address.len - 1] &= mask;

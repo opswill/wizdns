@@ -17,7 +17,6 @@ const ngtcp2 = platform.bindings.quic;
 const nghttp3 = platform.bindings.http3;
 const boringssl = platform.bindings.ssl;
 const compat_socket = platform.compat.socket;
-const compat_random = platform.compat.random;
 const compat_time = platform.compat.time;
 const dns_resolve = platform.compat.dns_resolve;
 
@@ -36,15 +35,11 @@ pub fn Http3Connection(comptime Client: type) type {
         path_storage: ngtcp2.PathStorage,
         local_addr: dns_resolve.Address,
         remote_addr: dns_resolve.Address,
-        control_stream_id: i64 = -1,
-        qpack_enc_stream_id: i64 = -1,
-        qpack_dec_stream_id: i64 = -1,
         // C callback return codes cannot carry the original allocation failure.
         callback_error: ?anyerror = null,
         handshake_complete: bool = false,
         http3_ready: bool = false,
         handshake_deadline_ns: u64 = 0,
-        timeout_ms: u32,
         allocator: std.mem.Allocator,
         conn_ref: ngtcp2.c.ngtcp2_crypto_conn_ref = undefined,
 
@@ -69,7 +64,6 @@ pub fn Http3Connection(comptime Client: type) type {
             self.allocator = allocator;
             self.ngtcp2_conn = null;
             self.nghttp3_conn = null;
-            self.timeout_ms = timeout_ms;
             self.callback_error = null;
             self.handshake_complete = false;
             self.http3_ready = false;
@@ -80,28 +74,21 @@ pub fn Http3Connection(comptime Client: type) type {
 
             var udp_channel = try quic_udp_channel.open(allocator, remote_addr, proxy_opt, proxy_addr_opt, timeout_ms);
             udp_channel.bindRetirement(owner.config.socket_retirement);
-            const socket = udp_channel.socket;
-            const proxy_assoc = udp_channel.proxy_assoc;
             errdefer udp_channel.deinit();
 
             self.ssl = ssl_handle;
-            self.socket = socket;
+            self.socket = udp_channel.socket;
             self.socket_retirement = udp_channel.socket_retirement;
-            self.proxy_assoc = proxy_assoc;
+            self.proxy_assoc = udp_channel.proxy_assoc;
             self.local_addr = udp_channel.local_addr;
             self.remote_addr = remote_addr;
 
-            const local_socklen: ngtcp2.c.socklen_t = std.math.cast(ngtcp2.c.socklen_t, self.local_addr.getOsSockLen()) orelse return error.AddressTooLarge;
-            const remote_socklen: ngtcp2.c.socklen_t = std.math.cast(ngtcp2.c.socklen_t, self.remote_addr.getOsSockLen()) orelse return error.AddressTooLarge;
-
-            ngtcp2.path_storage_zero(&self.path_storage);
-            ngtcp2.path_storage_init(
+            try quic_runtime.initPathStorage(
                 &self.path_storage,
-                @ptrCast(self.local_addr.sockaddrConst()),
-                local_socklen,
-                @ptrCast(self.remote_addr.sockaddrConst()),
-                remote_socklen,
-                null,
+                &self.local_addr.storage,
+                self.local_addr.getOsSockLen(),
+                &self.remote_addr.storage,
+                self.remote_addr.getOsSockLen(),
             );
 
             self.conn_ref.get_conn = getCryptoConn;
@@ -121,34 +108,16 @@ pub fn Http3Connection(comptime Client: type) type {
         }
 
         fn initNgtcp2Connection(self: *Self) !void {
-            var callbacks: ngtcp2.Callbacks = undefined;
-            @memset(@as([*]u8, @ptrCast(&callbacks))[0..@sizeOf(ngtcp2.Callbacks)], 0);
-
+            var callbacks = quic_client_connection.clientCallbacks();
             callbacks.client_initial = clientInitialCallback;
-            callbacks.recv_crypto_data = ngtcp2.c.ngtcp2_crypto_recv_crypto_data_cb;
-            callbacks.encrypt = ngtcp2.c.ngtcp2_crypto_encrypt_cb;
-            callbacks.decrypt = ngtcp2.c.ngtcp2_crypto_decrypt_cb;
-            callbacks.hp_mask = ngtcp2.c.ngtcp2_crypto_hp_mask_cb;
             callbacks.recv_stream_data = recvStreamDataCallback;
             callbacks.stream_close = streamCloseCallback;
             callbacks.stream_reset = streamResetCallback;
             callbacks.stream_stop_sending = streamStopSendingCallback;
-            callbacks.rand = randCallback;
-            callbacks.get_new_connection_id2 = getNewConnectionId2Callback;
-            callbacks.update_key = ngtcp2.c.ngtcp2_crypto_update_key_cb;
-            callbacks.recv_retry = ngtcp2.c.ngtcp2_crypto_recv_retry_cb;
-            callbacks.delete_crypto_aead_ctx = ngtcp2.c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
-            callbacks.delete_crypto_cipher_ctx = ngtcp2.c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
-            callbacks.get_path_challenge_data2 = ngtcp2.c.ngtcp2_crypto_get_path_challenge_data2_cb;
             callbacks.handshake_completed = handshakeCompletedCallback;
             callbacks.acked_stream_data_offset = ackedStreamDataOffsetCallback;
             callbacks.extend_max_stream_data = extendMaxStreamDataCallback;
             callbacks.version_negotiation = ngtcp2.c.ngtcp2_crypto_version_negotiation_cb;
-
-            var settings: ngtcp2.Settings = undefined;
-            ngtcp2.settings_default(&settings);
-            settings.initial_ts = ngtcp2.timestamp();
-            settings.log_printf = null;
 
             var params: ngtcp2.TransportParams = undefined;
             ngtcp2.transport_params_default(&params);
@@ -160,33 +129,7 @@ pub fn Http3Connection(comptime Client: type) type {
             params.initial_max_streams_uni = 100;
             params.max_idle_timeout = reuse_limits.IDLE_TIMEOUT_NS;
 
-            var scid_data: [quic_client_connection.CID_BYTES]u8 = undefined;
-            compat_random.bytes(scid_data[0..]);
-            var scid: ngtcp2.ConnectionID = undefined;
-            _ = ngtcp2.cid_init(&scid, &scid_data, scid_data.len);
-
-            var dcid_data: [quic_client_connection.CID_BYTES]u8 = undefined;
-            compat_random.bytes(dcid_data[0..]);
-            var dcid: ngtcp2.ConnectionID = undefined;
-            _ = ngtcp2.cid_init(&dcid, &dcid_data, dcid_data.len);
-
-            var ngtcp2_conn: ?*ngtcp2.Connection = null;
-            const rv = ngtcp2.conn_client_new(
-                &ngtcp2_conn,
-                &dcid,
-                &scid,
-                &self.path_storage.path,
-                ngtcp2.c.NGTCP2_PROTO_VER_V1,
-                &callbacks,
-                &settings,
-                &params,
-                &self.owner.objects.quic_memory.api,
-                self,
-            );
-
-            if (rv != 0) return protocol_error.fromCode(.quic, rv, error.NgtcpConnectionFailed);
-            self.ngtcp2_conn = ngtcp2_conn;
-            ngtcp2.c.ngtcp2_conn_set_tls_native_handle(self.ngtcp2_conn.?, self.ssl);
+            self.ngtcp2_conn = try quic_client_connection.createNative(self, &callbacks, &params);
         }
 
         fn initNghttp3Connection(self: *Self) !void {
@@ -371,32 +314,6 @@ pub fn Http3Connection(comptime Client: type) type {
             if (rv == 0 or rv == nghttp3.c.NGHTTP3_ERR_STREAM_NOT_FOUND) return 0;
             self.callback_error = self.callback_error orelse protocol_error.fromCode(.http3, rv, error.StreamOperationFailed);
             return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
-        }
-
-        fn randCallback(
-            dest: [*c]u8,
-            destlen: usize,
-            ctx: [*c]const ngtcp2.c.ngtcp2_rand_ctx,
-        ) callconv(.c) void {
-            _ = ctx;
-            compat_random.bytes(dest[0..destlen]);
-        }
-
-        fn getNewConnectionId2Callback(
-            conn: ?*ngtcp2.Connection,
-            cid: [*c]ngtcp2.ConnectionID,
-            token: [*c]ngtcp2.c.ngtcp2_stateless_reset_token,
-            cidlen: usize,
-            user_data: ?*anyopaque,
-        ) callconv(.c) c_int {
-            _ = conn;
-            _ = user_data;
-
-            var data: [32]u8 = undefined;
-            compat_random.bytes(data[0..cidlen]);
-            _ = ngtcp2.cid_init(cid, &data, cidlen);
-            compat_random.bytes(token.*.data[0..]);
-            return 0;
         }
 
         fn handshakeCompletedCallback(

@@ -1,5 +1,4 @@
-// ingress/doh/listener.zig - DoH listener entrypoint
-// DNS over HTTPS (DoH) listener implementation - RFC 8484 (HTTP/1.1 + HTTP/2)
+// DNS over HTTPS listener for HTTP/1.1 and HTTP/2.
 
 const std = @import("std");
 const query_mod = @import("../../query/mod.zig");
@@ -19,10 +18,6 @@ const doh_stream_runtime = @import("stream/runtime.zig");
 const stream_router = @import("stream/router.zig");
 
 const SCOPE = "listener.doh";
-
-// DoH stream listener 属于 StreamRuntime：
-// - stream runtime 负责 listen/accept/stop/drain
-// - W 个统一 StreamPoller 线程同线程完成 TLS ALPN 路由及已归位的 HTTP/1.1、HTTP/2 连接驱动
 
 const MetricsRuntimeCtx = struct {
     runtime: *stream_runtime.Runtime,
@@ -55,22 +50,6 @@ const MetricsRuntimeCtx = struct {
     }
 };
 
-pub const StreamTopology = struct {
-    pollers: usize,
-    http1: bool,
-    http2: bool,
-    total_pollers: usize,
-};
-
-pub fn streamTopology(workers: usize, http: @import("../../wire/mod.zig").alpn.DohVersions) StreamTopology {
-    return .{
-        .pollers = workers,
-        .http1 = http.http1,
-        .http2 = http.http2,
-        .total_pollers = workers,
-    };
-}
-
 pub fn run(
     addr: dns_resolve.Address,
     dispatcher: *query_mod.Dispatcher,
@@ -87,36 +66,30 @@ pub fn run(
     var tls_ctx = try listener_tls.initServerTlsContext(allocator, listener_name, runtime_tls_cfg, null);
     defer tls_ctx.deinit();
 
-    const runtime_budget = runtime_core;
-    const h2_max_concurrent_streams: u32 = @intCast(runtime_budget.capacity);
-    const topology = streamTopology(runtime_core.workers, http);
-
     var runtime = try stream_runtime.Runtime.init(allocator, .{
-        .poller_count = topology.total_pollers,
+        .poller_count = runtime_core.workers,
     }, context.connections);
     defer runtime.deinit();
 
-    runtime.configureAdmissionBudget(
-        context.queries,
-        (2 * runtime_budget.capacity),
-    );
+    runtime.configureAdmissionBudget(context.queries, 2 * runtime_core.capacity);
     runtime.runtime_metrics.report_query_capacity = context.report_query_capacity;
-    logger.info(SCOPE, "DoH stream 拓扑: pollers={d} http1={} http2={}", .{ topology.pollers, topology.http1, topology.http2 });
+    logger.info(SCOPE, "DoH stream 拓扑: pollers={d} http1={} http2={}", .{ runtime_core.workers, http.http1, http.http2 });
 
     var h2_streams: ?doh_http2.StreamStorage = if (http.http2) try doh_http2.StreamStorage.init(allocator, 2 * runtime_core.capacity) else null;
     defer if (h2_streams) |*streams| streams.deinit();
 
+    const streams_ptr = if (h2_streams) |*streams| streams else null;
     var stream_pool: doh_stream_runtime.StreamPool = undefined;
     stream_pool.init(
         allocator,
         &runtime,
-        topology.pollers,
+        runtime_core.workers,
         http,
         dispatcher,
         listener_name,
         &tls_ctx,
-        h2_max_concurrent_streams,
-        if (h2_streams != null) &h2_streams.? else null,
+        @intCast(runtime_core.capacity),
+        streams_ptr,
     ) catch |err| {
         logger.err(SCOPE, "初始化 DoH stream poller 池失败: error={s}", .{@errorName(err)});
         return err;
@@ -126,7 +99,7 @@ pub fn run(
     var metrics_runtime_ctx = MetricsRuntimeCtx{
         .runtime = &runtime,
         .stream_pool = &stream_pool,
-        .h2_streams = if (h2_streams != null) &h2_streams.? else null,
+        .h2_streams = streams_ptr,
     };
     const runtime_metrics_collector = metrics_registry.metricsCollector();
     if (runtime_metrics_collector) |collector| {

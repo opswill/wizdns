@@ -15,7 +15,8 @@ pub fn register(b: *std.Build, tools: HostTools, selected_name: []const u8, sele
 }
 
 pub fn main(init: std.process.Init) !void {
-    const allocator = init.arena.allocator();
+    const ctx = host.Context.init(init);
+    const allocator = ctx.allocator;
     const args = try init.minimal.args.toSlice(allocator);
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
@@ -60,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
     try writeArchive(io, allocator, args[2], target_name, staged_archive);
     const digest = try host.sha256File(io, staged_archive);
     const hex = std.fmt.bytesToHex(digest, .lower);
-    try writeFileAtomic(io, staged_checksum, try allocator.print("{s}  {s}\n", .{ &hex, archive_name }));
+    try ctx.write(staged_checksum, try allocator.print("{s}  {s}\n", .{ &hex, archive_name }));
 
     var backed_archive = false;
     var backed_checksum = false;
@@ -106,14 +107,6 @@ fn restore(io: std.Io, backup: []const u8, path: []const u8) !void {
         std.debug.print("Unable to restore {s} from {s}: {t}\n", .{ path, backup, err });
         return err;
     };
-}
-
-fn writeFileAtomic(io: std.Io, path: []const u8, contents: []const u8) !void {
-    var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
-    defer file.deinit(io);
-    var writer = file.file.writer(io, &.{});
-    try writer.interface.writeAll(contents);
-    try file.replace(io);
 }
 
 fn writeArchive(io: std.Io, allocator: std.mem.Allocator, source_dir: []const u8, root_name: []const u8, archive_path: []const u8) !void {
@@ -167,14 +160,14 @@ fn addDirectoryToTar(io: std.Io, allocator: std.mem.Allocator, tar_writer: *std.
     std.mem.sort(ArchiveEntry, entries.items, {}, lessThanArchiveEntry);
 
     for (entries.items) |entry| {
+        const archive_path = if (prefix.len == 0) entry.name else try allocator.print("{s}/{s}", .{ prefix, entry.name });
+        defer if (prefix.len != 0) allocator.free(archive_path);
         switch (entry.kind) {
             .file => {
                 var file = try dir.openFile(io, entry.name, .{});
                 defer file.close(io);
                 var file_buffer: [64 * 1024]u8 = undefined;
                 var reader = file.reader(io, &file_buffer);
-                const archive_path = try joinArchivePath(allocator, prefix, entry.name);
-                defer allocator.free(archive_path);
                 const stat = try file.stat(io);
                 // Normalize permissions across hosts so umask differences never alter archive hashes.
                 const is_exec = if (std.Io.File.Permissions.has_executable_bit)
@@ -187,8 +180,6 @@ fn addDirectoryToTar(io: std.Io, allocator: std.mem.Allocator, tar_writer: *std.
             .directory => {
                 var child = try dir.openDir(io, entry.name, .{ .iterate = true });
                 defer child.close(io);
-                const archive_path = try joinArchivePath(allocator, prefix, entry.name);
-                defer allocator.free(archive_path);
                 try tar_writer.writeDir(archive_path, .{ .mode = 0o755 });
                 try addDirectoryToTar(io, allocator, tar_writer, child, archive_path);
             },
@@ -199,9 +190,4 @@ fn addDirectoryToTar(io: std.Io, allocator: std.mem.Allocator, tar_writer: *std.
 
 fn lessThanArchiveEntry(_: void, lhs: ArchiveEntry, rhs: ArchiveEntry) bool {
     return std.mem.lessThan(u8, lhs.name, rhs.name);
-}
-
-fn joinArchivePath(allocator: std.mem.Allocator, prefix: []const u8, name: []const u8) ![]u8 {
-    if (prefix.len == 0) return try allocator.dupe(u8, name);
-    return try allocator.print("{s}/{s}", .{ prefix, name });
 }

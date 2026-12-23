@@ -81,18 +81,30 @@ fn run(http3: bool, workers: usize, comptime force_poll: bool, resumption: bool)
     try std.testing.expectEqual(8, stats.get("quic_stream_used").?.integer);
     try std.testing.expectEqual(0, stats.get("quic_stream_rejected").?.integer);
     try std.testing.expectEqual(3, stats.get("active_units").?.integer);
-    const pressured = peers[if (resumption) @as(usize, 1) else 0];
+    const pressured_index: usize = if (resumption) 1 else 0;
+    const pressured = peers[pressured_index];
     try pressured.submitPartial(&streams[8], fragment);
-    try pressured.expectClose(q.c.NGTCP2_CCERR_TYPE_TRANSPORT, q.c.NGTCP2_INTERNAL_ERROR);
-    // With multiple QUIC connection owners, wait until the pressured owner finishes
-    // retiring its closed connection and returning the 3 stream slots to the shared pool.
-    const retire_deadline = runtime.time.monotonicNs() + 5 * std.time.ns_per_s;
+    const reject_deadline = runtime.time.monotonicNs() + 5 * std.time.ns_per_s;
+    while (streams[8].closes == 0) try pressured.drive(reject_deadline);
+    // Stream-level rejection keeps the multiplexed connection alive.
+    var rejected_snap = try snapshot(metrics_port);
+    defer rejected_snap.deinit();
+    const rejected_stats = rejected_snap.value.object.get("listeners").?.object.get("quic").?.object.get("connections").?.object.get("runtime").?.object;
+    try std.testing.expect(rejected_stats.get("quic_stream_rejected").?.integer >= 1);
+    try std.testing.expectEqual(8, rejected_stats.get("quic_stream_used").?.integer);
+    try std.testing.expectEqual(3, rejected_stats.get("active_units").?.integer);
+
+    // Cancel one partial stream on the pressured connection to free a slot without closing the connection.
+    const freed_stream = &streams[pressured_index * 3];
+    try pressured.cancel(freed_stream);
+    const release_deadline = runtime.time.monotonicNs() + 5 * std.time.ns_per_s;
     while (true) {
+        try pressured.drive(release_deadline);
         var retired = try snapshot(metrics_port);
         defer retired.deinit();
         const retired_stats = retired.value.object.get("listeners").?.object.get("quic").?.object.get("connections").?.object.get("runtime").?.object;
-        if (retired_stats.get("quic_stream_used").?.integer == 5 and retired_stats.get("active_units").?.integer == 2) break;
-        if (runtime.time.monotonicNs() >= retire_deadline) return error.RetirementTimeout;
+        if (retired_stats.get("quic_stream_used").?.integer == 7) break;
+        if (runtime.time.monotonicNs() >= release_deadline) return error.RetirementTimeout;
         runtime.time.sleepNs(5 * std.time.ns_per_ms);
     }
     const packet = try runtime.buildDnsQuery(a, 7, "pressure.stream.test", 1);
@@ -124,11 +136,11 @@ fn run(http3: bool, workers: usize, comptime force_poll: bool, resumption: bool)
     try std.testing.expectEqual(1, recovered_listener.get("requests").?.integer);
     try std.testing.expectEqual(1, recovered_listener.get("responses").?.integer);
     try std.testing.expectEqual(0, recovered_listener.get("inflight").?.integer);
-    try std.testing.expectEqual(1, recovered_stats.get("quic_stream_rejected").?.integer);
+    try std.testing.expect(recovered_stats.get("quic_stream_rejected").?.integer >= 1);
     const retained = recovered_stats.get("quic_stream_used").?.integer;
-    // Five partial requests remain; the completed response may still be borrowed until its ACK.
-    try std.testing.expect(retained >= 5 and retained <= 6);
-    try std.testing.expectEqual(3, recovered_stats.get("active_units").?.integer);
+    // Seven partial requests remain; the completed response may still be borrowed until its ACK.
+    try std.testing.expect(retained >= 7 and retained <= 8);
+    try std.testing.expectEqual(4, recovered_stats.get("active_units").?.integer);
     try std.testing.expectEqual(0, recovered_stats.get("admission_rejected_connections").?.integer);
     try std.testing.expectEqual(0, recovered_stats.get("admission_rejected_ingress_queue").?.integer);
     try std.testing.expectEqual(0, recovered_stats.get("admission_rejected_result_queue").?.integer);

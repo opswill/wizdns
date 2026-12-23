@@ -86,11 +86,13 @@ test "platform.socket: zero clears existing send and receive timeouts" {
     const fd = try socket.socket(socket.AF.INET, socket.SOCK.DGRAM, socket.IPPROTO.UDP);
     defer socket.close(fd);
     try socket.setRecvTimeoutMs(fd, 1000);
+    try std.testing.expectEqual(@as(u64, 0), try timeoutMs(fd, socket.SO.SNDTIMEO));
     try socket.setSendTimeoutMs(fd, 1000);
     for ([_]u32{ socket.SO.RCVTIMEO, socket.SO.SNDTIMEO }) |option| {
         try std.testing.expect((try timeoutMs(fd, option)) >= 1000);
     }
     try socket.setRecvTimeoutMs(fd, 0);
+    try std.testing.expect((try timeoutMs(fd, socket.SO.SNDTIMEO)) >= 1000);
     try socket.setSendTimeoutMs(fd, 0);
     for ([_]u32{ socket.SO.RCVTIMEO, socket.SO.SNDTIMEO }) |option| {
         try std.testing.expectEqual(@as(u64, 0), try timeoutMs(fd, option));
@@ -114,4 +116,29 @@ test "platform.socket: buffer size setters and normalized getters round-trip on 
     const send_large = try socket.getSendBufferBytes(fd);
     try std.testing.expect(recv_large >= recv_small);
     try std.testing.expect(send_large >= send_small);
+}
+
+test "platform.net: batch receive leaves address storage untouched without a capacity" {
+    const fd = try socket.socket(socket.AF.INET, socket.SOCK.DGRAM, socket.IPPROTO.UDP);
+    defer socket.close(fd);
+    var local = compat.dns_resolve.initIp4(.{ 127, 0, 0, 1 }, 0);
+    try socket.bind(fd, local.sockaddrConst(), local.len);
+    try socket.getsockname(fd, local.sockaddrMut(), &local.len);
+    try socket.setRecvTimeoutMs(fd, 1000);
+
+    var peer: socket.sockaddr_storage = undefined;
+    var capacity: socket.socklen_t = @sizeOf(socket.sockaddr_storage);
+    var bytes: [2]u8 = undefined;
+    var batch = [_]net.RecvMsgBatchItem{
+        .{ .buffer = bytes[0..1], .addr = @ptrCast(&peer) },
+        .{ .buffer = bytes[1..], .addrlen = &capacity },
+    };
+    for ([_]usize{ 1, 2 }) |count| {
+        @memset(std.mem.asBytes(&peer), 0xaa);
+        for (0..count) |_| _ = try net.sendto(fd, "x", 0, local.sockaddrConst(), local.len);
+        try std.testing.expectEqual(count, try net.recvmmsgBatch(fd, batch[0..count], 0));
+        try std.testing.expect(std.mem.allEqual(u8, bytes[0..count], 'x'));
+        try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&peer), 0xaa));
+        try std.testing.expectEqual(@sizeOf(socket.sockaddr_storage), capacity);
+    }
 }

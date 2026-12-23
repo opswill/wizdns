@@ -36,7 +36,6 @@ test "config.loader: qname matcher must be object (DomainMatcher)" {
     var t = tmpdir.Tmp.init();
     defer t.deinit();
 
-    // 中文说明：这里故意写错 match.qname 的类型（数组），应在 parser 阶段报错。
     try tmpdir.writeFile(t.dir(), "config.json",
         \\
         \\{
@@ -184,11 +183,9 @@ test "config.loader: rule name must be string" {
 test "config.validator: empty listeners/upstreams" {
     const allocator = std.testing.allocator;
 
-    // 1) listeners 为空
     const cfg1 = config.types.Config{ .listeners = &[_]config.types.Listener{}, .upstreams = &[_]config.types.Upstream{} };
     try std.testing.expectError(error.EmptyListeners, config.validator.validate(&cfg1, allocator));
 
-    // 2) upstreams 为空（需要至少一个 listener）
     const lst = config.types.Listener{ .name = "l1", .protocol = "udp", .address = "127.0.0.1", .port = 53537, .tls = null };
     const cfg2 = config.types.Config{ .listeners = &[_]config.types.Listener{lst}, .upstreams = &[_]config.types.Upstream{} };
     try std.testing.expectError(error.EmptyUpstreams, config.validator.validate(&cfg2, allocator));
@@ -199,7 +196,6 @@ test "config.validator: unsupported listener protocol" {
 
     const lst = config.types.Listener{ .name = "l1", .protocol = "nope", .address = "127.0.0.1", .port = 53538, .tls = null };
 
-    // upstreams 只要非空即可绕过 EmptyUpstreams
     const dummy_server = config.types.Upstream{ .server = .{ .name = "u", .address = "127.0.0.1", .protocol = "udp", .port = 1 } };
     const cfg = config.types.Config{ .listeners = &[_]config.types.Listener{lst}, .upstreams = &[_]config.types.Upstream{dummy_server} };
 
@@ -283,7 +279,6 @@ test "config.validator: udp bind conflict includes doh-h3/doq" {
     const doh3_tls = config.types.ListenerTLSConfig{ .cert_file = "dummy.crt", .key_file = "dummy.key", .alpn_protocols = &[_][]const u8{"h3"} };
     const dummy_server = config.types.Upstream{ .server = .{ .name = "u", .address = "127.0.0.1", .protocol = "udp", .port = 1 } };
 
-    // udp 与 doh(h3) 同端口冲突（同为 UDP family）
     {
         const l1 = config.types.Listener{ .name = "l-udp", .protocol = "udp", .address = "127.0.0.1", .port = 53539, .tls = null };
         const l2 = config.types.Listener{ .name = "l-doh3", .protocol = "doh", .address = "127.0.0.1", .port = 53539, .tls = doh3_tls };
@@ -294,7 +289,6 @@ test "config.validator: udp bind conflict includes doh-h3/doq" {
         try std.testing.expectError(error.ListenerBindConflict, config.validator.validate(&cfg, allocator));
     }
 
-    // doh(h3) 与 doq 同端口冲突（同为 UDP family）
     {
         const l1 = config.types.Listener{ .name = "l-doh3", .protocol = "doh", .address = "127.0.0.1", .port = 53540, .tls = doh3_tls };
         const l2 = config.types.Listener{ .name = "l-doq", .protocol = "doq", .address = "127.0.0.1", .port = 53540, .tls = tls };

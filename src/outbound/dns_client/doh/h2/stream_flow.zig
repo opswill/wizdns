@@ -24,11 +24,10 @@ pub fn Handler(comptime Ctx: type) type {
                 const session = client.session orelse return;
                 if (active_count >= stream_capacity) return;
 
-                const authority = client.authority;
                 var headers = [_]nghttp2.nghttp2_nv{
                     Ctx.Callbacks.makeNvNoCopy(":method", "POST"),
                     Ctx.Callbacks.makeNvNoCopy(":scheme", "https"),
-                    Ctx.Callbacks.makeNvNoCopy(":authority", authority),
+                    Ctx.Callbacks.makeNvNoCopy(":authority", client.authority),
                     Ctx.Callbacks.makeNvNoCopy(":path", client.path),
                     Ctx.Callbacks.makeNvNoCopy("content-type", "application/dns-message"),
                     Ctx.Callbacks.makeNvNoCopy("accept", "application/dns-message"),
@@ -39,8 +38,7 @@ pub fn Handler(comptime Ctx: type) type {
                     .read_callback = Ctx.Callbacks.dataSourceReadCallback,
                 };
 
-                // Keep nghttp2 stream_user_data null; callbacks resolve stream_id through the shared object pool
-                // so ob_syn cancellation and late frames can never dereference a recycled StreamContext.
+                // Resolve callbacks by stream ID so late frames cannot access recycled slots.
                 const stream_id = nghttp2.nghttp2_submit_request2(
                     session,
                     null,
@@ -61,8 +59,7 @@ pub fn Handler(comptime Ctx: type) type {
             }
         }
 
-        pub fn cancelCanceledStreams(client: anytype) !bool {
-            var canceled_any = false;
+        pub fn cancelCanceledStreams(client: anytype) !void {
             // Inspect only candidates; keep completion candidates queued for reapFinished.
             var remaining = client.schedule.changed_head;
             while (remaining) |ctx| {
@@ -73,9 +70,7 @@ pub fn Handler(comptime Ctx: type) type {
                     if (result != 0) return protocol_error.fromCode(.http2, result, error.Nghttp2SubmitResetFailed);
                 }
                 ctx.failed = ctx.failed orelse error.Timeout;
-                canceled_any = true;
             }
-            return canceled_any;
         }
     };
 }

@@ -2,6 +2,15 @@
 
 const std = @import("std");
 
+pub fn writeBucketCounts(writer: anytype, comptime Bucket: type, counts: []const u64) !void {
+    for (counts, 0..) |count, idx| {
+        if (idx != 0) try writer.writeAll(",");
+        const bucket: Bucket = @fromBackingInt(@intCast(idx));
+        try writeJsonString(writer, bucket.asString());
+        try writer.print(":{d}", .{count});
+    }
+}
+
 pub fn writeJsonString(writer: anytype, value: []const u8) !void {
     try writer.writeAll("\"");
     var clean_start: usize = 0;

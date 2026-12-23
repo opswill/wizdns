@@ -17,23 +17,12 @@ pub fn matchTimeRange(ranges: []const types.TimeRange) !bool {
     }
 
     const now = datetime.epochSeconds();
-    if (same_timezone) {
-        const local = try common_timezone.localAt(now);
-        for (ranges) |range| {
-            if (matchSingleTimeRange(&range, local)) {
-                return true;
-            }
-        }
-        return false;
-    } else {
-        for (ranges) |range| {
-            const local = try range.timezone.localAt(now);
-            if (matchSingleTimeRange(&range, local)) {
-                return true;
-            }
-        }
-        return false;
+    const shared = if (same_timezone) try common_timezone.localAt(now) else null;
+    for (ranges) |range| {
+        const local = shared orelse try range.timezone.localAt(now);
+        if (matchSingleTimeRange(&range, local)) return true;
     }
+    return false;
 }
 
 fn matchSingleTimeRange(range: *const types.TimeRange, local: platform.compat.time.LocalTime) bool {
@@ -55,14 +44,7 @@ fn matchSingleTimeRange(range: *const types.TimeRange, local: platform.compat.ti
     const current_minutes = @as(u16, local.hour) * 60 + local.minute;
 
     if (range.start_minutes > range.end_minutes) {
-        if (current_minutes < range.start_minutes and current_minutes > range.end_minutes) {
-            return false;
-        }
-    } else {
-        if (current_minutes < range.start_minutes or current_minutes > range.end_minutes) {
-            return false;
-        }
+        return current_minutes >= range.start_minutes or current_minutes <= range.end_minutes;
     }
-
-    return true;
+    return current_minutes >= range.start_minutes and current_minutes <= range.end_minutes;
 }

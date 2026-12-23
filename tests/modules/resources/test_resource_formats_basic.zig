@@ -1,4 +1,4 @@
-// Resources resource formats basic tests.
+// Resource format parsing, ownership, and matching regressions.
 
 const std = @import("std");
 
@@ -39,7 +39,7 @@ fn expectSnapshotMatch(result: *const build_data.Result, format: @import("wizdns
 test "resource snapshots own their source and release build scratch across replacement" {
     const Format = @import("wizdns").resources.types.ResourceFormat;
     const samples = [_]struct { format: Format, content: []const u8 }{
-        .{ .format = .domain_list, .content = "example.com\nexample.com\n/regex\\.example/\n" },
+        .{ .format = .domain_list, .content = "example.com.\nExample.COM\n/regex\\.example/\n" },
         .{ .format = .adguard, .content = "||example.com^\n||example.com^\n/regex\\.example/\n@@||allow.example^\n" },
         .{ .format = .addr_list, .content = "1.2.3.0/24\n1.2.3.4\n2001:db8::/32\n" },
         .{ .format = .hosts, .content = "1.2.3.4 example.com alias.example\n2001:db8::1 v6.example\n" },
@@ -89,8 +89,7 @@ test "resource regex storage includes compiled native code across formats" {
     }
 }
 
-// 中文说明：本文件中 SRS 二进制常量由脚本生成，避免手写字节出错。
-// 生成命令：zig run tests/tools/gen_srs_vectors.zig
+// Regenerate with zig run tests/tools/gen_srs_vectors.zig
 const flat_regex_srs = [_]u8{ 0x53, 0x52, 0x53, 0x01, 0x78, 0x9C, 0x63, 0x64, 0x60, 0x61, 0x14, 0x8C, 0x2B, 0x4A, 0x4D, 0x4F, 0xAD, 0x88, 0xD6, 0x8B, 0x4D, 0xAD, 0x48, 0xCC, 0x2D, 0xC8, 0x49, 0x55, 0xF9, 0xCF, 0x00, 0x00, 0x4C, 0x3C, 0x07, 0x86 };
 const flat_addr_srs = [_]u8{ 0x53, 0x52, 0x53, 0x01, 0x78, 0xDA, 0x63, 0x64, 0x60, 0x63, 0x64, 0x80, 0x00, 0x46, 0x16, 0x46, 0x26, 0x66, 0x16, 0x30, 0xF1, 0x9F, 0x01, 0x00, 0x03, 0xA2, 0x01, 0x25 };
 
@@ -127,6 +126,21 @@ test "addr_list merges adjacent ranges" {
     try std.testing.expectEqual(@as(usize, 1), result.data.sing_box.addr_ranges_v6.len);
 }
 
+test "addr_list merges full address spaces with maximum endpoints" {
+    var result = try build_data.fromContent(
+        std.testing.allocator,
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128\n255.255.255.255/32\n::/0\n0.0.0.0/0\n",
+        .addr_list,
+    );
+    defer result.data.deinit();
+
+    try std.testing.expectEqual(1, result.data.sing_box.addr_ranges_v4.len);
+    try std.testing.expectEqual(1, result.data.sing_box.addr_ranges_v6.len);
+    for ([_][]const u8{ "0.0.0.0", "255.255.255.255", "::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" }) |ip| {
+        try std.testing.expect(sing_box_match.matchAddr(&result.data, try dns_resolve.parseIpLiteral(ip, 0)));
+    }
+}
+
 test "hosts rejects JSON" {
     const allocator = std.testing.allocator;
     try std.testing.expectError(error.InvalidFormat, hosts.parse(allocator, "{\"a\":1}"));
@@ -145,18 +159,15 @@ test "hosts parses and lookupAll" {
     var data = try hosts.parse(allocator, content);
     defer data.deinit();
 
-    // 不指定 qtype：保留 IPv4 与 IPv6。
     const ips_any = (try hosts.lookupAll(&data, "LOCALHOST", null, allocator)) orelse return error.TestUnexpectedResult;
     defer allocator.free(ips_any);
     try std.testing.expectEqual(@as(usize, 2), ips_any.len);
 
-    // A：只返回 IPv4
     const ips_a = (try hosts.lookupAll(&data, "localhost", 1, allocator)) orelse return error.TestUnexpectedResult;
     defer allocator.free(ips_a);
     try std.testing.expectEqual(@as(usize, 1), ips_a.len);
     try std.testing.expectEqualStrings("127.0.0.1", ips_a[0]);
 
-    // AAAA：只返回 IPv6
     const ips_aaaa = (try hosts.lookupAll(&data, "localhost", 28, allocator)) orelse return error.TestUnexpectedResult;
     defer allocator.free(ips_aaaa);
     try std.testing.expectEqual(@as(usize, 1), ips_aaaa.len);
@@ -233,7 +244,7 @@ test "addr_list match covers ipv4 and ipv6 cidr" {
     const allocator = std.testing.allocator;
 
     const content =
-        \\# 测试地址列表
+        \\# Test address list
         \\192.168.1.0/24
         \\10.0.0.1
         \\2001:db8::/32
@@ -381,8 +392,13 @@ test "resource formats release partial results on allocation failure" {
         @import("wizdns").resources.types.ResourceFormat.domain_list,
     });
     try std.testing.checkAllAllocationFailures(backing.allocator(), parseAndDeinit, .{
-        "||ads.example^\n/regex\\.example/\n@@||allow.example^\n",
+        "||ads.example^\n/regex\\.example/\n@@||allow.example^\n@@/safe/\n" ++
+            "||block.example^$important\n@@||pass.example^$important\n/block/$important\n@@/pass/$important\n",
         @import("wizdns").resources.types.ResourceFormat.adguard,
+    });
+    try std.testing.checkAllAllocationFailures(backing.allocator(), parseAndDeinit, .{
+        &flat_regex_srs,
+        @import("wizdns").resources.types.ResourceFormat.sing_box,
     });
     const nested_srs = [_]u8{ 0x53, 0x52, 0x53, 0x01, 0x78, 0xDA, 0x63, 0x64, 0x64, 0x64, 0x62, 0x64, 0x64, 0x64, 0x60, 0x66, 0x64, 0x4F, 0xAD, 0x48, 0xCC, 0x2D, 0xC8, 0x49, 0xFD, 0xCF, 0xC0, 0xC0, 0x20, 0xFC, 0x9F, 0x91, 0x01, 0x00, 0x2F, 0xE5, 0x05, 0x12 };
     try std.testing.checkAllAllocationFailures(backing.allocator(), parseAndDeinit, .{
@@ -414,13 +430,11 @@ test "sing_box rejects excessive logical nesting" {
 test "sing_box logical and invert semantics" {
     const allocator = std.testing.allocator;
 
-    // 逻辑规则：mode=and，子规则为空，invert=false => 恒为 true
     const logical_true = [_]u8{ 0x53, 0x52, 0x53, 0x01, 0x78, 0xDA, 0x63, 0x64, 0x64, 0x60, 0x60, 0x00, 0x00, 0x00, 0x0E, 0x00, 0x03 };
     var data_true = try sing_box.parse(allocator, &logical_true);
     defer data_true.deinit();
     try std.testing.expect(try sing_box_match.match(&data_true, "example.com"));
 
-    // 逻辑规则：mode=and，子规则为空，invert=true => 恒为 false
     const logical_false = [_]u8{ 0x53, 0x52, 0x53, 0x01, 0x78, 0xDA, 0x63, 0x64, 0x64, 0x60, 0x60, 0x04, 0x00, 0x00, 0x0F, 0x00, 0x04 };
     var data_false = try sing_box.parse(allocator, &logical_false);
     defer data_false.deinit();
@@ -448,7 +462,6 @@ test "sing_box unsupported item with invert does not false-positive" {
     const allocator = std.testing.allocator;
 
     // default rule: network_is_expensive + invert=true
-    // 在 resources 语境下该条件不可判定，必须安全地返回不命中。
     const content = [_]u8{ 0x53, 0x52, 0x53, 0x01, 0x78, 0xDA, 0x63, 0x64, 0x10, 0xFE, 0xCF, 0x08, 0x00, 0x02, 0x42, 0x01, 0x15 };
     var data = try sing_box.parse(allocator, &content);
     defer data.deinit();
@@ -461,7 +474,6 @@ test "sing_box addr match ignores domain-only inverted rule" {
     const allocator = std.testing.allocator;
 
     // default rule: domain_keyword=["example"], invert=true
-    // 地址匹配路径下，域名条件不可作为命中依据，必须返回 false。
     const content = [_]u8{ 0x53, 0x52, 0x53, 0x01, 0x78, 0xDA, 0x63, 0x64, 0x60, 0x66, 0x64, 0x4F, 0xAD, 0x48, 0xCC, 0x2D, 0xC8, 0x49, 0xFD, 0xCF, 0x08, 0x00, 0x14, 0x21, 0x03, 0xF9 };
     var data = try sing_box.parse(allocator, &content);
     defer data.deinit();
@@ -473,11 +485,11 @@ test "sing_box addr match ignores domain-only inverted rule" {
 test "sing_box nested logical with unsupported child does not false-positive" {
     const allocator = std.testing.allocator;
 
-    // 根规则：and(
+    // and(
     //   or(default(network_is_expensive, invert=true)),
     //   default(empty, invert=false)
     // )
-    // 其中 unsupported 子规则在 resources 语境下不可判定，应安全视为不命中，最终整体应为 false。
+    // An unsupported condition cannot satisfy a conjunction.
     const content = [_]u8{ 0x53, 0x52, 0x53, 0x01, 0x78, 0xDA, 0x63, 0x64, 0x64, 0x60, 0x62, 0x64, 0x64, 0x64, 0x10, 0xFE, 0xCF, 0xC8, 0xC0, 0xF0, 0x9F, 0x81, 0x01, 0x00, 0x0A, 0xFE, 0x02, 0x1A };
     var data = try sing_box.parse(allocator, &content);
     defer data.deinit();
@@ -491,11 +503,11 @@ test "sing_box nested logical with unsupported child does not false-positive" {
 test "sing_box nested logical keeps positive hit with unsupported sibling" {
     const allocator = std.testing.allocator;
 
-    // 根规则：or(
+    // or(
     //   or(default(domain_keyword=["example"])),
     //   default(network_is_expensive, invert=true) // unsupported sibling
     // )
-    // 期望：domain 路径对 example.com 仍能正向命中，避免过度保守。
+    // A supported alternative can still satisfy a disjunction.
     const content = [_]u8{ 0x53, 0x52, 0x53, 0x01, 0x78, 0xDA, 0x63, 0x64, 0x64, 0x64, 0x62, 0x64, 0x64, 0x64, 0x60, 0x66, 0x64, 0x4F, 0xAD, 0x48, 0xCC, 0x2D, 0xC8, 0x49, 0xFD, 0xCF, 0xC0, 0xC0, 0x20, 0xFC, 0x9F, 0x91, 0x01, 0x00, 0x2F, 0xE5, 0x05, 0x12 };
     var data = try sing_box.parse(allocator, &content);
     defer data.deinit();

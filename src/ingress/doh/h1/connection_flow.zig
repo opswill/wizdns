@@ -4,6 +4,14 @@ const logger = @import("../../../observability/logger.zig");
 
 pub fn Handler(comptime Ctx: type) type {
     return struct {
+        // TLS readiness can be opposite to the HTTP operation that must resume.
+        pub fn driveReady(loop: anytype, conn: anytype) void {
+            switch (conn.phase) {
+                .reading => driveReadable(loop, conn),
+                .writing => driveWritable(loop, conn),
+            }
+        }
+
         pub fn driveReadable(loop: anytype, conn: anytype) void {
             var steps: usize = 0;
             while (!conn.closed.load(.acquire)) {
@@ -19,7 +27,7 @@ pub fn Handler(comptime Ctx: type) type {
                     return;
                 }
 
-                const req_opt = Ctx.tryReadRequestNonBlocking(conn) catch |err| switch (err) {
+                const req = Ctx.tryReadRequestNonBlocking(conn) catch |err| switch (err) {
                     error.WouldBlockRead => {
                         conn.wait_io = .read;
                         Ctx.updatePollRegistration(loop, conn) catch Ctx.closeConnection(loop, conn, .internal_error, "更新读事件失败");
@@ -40,21 +48,11 @@ pub fn Handler(comptime Ctx: type) type {
                     },
                     else => {
                         const resp = Ctx.requestErrorResponse(err);
-                        Ctx.respondSimpleError(loop, conn, 0, false, resp.status, Ctx.reasonPhrase(resp.status), resp.body, .bad_request);
+                        Ctx.respondSimpleError(loop, conn, resp.status, resp.body);
                         return;
                     },
                 };
 
-                const req = req_opt orelse {
-                    if (Ctx.connHasReadyHeadResponse(conn) and conn.phase != .writing) {
-                        if (Ctx.maybeStartHeadResponse(loop, conn)) {
-                            driveWritable(loop, conn);
-                        }
-                    } else {
-                        Ctx.updatePollRegistration(loop, conn) catch Ctx.closeConnection(loop, conn, .internal_error, "更新读事件失败");
-                    }
-                    return;
-                };
                 Ctx.handleRequest(loop, conn, req);
                 steps += 1;
                 if (!loop.connections_index.contains(conn)) return;
@@ -72,7 +70,7 @@ pub fn Handler(comptime Ctx: type) type {
                     return;
                 }
 
-                const completed = Ctx.writeResponseNonBlocking(conn) catch |err| switch (err) {
+                Ctx.writeResponseNonBlocking(conn) catch |err| switch (err) {
                     error.WouldBlockRead => {
                         conn.wait_io = .read;
                         Ctx.updatePollRegistration(loop, conn) catch Ctx.closeConnection(loop, conn, .internal_error, "更新读事件失败");
@@ -89,10 +87,6 @@ pub fn Handler(comptime Ctx: type) type {
                     },
                 };
 
-                if (!completed) {
-                    Ctx.updatePollRegistration(loop, conn) catch Ctx.closeConnection(loop, conn, .internal_error, "继续写响应时更新事件失败");
-                    return;
-                }
                 steps += 1;
 
                 logger.debugWithId(Ctx.scope, &conn.current_request_id, "发送响应: protocol=http1 bytes={d} keep_alive={}", .{ conn.response_body_len, conn.request_keep_alive });

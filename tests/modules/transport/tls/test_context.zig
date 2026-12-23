@@ -17,7 +17,6 @@ fn allocTlsFixturePaths(tmp: *tmpdir.Tmp) !struct {
     cert_path: []u8,
     key_path: []u8,
 } {
-    // 中文说明：测试运行时写入临时目录，避免依赖仓库绝对路径。
     try tmpdir.writeFile(tmp.dir(), "server.crt", default_cert_pem);
     try tmpdir.writeFile(tmp.dir(), "server.key", default_key_pem);
     const cert_path = try tmp.pathAlloc(std.testing.allocator, "server.crt");
@@ -100,6 +99,15 @@ test "transport.tls.context: client certificate and key must be paired" {
     try std.testing.expectError(error.InvalidTLSCertificateConfig, tls_context.TLSContext.init(std.testing.allocator, .{
         .key_file = "client.key",
     }, false));
+}
+
+test "transport.tls.context: ALPN encoding preserves preference order and one-byte lengths" {
+    const allocator = std.testing.allocator;
+    const longest: [255]u8 = @splat('x');
+    const wire = try tls_context.encodeAlpn(allocator, &.{ "h2", &longest, "http/1.1" });
+    defer allocator.free(wire);
+    try std.testing.expectEqualSlices(u8, "\x02h2\xff" ++ longest ++ "\x08http/1.1", wire);
+    try std.testing.expectError(error.InvalidALPNProtocol, tls_context.encodeAlpn(allocator, &.{ "h2", "" }));
 }
 
 test "transport.tls.context: overly long ALPN entry is rejected" {

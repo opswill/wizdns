@@ -14,6 +14,7 @@ const runtime_common = @import("../../../runtime/listener/mod.zig");
 const owner_mailbox = @import("../../../runtime/owner_mailbox.zig");
 const stream_connection = @import("../../../runtime/listener/stream_connection.zig");
 const stream_runtime = @import("../../../runtime/listener/stream_runtime.zig");
+const stream_io = @import("../../../transport/io/stream.zig");
 const stream_vtable_runtime = @import("../../../runtime/listener/stream_vtable_runtime.zig");
 const stream_handoff = @import("../stream/handoff.zig");
 const response_headers = @import("../response/headers.zig");
@@ -23,7 +24,6 @@ const close_mod = @import("close.zig");
 const connection_flow = @import("connection_flow.zig");
 const connection_resources = @import("connection_resources.zig");
 const pending_request = @import("pending_request.zig");
-const poller_logging = @import("poller_logging.zig");
 const poller_work = @import("poller_work.zig");
 const poller_state = @import("poller_state.zig");
 const reader = @import("reader.zig");
@@ -34,7 +34,6 @@ const response_flow = @import("response_flow.zig");
 const state_mod = @import("state.zig");
 const stats_mod = @import("stats.zig");
 const vtable_mod = @import("vtable.zig");
-const response_writer = @import("response_writer.zig");
 
 const SCOPE = "listener.doh.http1";
 const ResponseBody = response_body_mod.ResponseBody;
@@ -56,7 +55,7 @@ const ConnPhase = enum {
 
 const WaitIo = state_mod.WaitIo;
 
-const CloseReason = stats_mod.CloseReason;
+const CloseReason = stream_connection.StreamCloseReason;
 
 const HeadQueue = pending_queue.HeadQueue;
 
@@ -74,8 +73,6 @@ fn canAcceptMoreRequestsForState(close_after_response: bool, pending_count: usiz
 const PollerStats = stats_mod.PollerStats;
 
 const ConnectionResources = connection_resources.Handler(struct {
-    pub const ConnState = ConnectionState;
-    pub const TLSSession = @import("../../../transport/tls/context.zig").TLSSession;
     pub const ResponseBody = response_body_mod.ResponseBody;
     pub const formatConnectionHeaderValue = state_mod.formatConnectionHeaderValue;
     pub const popHeadPendingRequest = pending_request.popHeadPendingRequest;
@@ -100,7 +97,7 @@ const ConnectionState = struct {
     request_keep_alive: bool = false,
     close_after_response: bool = false,
     current_request_id: [8]u8 = @splat(0),
-    requests_started: usize = 0,
+    requests_started: u64 = 0,
     pending_requests: HeadQueue(*PendingRequest) = .{},
     phase: ConnPhase = .reading,
     all_link: @import("../../../runtime/intrusive_list.zig").Link(@This()) = .{},
@@ -115,16 +112,6 @@ const ConnectionState = struct {
     transport_closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     reaped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     query_refs: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-
-    pub fn init(
-        allocator: std.mem.Allocator,
-        runtime: *stream_runtime.Runtime,
-        dispatcher: *query_mod.Dispatcher,
-        listener_name: []const u8,
-        job: ConnectionJob,
-    ) !ConnectionState {
-        return ConnectionResources.init(allocator, runtime, dispatcher, listener_name, job);
-    }
 
     pub fn closeTransport(self: *ConnectionState, graceful_shutdown: bool) void {
         ConnectionResources.closeTransport(self, graceful_shutdown);
@@ -212,54 +199,16 @@ const Http1AsyncSubmitCtx = struct {
     }
 
     pub fn eventFromResult(conn: *ConnectionState, request: *PendingRequest, result: *async_query_types.AsyncQueryResult) AsyncResultEvent {
-        switch (result.kind) {
-            .ok => return .{
-                .conn = conn,
-                .request = request,
-                .request_id = result.request_id,
-                .result = QueryResult{
-                    .response_body = result.moveBody(),
-                },
-            },
-            .drop => return .{
-                .conn = conn,
-                .request = request,
-                .request_id = result.request_id,
-                .result = QueryResult{ .drop = true },
-            },
-            .failed => {
-                const canceled = if (result.err) |err| err == error.Canceled else false;
-                if (canceled or request.cancel_requested.load(.acquire)) {
-                    return .{
-                        .conn = conn,
-                        .request = request,
-                        .request_id = result.request_id,
-                        .result = QueryResult{ .drop = true },
-                    };
-                }
-                if (result.input_query.len != 0) {
-                    if (runtime_common.query_result.buildServfailResponse(conn.allocator, result.input_query)) |servfail| {
-                        return .{
-                            .conn = conn,
-                            .request = request,
-                            .request_id = result.request_id,
-                            .result = servfail,
-                        };
-                    }
-                }
-                var response = response_types.upstreamFailure();
-                return .{
-                    .conn = conn,
-                    .request = request,
-                    .request_id = result.request_id,
-                    .status = response.status,
-                    .content_type = response.content_type,
-                    .result = QueryResult{
-                        .response_body = ResponseBody.moveFrom(&response.body),
-                    },
-                };
-            },
+        var event = AsyncResultEvent{ .conn = conn, .request = request, .request_id = result.request_id, .result = .{} };
+        if (response_types.takeDnsResult(conn.allocator, result, request.cancel_requested)) |dns| {
+            event.result = dns;
+        } else {
+            var response = response_types.upstreamFailure();
+            event.status = response.status;
+            event.content_type = response.content_type;
+            event.result.response_body = ResponseBody.moveFrom(&response.body);
         }
+        return event;
     }
 
     fn appendAsyncResult(conn: *ConnectionState, event: AsyncResultEvent) void {
@@ -269,12 +218,10 @@ const Http1AsyncSubmitCtx = struct {
 };
 
 const Request = adapter.Request;
-const connBufferedLen = reader.connBufferedLen;
 const connHasPendingInput = reader.connHasPendingInput;
 
 pub const Poller = poller_state.Poller(struct {
     pub const StreamRuntime = stream_runtime.Runtime;
-    pub const Dispatcher = query_mod.Dispatcher;
     pub const ConnState = ConnectionState;
     pub const ResQueue = ResultQueue;
     pub const MboxEvent = MailboxEvent;
@@ -288,7 +235,8 @@ pub const ResultStorage = Poller.ResultStorage;
 const RequestFlow = request_flow.Handler(struct {
     pub const scope = SCOPE;
     pub const Request = adapter.Request;
-    pub const CloseReason = stats_mod.CloseReason;
+    pub const Pending = PendingRequest;
+    pub const CloseReason = stream_connection.StreamCloseReason;
     pub const AsyncSubmitCtx = Http1AsyncSubmitCtx;
     pub const InlineResultCtx = Http1InlineResultCtx;
     pub const onInlineResult = Http1AsyncSubmitCtx.onInlineResult;
@@ -304,7 +252,6 @@ const RequestFlow = request_flow.Handler(struct {
     pub const beginResponseBody = http1BeginResponseBody;
     pub const driveWritable = http1DriveWritable;
     pub const maybeStartQueuedHeadResponse = http1MaybeStartQueuedHeadResponse;
-    pub const mapCloseReason = http1MapCloseReason;
     pub fn applyAsyncResult(loop: *Poller, conn: *ConnectionState, event: AsyncResultEvent) void {
         ResponseFlow.applyAsyncResult(loop, conn, event);
     }
@@ -330,8 +277,6 @@ const ResponseFlow = response_flow.Handler(struct {
     pub const closeConnection = http1CloseConnection;
     pub const driveWritable = http1DriveWritable;
     pub const deferReady = poller_work.deferReady;
-    pub const mapStreamCloseReason = http1MapStreamCloseReason;
-    pub const connBufferedLen = reader.connBufferedLen;
     pub const computeDeadlineNs = http1ComputeDeadlineNs;
     pub const eventFromResult = Http1AsyncSubmitCtx.eventFromResult;
 });
@@ -340,7 +285,6 @@ const ConnectionFlow = connection_flow.Handler(struct {
     pub const max_read_steps_per_event = HTTP1_MAX_READ_STEPS_PER_EVENT;
     pub const max_write_steps_per_event = HTTP1_MAX_WRITE_STEPS_PER_EVENT;
     pub const requestErrorResponse = response_mod.requestErrorResponse;
-    pub const reasonPhrase = response_mod.reasonPhrase;
     pub const popHeadPendingRequest = pending_request.popHeadPendingRequest;
     pub const updateReadDeadline = http1UpdateReadDeadline;
     pub const updatePollRegistration = http1UpdatePollRegistration;
@@ -350,11 +294,11 @@ const ConnectionFlow = connection_flow.Handler(struct {
     pub const tryReadRequestNonBlocking = reader.tryReadRequestNonBlocking;
     pub const connHasPendingRequests = http1ConnHasPendingRequests;
     pub const connHasInflightRequests = http1ConnHasInflightRequests;
-    pub const respondSimpleError = http1RespondSimpleError;
+    pub const respondSimpleError = RequestFlow.respondSimpleError;
     pub const connHasReadyHeadResponse = http1ConnHasReadyHeadResponse;
     pub const maybeStartHeadResponse = http1MaybeStartHeadResponse;
     pub const handleRequest = http1HandleRequest;
-    pub const writeResponseNonBlocking = response_writer.writeResponseNonBlocking;
+    pub const writeResponseNonBlocking = response_mod.writeResponseNonBlocking;
     pub const connHasPendingInput = reader.connHasPendingInput;
     pub const deferReady = poller_work.deferReady;
 });
@@ -422,8 +366,7 @@ const HTTP1_STREAM_VTABLE = vtable_mod.make(
     ConnectionState,
     Poller,
     readingPollInterest,
-    driveReadable,
-    http1DriveWritable,
+    ConnectionFlow.driveReady,
     closeConnWithStreamReason,
 );
 
@@ -458,7 +401,7 @@ pub fn handleExpired(loop: *Poller, slot: usize, now_ns: u64) void {
         };
         return;
     }
-    http1CloseConnection(loop, conn, timeoutReason(conn), timeoutReasonLabel(conn));
+    http1CloseConnection(loop, conn, .timeout, timeoutReasonLabel(conn));
 }
 
 pub fn closeAll(loop: *Poller) void {
@@ -473,7 +416,7 @@ pub fn finish(loop: *Poller) void {
         applyAsyncResult,
         finalizeClosedConnection,
     );
-    poller_logging.logPollerStats(loop);
+    stats_mod.logPollerStats(loop);
 }
 
 pub fn hasPendingWork(loop: *const Poller) bool {
@@ -505,10 +448,6 @@ fn http1HandleRequest(loop: *Poller, conn: *ConnectionState, req: Request) void 
     RequestFlow.handleRequest(loop, conn, req);
 }
 
-fn http1RespondSimpleError(loop: *Poller, conn: *ConnectionState, consumed_len: usize, keep_alive: bool, status: u16, reason: []const u8, body: []const u8, close_reason: CloseReason) void {
-    RequestFlow.respondSimpleError(loop, conn, consumed_len, keep_alive, status, reason, body, close_reason);
-}
-
 fn applyAsyncResult(loop: *Poller, conn: *ConnectionState, event: AsyncResultEvent) void {
     ResponseFlow.applyAsyncResult(loop, conn, event);
 }
@@ -530,18 +469,6 @@ fn http1MaybeStartHeadResponse(loop: *Poller, conn: *ConnectionState) bool {
 
 fn closeConnWithStreamReason(loop: *Poller, conn: *ConnectionState, reason: stream_connection.StreamCloseReason) void {
     ResponseFlow.closeConnWithStreamReason(loop, conn, reason);
-}
-
-fn http1MapCloseReason(reason: CloseReason) stream_connection.StreamCloseReason {
-    return close_mod.mapCloseReason(reason);
-}
-
-fn http1MapStreamCloseReason(conn: *ConnectionState, reason: stream_connection.StreamCloseReason) CloseReason {
-    return close_mod.mapStreamCloseReason(conn.phase, connHasPendingInput(conn), reason);
-}
-
-fn timeoutReason(conn: *ConnectionState) stream_connection.StreamCloseReason {
-    return close_mod.timeoutReason(conn);
 }
 
 fn timeoutReasonLabel(conn: *ConnectionState) []const u8 {
@@ -579,39 +506,23 @@ pub fn adoptRouted(loop: *Poller, slot: usize, tag_value: u8, job: ConnectionJob
         stream_handoff.cleanupAdoptedJob(job);
         return;
     };
-    conn.* = ConnectionState.init(
-        loop.allocator,
-        loop.runtime,
-        loop.dispatcher,
-        loop.listener_name,
-        job,
-    ) catch {
-        loop.allocator.destroy(conn);
-        loop.event_backend.unregister(slot);
-        stream_handoff.cleanupAdoptedJob(job);
-        return;
+    conn.* = .{
+        .allocator = loop.allocator,
+        .runtime = loop.runtime,
+        .tls_session = job.tls_session,
+        .dispatcher = job.dispatcher,
+        .listener_name = job.listener_name,
+        .peer_addr = job.peer_addr,
+        .conn_buf = .empty,
+        .admission = job.admission,
+        .deadline_ns = runtime_common.deadline.afterMs(stream_io.LISTENER_IDLE_TIMEOUT_MS),
     };
-    conn.admission = job.admission;
-    conn.owner_poller = loop;
-    conn.socket_owned = false;
-
-    loop.connections_index.add(conn) catch {
-        loop.event_backend.unregister(slot);
+    stream_handoff.rebind(loop, conn, slot, tag_value) catch {
         conn.markClosed(false);
         stream_connection.destroy(conn);
         return;
     };
-    loop.event_backend.rebind(slot, conn.tls_session.socket_fd, conn, tag_value) catch {
-        _ = loop.connections_index.remove(conn);
-        loop.event_backend.unregister(slot);
-        conn.markClosed(false);
-        stream_connection.destroy(conn);
-        return;
-    };
-    conn.slot_index = slot;
-    loop.all_conns.push(conn);
-    loop.stats.accepted += 1;
-    loop.stats.live_peak = @max(loop.stats.live_peak, loop.all_conns.len);
+    loop.stats.base.noteAccepted(loop.all_conns.len);
     if (metrics_registry.metricsCollector()) |collector| {
         collector.noteConnectionAccepted(conn.listener_name);
     }

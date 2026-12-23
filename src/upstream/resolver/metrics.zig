@@ -1,4 +1,4 @@
-// src/upstream/resolver/metrics.zig - 上游解析指标记录与快照
+// Upstream resolver metrics and snapshots.
 
 const std = @import("std");
 const compat_atomic = @import("../../platform/mod.zig").compat.atomic;
@@ -32,23 +32,6 @@ pub const RuntimeState = enum(u8) {
         return @backingInt(self);
     }
 };
-
-pub fn initAtomicArray(comptime N: usize) [N]compat_atomic.Value(u64) {
-    @setEvalBranchQuota(4096);
-    var values: [N]compat_atomic.Value(u64) = undefined;
-    inline for (0..N) |idx| {
-        values[idx] = compat_atomic.Value(u64).init(0);
-    }
-    return values;
-}
-
-pub fn loadAtomicArray(comptime N: usize, values: *const [N]compat_atomic.Value(u64)) [N]u64 {
-    var snapshot: [N]u64 = undefined;
-    inline for (0..N) |idx| {
-        snapshot[idx] = values[idx].load(.monotonic);
-    }
-    return snapshot;
-}
 
 pub fn rcodeBucketIndex(rcode: u16) usize {
     return @backingInt(metrics_buckets.RcodeBucket.fromRcode(rcode));
@@ -151,6 +134,13 @@ pub const TransportFailureClass = enum {
         };
     }
 };
+
+pub fn isLocalResourceError(err: anyerror) bool {
+    return switch (classifyTransportFailure(err)) {
+        .allocator_out_of_memory, .fd_quota_exceeded, .system_fd_quota_exceeded, .socket_buffer_exhausted => true,
+        else => false,
+    };
+}
 
 pub fn classifyTransportFailure(err: anyerror) TransportFailureClass {
     return switch (err) {

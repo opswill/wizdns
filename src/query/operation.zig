@@ -93,7 +93,7 @@ const RequestEvalResult = rules_engine_mod.RuleEngine.RequestEvalResult;
 
 const PendingGeneration = union(enum) {
     current: u64,
-    continuation,
+    continuation: usize,
 };
 
 const ForwardStepInput = struct {
@@ -101,9 +101,7 @@ const ForwardStepInput = struct {
     allocator: std.mem.Allocator,
     listener_name: ?[]const u8,
     request_id: [8]u8,
-    original_query_packet: []const u8,
-    original_name: []const u8,
-    original_qtype: u16,
+    original: ForwardState,
     deadline_ns: ?u64,
     completion_ctx: *anyopaque,
     completion_fn: upstream_async.CompletionFn,
@@ -224,39 +222,63 @@ pub const Operation = struct {
         return next;
     }
 
-    fn finishReadyStep(self: *Operation, step: *const StepResult) void {
-        switch (step.*) {
-            .pending_upstream => {},
-            .final_response, .drop, .failed => self.finishCompletion(),
-        }
-    }
+    fn forwardRequest(
+        self: *Operation,
+        input: *const ForwardStepInput,
+        normalized_name: []const u8,
+        marks: *request_match.MarkList,
+        edns_opt: ?edns_mod.EdnsOpt,
+    ) !StepResult {
+        const dispatcher = input.dispatcher orelse return self.finishForwardStep(input, input.original);
+        const engine = dispatcher.rules_engine orelse return self.finishForwardStep(input, input.original);
+        var context = request_match.RequestMatchContext{
+            .listener_name = input.listener_name,
+            .query_domain = input.original.name,
+            .query_domain_lower = normalized_name,
+            .query_type = input.original.qtype,
+            .request_id = input.request_id[0..],
+            .result_allocator = input.allocator,
+            .marks = marks,
+            .resource_manager = engine.resource_manager,
+            .request_packet = input.original.packet,
+            .request_header = dns_packet.parseHeader(input.original.packet) catch unreachable,
+            .request_edns = edns_opt,
+            .source_addr = input.source_addr,
+        };
+        const start_index = switch (input.generation) {
+            .current => null,
+            .continuation => |index| index,
+        };
+        var result = try dispatcher.evaluateRequestPhase(&context, start_index, input.request_id[0..]);
+        defer result.deinit(input.allocator);
 
-    fn takeModifiedPacket(eval_result: *RequestEvalResult, forward: *ForwardState, actual_name_buf: *[255]u8) ?[]u8 {
-        const packet = eval_result.modified_packet orelse return null;
-        forward.packet = packet;
-        eval_result.modified_packet = null;
-        if (dns_packet.parseQueryIntoBuffer(forward.packet, actual_name_buf[0..])) |actual| {
-            forward.name = actual.name;
-            forward.qtype = actual.qtype;
-            forward.qclass = actual.class;
-        } else |_| {}
-        return packet;
+        var forward = input.original;
+        forward.matched_rule_index = result.matched_rule_index;
+        var actual_name_buf: [255]u8 = undefined;
+        if (result.modified_packet) |packet| {
+            forward.packet = packet;
+            if (dns_packet.parseQueryIntoBuffer(packet, &actual_name_buf)) |actual| {
+                forward.name = actual.name;
+                forward.qtype = actual.qtype;
+                forward.qclass = actual.class;
+            } else |_| {}
+        }
+
+        if (try self.applyRequestAction(dispatcher, input, &result, &forward)) |step| return step;
+        return self.finishForwardStep(input, forward);
     }
 
     fn applyRequestAction(
         self: *Operation,
         dispatcher: *const pipeline.Dispatcher,
-        allocator: std.mem.Allocator,
-        request_id: [8]u8,
-        log_name: []const u8,
-        log_qtype: u16,
-        listener_name: ?[]const u8,
+        input: *const ForwardStepInput,
         eval_result: *RequestEvalResult,
         forward: *ForwardState,
-        packet_cache_key: ?[]const u8,
-        policy_epoch: u64,
-        cache_write_mode: response_commit.WriteMode,
     ) !?StepResult {
+        const allocator = input.allocator;
+        const request_id = input.request_id;
+        const log_name = input.original.name;
+        const log_qtype = input.original.qtype;
         return switch (eval_result.action) {
             .forward => |forward_target| blk: {
                 forward.target = dispatcher.resolveForwardTarget(forward_target) catch |err| {
@@ -271,34 +293,34 @@ pub const Operation = struct {
             },
             .reject_rcode => |rcode| {
                 const response = try dns_packet.buildRejectResponse(forward.packet, rcode, allocator);
-                self.noteFinalPacket(listener_name, response);
+                self.noteFinalPacket(input.listener_name, response);
                 query_metrics.logCompletion(request_id[0..], log_name, log_qtype, "rejected_rcode", "-", response.len);
                 return .{ .final_response = .{ .body = ResponseBody.allocatorOwned(allocator, response) } };
             },
             .reply_response => |response| {
                 eval_result.action = .{ .reject_drop = {} };
-                if (cache_write_mode == .automatic) {
+                if (input.cache_write_mode == .automatic) {
                     if (dispatcher.packet_cache) |packet_cache| {
-                        if (packet_cache_key) |key| _ = cache_write.packet(packet_cache, key, log_qtype, response, policy_epoch, request_id[0..]);
+                        if (input.packet_cache_key) |key| _ = cache_write.packet(packet_cache, key, log_qtype, response, input.policy_epoch, request_id[0..]);
                     }
                 }
-                self.noteFinalPacket(listener_name, response);
+                self.noteFinalPacket(input.listener_name, response);
                 query_metrics.logCompletion(request_id[0..], log_name, log_qtype, "reply", "-", response.len);
                 return .{ .final_response = .{ .body = ResponseBody.allocatorOwned(allocator, response) } };
             },
         };
     }
 
-    fn finishForwardStep(self: *Operation, input: ForwardStepInput, forward: ForwardState) !StepResult {
+    fn finishForwardStep(self: *Operation, input: *const ForwardStepInput, forward: ForwardState) !StepResult {
         const target = forward.target.?;
         var normalized_name_buf: [dns_packet.name.MAX_WIRE_BYTES]u8 = undefined;
         var normalized_name_view: ?[]const u8 = null;
 
         if (input.dispatcher) |dispatcher| {
-            if (dispatcher.response_cache != null) {
+            if (dispatcher.response_cache) |response_cache| {
                 const normalized_name = try dns_packet.name.normalizeLowerWithoutTrailingDotInto(forward.name, &normalized_name_buf);
                 if (!input.bypass_cache) {
-                    if (try cache_lookup.response(dispatcher, .{
+                    if (try cache_lookup.response(response_cache, .{
                         .listener_name = input.listener_name,
                         .query_packet = forward.packet,
                         .normalized_qname = normalized_name,
@@ -312,7 +334,7 @@ pub const Operation = struct {
                         if (cached.needs_refresh) enqueueRefresh(
                             dispatcher,
                             cached.key,
-                            input.original_query_packet,
+                            input.original.packet,
                             target,
                             input.listener_name,
                             input.source_addr,
@@ -322,7 +344,7 @@ pub const Operation = struct {
                             input.request_id,
                         );
                         self.noteFinalResponse(input.listener_name, cached.response.body.slice().len, cached.response.effective_rcode);
-                        query_metrics.logCompletion(input.request_id[0..], input.original_name, input.original_qtype, "cached", target.getName(), cached.response.body.slice().len);
+                        query_metrics.logCompletion(input.request_id[0..], input.original.name, input.original.qtype, "cached", target.getName(), cached.response.body.slice().len);
                         return .{ .final_response = .{ .body = ResponseBody.moveFrom(&cached.response.body) } };
                     }
                 }
@@ -334,7 +356,6 @@ pub const Operation = struct {
             .current => |generation| generation,
             .continuation => try self.beginContinuationPending(),
         };
-        self.clearPendingQueryPacket();
         self.pending_query = try OwnedQuery.init(input.allocator, .{
             .packet = forward.packet,
             .name = forward.name,
@@ -394,7 +415,8 @@ pub const Operation = struct {
         noteStartMetrics(input, normalized_name, parsed.qtype);
         var packet_cache_key: ?[]const u8 = null;
         if (input.dispatcher) |dispatcher| {
-            if (dispatcher.packet_cache != null and (!input.bypass_cache or input.cache_write_mode == .automatic)) {
+            const use_packet_cache = !input.bypass_cache or input.cache_write_mode == .automatic;
+            if (use_packet_cache) if (dispatcher.packet_cache) |packet_cache| {
                 packet_cache_key = cache_key.packet(
                     normalized_name,
                     parsed.qtype,
@@ -406,7 +428,7 @@ pub const Operation = struct {
                     input.transport_profile,
                 ) catch null;
                 if (!input.bypass_cache) if (packet_cache_key) |key| {
-                    if (try cache_lookup.packet(dispatcher, key, input.query_packet, input.allocator)) |cached_response| {
+                    if (try cache_lookup.lookup(packet_cache, key, input.query_packet, input.allocator)) |cached_response| {
                         var resp = cached_response;
                         if (resp.needs_refresh) enqueueRefresh(dispatcher, key, input.query_packet, input.target, input.listener_name, input.source_addr, input.transport_profile, resp.refresh_timeout_ms, .automatic, input.request_id);
                         self.noteFinalResponse(input.listener_name, resp.response.body.slice().len, resp.response.effective_rcode);
@@ -415,19 +437,8 @@ pub const Operation = struct {
                         return .{ .final_response = .{ .body = ResponseBody.moveFrom(&resp.response.body) } };
                     }
                 };
-            }
+            };
         }
-
-        var forward = ForwardState{
-            .target = input.target,
-            .packet = input.query_packet,
-            .name = parsed.name,
-            .qtype = parsed.qtype,
-            .qclass = parsed.class,
-        };
-        var modified_packet_owned: ?[]u8 = null;
-        defer if (modified_packet_owned) |packet| input.allocator.free(packet);
-        var actual_name_buf: [255]u8 = undefined;
 
         const rules_enabled = if (input.dispatcher) |dispatcher| dispatcher.rules_engine != null else false;
         var marks: request_match.MarkList = .empty;
@@ -443,62 +454,23 @@ pub const Operation = struct {
                 response.len,
                 if (err == error.UnsupportedEdnsVersion) 16 else dns_packet.rcode.FORMERR,
             );
-            const step: StepResult = .{ .final_response = .{ .body = ResponseBody.allocatorOwned(input.allocator, response) } };
-            self.finishReadyStep(&step);
-            return step;
+            self.finishCompletion();
+            return .{ .final_response = .{ .body = ResponseBody.allocatorOwned(input.allocator, response) } };
         };
         defer if (edns_opt) |opt| opt.deinitView(input.allocator);
 
-        if (input.dispatcher) |dispatcher| {
-            if (dispatcher.rules_engine != null) {
-                const parsed_header = dns_packet.parseHeader(input.query_packet) catch unreachable;
-                var context = request_match.RequestMatchContext{
-                    .listener_name = input.listener_name,
-                    .query_domain = parsed.name,
-                    .query_domain_lower = normalized_name,
-                    .query_type = parsed.qtype,
-                    .request_id = input.request_id[0..],
-                    .result_allocator = input.allocator,
-                    .marks = &marks,
-                    .resource_manager = if (dispatcher.rules_engine) |engine| engine.resource_manager else null,
-                    .request_packet = input.query_packet,
-                    .request_header = parsed_header,
-                    .request_edns = edns_opt,
-                    .source_addr = input.source_addr,
-                };
-
-                var eval_result = try dispatcher.evaluateRequestPhase(&context, null, input.request_id[0..]);
-                defer eval_result.deinit(input.allocator);
-
-                forward.matched_rule_index = eval_result.matched_rule_index;
-                modified_packet_owned = takeModifiedPacket(&eval_result, &forward, &actual_name_buf);
-                if (try self.applyRequestAction(
-                    dispatcher,
-                    input.allocator,
-                    input.request_id,
-                    parsed.name,
-                    parsed.qtype,
-                    input.listener_name,
-                    &eval_result,
-                    &forward,
-                    packet_cache_key,
-                    policy_epoch,
-                    input.cache_write_mode,
-                )) |step| {
-                    self.finishReadyStep(&step);
-                    return step;
-                }
-            }
-        }
-
-        const step = try self.finishForwardStep(.{
+        const step = try self.forwardRequest(&.{
             .dispatcher = input.dispatcher,
             .allocator = input.allocator,
             .listener_name = input.listener_name,
             .request_id = input.request_id,
-            .original_query_packet = input.query_packet,
-            .original_name = parsed.name,
-            .original_qtype = parsed.qtype,
+            .original = .{
+                .target = input.target,
+                .packet = input.query_packet,
+                .name = parsed.name,
+                .qtype = parsed.qtype,
+                .qclass = parsed.class,
+            },
             .deadline_ns = input.deadline_ns,
             .completion_ctx = input.completion_ctx,
             .completion_fn = input.completion_fn,
@@ -509,13 +481,14 @@ pub const Operation = struct {
             .source_addr = input.source_addr,
             .policy_epoch = policy_epoch,
             .cache_write_mode = input.cache_write_mode,
-        }, forward);
-        if (step == .pending_upstream and rules_enabled) {
+        }, normalized_name, &marks, edns_opt);
+        if (step != .pending_upstream) {
+            self.finishCompletion();
+        } else if (rules_enabled) {
             try self.storeOriginalRequest(input, parsed.name, parsed.qtype, parsed.class, packet_cache_key, policy_epoch);
             self.original_request.?.marks = marks;
             marks = .empty;
         }
-        self.finishReadyStep(&step);
         return step;
     }
 
@@ -527,11 +500,8 @@ pub const Operation = struct {
         var step = step_in;
         switch (step) {
             .pending_upstream => |pending| {
-                self.submitPendingUpstream(pending) catch |err| {
-                    step.deinit();
-                    return err;
-                };
-                step.deinit();
+                defer step.deinit();
+                try self.submitPendingUpstream(pending);
                 return .submitted;
             },
             else => return .{ .ready = step },
@@ -539,12 +509,10 @@ pub const Operation = struct {
     }
 
     pub fn submitPendingUpstream(self: *Operation, pending: PendingUpstream) !void {
+        if (pending.request.generation != self.generation.load(.acquire)) return error.StaleOperation;
         errdefer self.finishCompletion();
         if (self.isCanceled()) return error.Canceled;
         var request = pending.request;
-        if (request.generation != self.generation.load(.acquire)) {
-            return error.StaleOperation;
-        }
         request.operation_sink = .{ .ctx = self, .publish = publishUpstreamThunk };
         _ = try pending.target.submitAsync(request);
     }
@@ -788,11 +756,8 @@ pub const Operation = struct {
     }
 
     fn appendMark(self: *Operation, mark: []const u8) !void {
-        var original = &(self.original_request orelse return error.MissingOriginalRequest);
-        for (original.marks.items) |existing| {
-            if (std.mem.eql(u8, existing, mark)) return;
-        }
-        try original.marks.append(original.allocator, mark);
+        const original = &(self.original_request orelse return error.MissingOriginalRequest);
+        try request_match.appendMark(&original.marks, original.allocator, mark);
     }
 
     fn continueRequest(self: *Operation, dispatcher: *pipeline.Dispatcher, continue_from_index: usize) !StepResult {
@@ -801,77 +766,34 @@ pub const Operation = struct {
 
         var original = &(self.original_request orelse return error.MissingOriginalRequest);
         const allocator = original.allocator;
-        const parsed_header = dns_packet.parseHeader(original.packet) catch unreachable;
         const edns_opt = try edns_mod.parseEdnsFromPacket(original.packet, allocator);
         defer if (edns_opt) |opt| opt.deinitView(allocator);
         var lower_name_buf: [255]u8 = undefined;
         const query_domain_lower = std.ascii.lowerString(lower_name_buf[0..original.name.len], original.name);
 
-        var context = request_match.RequestMatchContext{
-            .listener_name = original.listener_name,
-            .query_domain = original.name,
-            .query_domain_lower = query_domain_lower,
-            .query_type = original.qtype,
-            .request_id = self.request_id[0..],
-            .result_allocator = allocator,
-            .marks = &original.marks,
-            .resource_manager = if (dispatcher.rules_engine) |engine| engine.resource_manager else null,
-            .request_packet = original.packet,
-            .request_header = parsed_header,
-            .request_edns = edns_opt,
-            .source_addr = original.source_addr,
-        };
-
-        var eval_result = try dispatcher.evaluateRequestPhase(&context, continue_from_index, self.request_id[0..]);
-        defer eval_result.deinit(allocator);
-
-        var forward = ForwardState{
-            .packet = original.packet,
-            .name = original.name,
-            .qtype = original.qtype,
-            .qclass = original.qclass,
-            .matched_rule_index = eval_result.matched_rule_index,
-        };
-        var modified_packet_owned: ?[]u8 = null;
-        defer if (modified_packet_owned) |packet| allocator.free(packet);
-        var actual_name_buf: [255]u8 = undefined;
-        modified_packet_owned = takeModifiedPacket(&eval_result, &forward, &actual_name_buf);
-
-        if (try self.applyRequestAction(
-            dispatcher,
-            allocator,
-            self.request_id,
-            original.name,
-            original.qtype,
-            original.listener_name,
-            &eval_result,
-            &forward,
-            original.packet_cache_key,
-            original.policy_epoch,
-            original.cache_write_mode,
-        )) |step| {
-            return step;
-        }
-
-        return self.finishForwardStep(.{
+        return self.forwardRequest(&.{
             .dispatcher = dispatcher,
             .allocator = allocator,
             .listener_name = original.listener_name,
             .request_id = self.request_id,
-            .original_query_packet = original.packet,
-            .original_name = original.name,
-            .original_qtype = original.qtype,
+            .original = .{
+                .target = dispatcher.upstream,
+                .packet = original.packet,
+                .name = original.name,
+                .qtype = original.qtype,
+                .qclass = original.qclass,
+            },
             .deadline_ns = original.deadline_ns,
             .completion_ctx = original.completion_ctx,
             .completion_fn = original.completion_fn,
-            .generation = .continuation,
+            .generation = .{ .continuation = continue_from_index },
             .packet_cache_key = original.packet_cache_key,
             .transport_profile = original.transport_profile,
             .bypass_cache = original.bypass_cache,
             .source_addr = original.source_addr,
             .policy_epoch = original.policy_epoch,
             .cache_write_mode = original.cache_write_mode,
-        }, forward);
+        }, query_domain_lower, &original.marks, edns_opt);
     }
 
     fn beginMetrics(self: *Operation, listener_name: ?[]const u8, record_client_metrics: bool) void {

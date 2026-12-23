@@ -8,13 +8,9 @@ const resource_types = @import("../resources/mod.zig").types;
 const action_mod = @import("action.zig");
 const rules_log = @import("logging.zig");
 const QueryType = packet.rr_types.QueryType;
+const metrics_observe = @import("metrics_observe.zig");
 
 const SCOPE = "rules.engine";
-
-pub const ResourceReplyResult = union(enum) {
-    response: []u8,
-    nxdomain,
-};
 
 fn replyFlagsFromConfig(cfg: ?types.ReplyFlags) packet.ReplyFlags {
     return .{
@@ -64,7 +60,7 @@ pub fn buildFromResource(
     query_packet: []const u8,
     request_id: ?[]const u8,
     allocator: std.mem.Allocator,
-) !ResourceReplyResult {
+) !action_mod.ActionResult {
     const res_mgr = resource_manager orelse {
         rules_log.errWithOptionalId(SCOPE, request_id, "reply(resource) 资源管理器未初始化", .{});
         return error.ResourceManagerNotInitialized;
@@ -83,13 +79,18 @@ pub fn buildFromResource(
         return err;
     };
 
-    return switch (result) {
-        .response => |response| .{ .response = response },
+    switch (result) {
+        .response => |response| {
+            metrics_observe.noteAction(.reply);
+            return .{ .reply_response = response };
+        },
         .nxdomain => {
             rules_log.debugWithOptionalId(SCOPE, request_id, "reply(resource) 未命中: resource={s} domain={s} qtype={d} action=return_nxdomain", .{ res_name, query_domain, qtype });
-            return .nxdomain;
+            metrics_observe.noteAction(.reject);
+            metrics_observe.noteRejectAction(packet.rcode.NXDOMAIN);
+            return .{ .reject_rcode = packet.rcode.NXDOMAIN };
         },
-    };
+    }
 }
 
 /// Filters reply records to exact QTYPE matches plus CNAME (or all supported types for ANY).

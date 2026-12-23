@@ -1,11 +1,10 @@
 // Direction-independent BoringSSL TLS context, session cache, and nonblocking session wrapper.
 
 const std = @import("std");
-const ssl = @import("../../platform/mod.zig").bindings.ssl;
+const ssl = platform.bindings.ssl;
 const platform = @import("../../platform/mod.zig");
 const compat_socket = platform.compat.socket;
 
-/// 传输层 TLS 版本。
 pub const TLSVersion = enum {
     tls_1_0,
     tls_1_1,
@@ -30,7 +29,6 @@ pub fn parseTlsVersionString(s: []const u8) ?TLSVersion {
     return null;
 }
 
-/// transport 层通用 TLS 配置。
 pub const TLSConfig = struct {
     server_name: ?[]const u8 = null,
     ca_file: ?[]const u8 = null,
@@ -62,7 +60,6 @@ pub const TLSConfig = struct {
     }
 };
 
-// 服务端 ALPN 选择需要同时拿到 supported buffer 的 ptr+len。
 const AlpnSupported = extern struct {
     ptr: [*]const u8,
     len: c_uint,
@@ -139,16 +136,32 @@ pub const ClientSessionCache = struct {
     }
 };
 
-/// TLS Context wrapper for BoringSSL
+pub fn encodeAlpn(allocator: std.mem.Allocator, protocols: []const []const u8) ![]u8 {
+    var len: usize = 0;
+    for (protocols) |proto| {
+        if (proto.len == 0) return error.InvalidALPNProtocol;
+        if (proto.len > 255) return error.ALPNProtocolTooLong;
+        len = try std.math.add(usize, len, 1 + proto.len);
+    }
+
+    const wire = try allocator.alloc(u8, len);
+    var offset: usize = 0;
+    for (protocols) |proto| {
+        wire[offset] = @intCast(proto.len);
+        offset += 1;
+        @memcpy(wire[offset..][0..proto.len], proto);
+        offset += proto.len;
+    }
+    return wire;
+}
+
 pub const TLSContext = struct {
     ctx: *ssl.SSL_CTX,
     allocator: std.mem.Allocator,
     is_server: bool,
 
-    // 服务端 ALPN 选择回调需要一个“supported protocols”的持久缓冲区。
-    // 这里用 length-prefixed 格式（与 ALPN 扩展一致）。
+    // Keep the length-prefixed protocol list alive for the ALPN callback.
     alpn_supported_buf: ?[]u8 = null,
-    // 回调参数（ptr+len），用于 SSL_select_next_proto。
     alpn_supported_arg: ?*AlpnSupported = null,
 
     pub fn init(
@@ -156,10 +169,8 @@ pub const TLSContext = struct {
         tls_config: TLSConfig,
         is_server: bool,
     ) !TLSContext {
-        // Initialize SSL library
         _ = ssl.OPENSSL_init_ssl(0, null);
 
-        // Create SSL context
         const method = if (is_server)
             ssl.TLS_server_method()
         else
@@ -177,53 +188,29 @@ pub const TLSContext = struct {
             _ = ssl.SSL_CTX_set_num_tickets(ctx, 6);
         }
 
-        // Set minimum TLS version
         const min_version = tls_config.min_version.toBoringSSL();
         if (ssl.SSL_CTX_set_min_proto_version(ctx, min_version) != 1) {
             return error.SSLSetMinVersionFailed;
         }
         try configureContextSecurity(allocator, ctx, tls_config);
 
-        var alpn_supported_buf: ?[]u8 = null;
-        var alpn_supported_arg: ?*AlpnSupported = null;
-        errdefer {
-            if (alpn_supported_arg) |p| allocator.destroy(p);
-            if (alpn_supported_buf) |buf| allocator.free(buf);
-        }
-
-        // Set ALPN protocols if specified
+        var result = TLSContext{ .ctx = ctx, .allocator = allocator, .is_server = is_server };
         if (tls_config.alpn_protocols) |protocols| {
-            var alpn_buf = try std.ArrayList(u8).initCapacity(allocator, 256);
-            defer alpn_buf.deinit(allocator);
-
-            for (protocols) |proto| {
-                if (proto.len == 0) return error.InvalidALPNProtocol;
-                if (proto.len > 255) return error.ALPNProtocolTooLong;
-                const len_byte: u8 = @intCast(proto.len);
-                try alpn_buf.append(allocator, len_byte);
-                try alpn_buf.appendSlice(allocator, proto);
-            }
-
+            const wire = try encodeAlpn(allocator, protocols);
             if (is_server) {
-                alpn_supported_buf = try alpn_buf.toOwnedSlice(allocator);
-                alpn_supported_arg = try allocator.create(AlpnSupported);
-                alpn_supported_arg.?.* = .{ .ptr = alpn_supported_buf.?.ptr, .len = @intCast(alpn_supported_buf.?.len) };
-                ssl.SSL_CTX_set_alpn_select_cb(ctx, @ptrCast(@constCast(&alpnSelectCb)), alpn_supported_arg);
+                errdefer allocator.free(wire);
+                const arg = try allocator.create(AlpnSupported);
+                arg.* = .{ .ptr = wire.ptr, .len = @intCast(wire.len) };
+                result.alpn_supported_buf = wire;
+                result.alpn_supported_arg = arg;
+                ssl.SSL_CTX_set_alpn_select_cb(ctx, @ptrCast(@constCast(&alpnSelectCb)), arg);
             } else {
-                // BoringSSL copies the client ALPN list into SSL_CTX.
-                if (ssl.SSL_CTX_set_alpn_protos(ctx, alpn_buf.items.ptr, alpn_buf.items.len) != 0) {
-                    return error.SSLSetALPNFailed;
-                }
+                // BoringSSL copies the client list, but the server callback borrows it.
+                defer allocator.free(wire);
+                if (ssl.SSL_CTX_set_alpn_protos(ctx, wire.ptr, wire.len) != 0) return error.SSLSetALPNFailed;
             }
         }
-
-        return TLSContext{
-            .ctx = ctx,
-            .allocator = allocator,
-            .is_server = is_server,
-            .alpn_supported_buf = alpn_supported_buf,
-            .alpn_supported_arg = alpn_supported_arg,
-        };
+        return result;
     }
 
     pub fn deinit(self: *TLSContext) void {
@@ -332,7 +319,6 @@ fn alpnSelectCb(
     return ssl.SSL_TLSEXT_ERR_OK;
 }
 
-/// TLS Session wrapper
 pub const TLSSession = struct {
     ssl: ?*ssl.SSL,
     allocator: std.mem.Allocator,
@@ -358,30 +344,24 @@ pub const TLSSession = struct {
 
     pub fn deinit(self: *TLSSession) void {
         const session = self.ssl orelse return;
-        // deinit 只负责释放 SSL 对象本身，不隐式发送 close_notify。
-        // 是否做 TLS 优雅关闭必须由调用方显式决定，否则异常/高并发短连接路径会在释放阶段再次卡进写系统调用。
+        // Sending close_notify is an explicit caller decision and may require writable I/O.
         ssl.SSL_free(session);
         self.ssl = null;
     }
 
     pub fn take(self: *TLSSession) TLSSession {
-        // DoH dispatch 会把 TLS 会话所有权移交给 H1/H2 处理线程。
-        // 这里显式把源对象置为“已转移”，避免后续关闭路径二次释放。
+        // Dispatch transfers ownership to the selected HTTP handler.
         const session = self.*;
         self.ssl = null;
         return session;
     }
 
-    /// 非阻塞发送 close_notify。不会等待对端 close_notify，由调用方决定是否继续驱动读取。
+    /// Send close_notify without waiting for the peer.
     pub fn shutdownGracefully(self: *TLSSession) !void {
         const session = self.ssl orelse return;
         const ret = ssl.SSL_shutdown(session);
-        if (ret == 1) return;
-        if (ret == 0) {
-            // ret=0 表示本端 close_notify 已送出，但未等待对端完成。
-            // 非阻塞模式下由调用方决定是否继续驱动读取对端 close_notify。
-            return;
-        }
+        // Zero means our alert was sent but the peer has yet to respond.
+        if (ret >= 0) return;
 
         const err = ssl.SSL_get_error(session, ret);
         switch (err) {
@@ -389,7 +369,6 @@ pub const TLSSession = struct {
             ssl.SSL_ERROR_WANT_WRITE => return error.WouldBlockWrite,
             ssl.SSL_ERROR_ZERO_RETURN => return,
             ssl.SSL_ERROR_SYSCALL => {
-                if (ret == 0) return;
                 return switch (compat_socket.lastErrorKind()) {
                     .none, .reset, .pipe => {},
                     else => error.SSLShutdownFailed,

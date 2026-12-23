@@ -20,8 +20,6 @@ pub const StreamState = struct {
     conn: *anyopaque,
     stream_id: i64,
 
-    // request_id 只用于“单个请求”的日志追踪。
-    // HTTP/3 每个请求绑定到一个 stream，因此把 request_id 绑定到 stream。
     request_id: ?[8]u8 = null,
 
     method: ?request_types.HttpMethod = null,
@@ -38,22 +36,16 @@ pub const StreamState = struct {
     body_on_heap: bool = false,
 
     responded: bool = false,
-    // 避免同一 stream 在 END_STREAM/重入情况下重复提交上游查询。
+    // END_STREAM may reenter this path.
     processing: bool = false,
     receiver: ?result_mailbox.Mailbox.Receiver = null,
     close_pending: bool = false,
     headers_size: usize = 0,
     header_count: usize = 0,
-    resp_status: u16 = 0,
     resp_body: ResponseBody = .empty,
-    resp_ready: bool = false,
     resp_content_length_buf: [32]u8 = undefined,
     resp_content_length_len: usize = 0,
     get_decode_inline: [request_limits.INLINE_GET_DECODE_BYTES]u8 = undefined,
-    // DoH3 响应体是静态 buffer。
-    // 按 nghttp3 官方 server 示例，read_data 回调每次都返回整段 buffer，
-    // 真实消费偏移由 nghttp3 内部配合 conn_add_write_offset 跟踪；
-    // 应用层不要自己推进 body offset，否则容易把未真正发送的字节“跳过去”。
     cancel_requested: ?*CancelFlag = null,
 
     pub fn init(allocator: std.mem.Allocator, conn: *anyopaque, stream_id: i64) StreamState {

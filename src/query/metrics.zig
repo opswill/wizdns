@@ -1,4 +1,4 @@
-// query/metrics.zig - 查询流水线 metrics 与完成日志
+// Query pipeline metrics.
 
 const metrics_registry = @import("../observability/metrics_registry.zig");
 const logger = @import("../observability/logger.zig");

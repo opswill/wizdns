@@ -98,3 +98,37 @@ test "event backend: native wait bounds delivery to reserved storage without los
         }
     }
 }
+
+test "event backend: kqueue retains successful filter changes across partial failure" {
+    const K = struct {
+        pub const Kevent = struct { ident: usize = 1, filter: i16, flags: u16, data: isize = 0 };
+        pub const EV = struct {
+            pub const DELETE = 1;
+            pub const ERROR = 2;
+            pub const CLEAR = 4;
+        };
+        pub const EVFILT = struct {
+            pub const READ = -1;
+            pub const WRITE = -2;
+        };
+    };
+    const apply = wizdns.internals.platform.events_kqueue.Native.applyReceipts;
+    const changes = [_]K.Kevent{ .{ .filter = K.EVFILT.READ, .flags = 0 }, .{ .filter = K.EVFILT.WRITE, .flags = 0 } };
+    var receipts = changes;
+    for (&receipts) |*receipt| receipt.flags = K.EV.ERROR;
+    var both: usize = 0;
+    try apply(K, &changes, &receipts, &both);
+    for (0..2) |bad| {
+        var partial: usize = 0;
+        receipts[bad].data = 1;
+        try std.testing.expectError(error.EventRegistrationFailed, apply(K, &changes, &receipts, &partial));
+        try std.testing.expect(partial != 0 and partial != both);
+        var remaining = both;
+        var deletes = changes;
+        for (&deletes) |*event| event.flags = K.EV.DELETE;
+        try std.testing.expectError(error.EventRegistrationFailed, apply(K, &deletes, &receipts, &remaining));
+        try std.testing.expectEqual(both, remaining | partial);
+        try std.testing.expectEqual(0, remaining & partial);
+        receipts[bad].data = 0;
+    }
+}

@@ -2,7 +2,7 @@
 const std = @import("std");
 const compat_atomic = @import("../platform/mod.zig").compat.atomic;
 const platform = @import("../platform/mod.zig");
-const source_duration = @import("source/duration.zig");
+const duration = @import("../runtime/duration.zig");
 const dns_resolve = platform.compat.dns_resolve;
 
 /// Resource source kind.
@@ -115,6 +115,17 @@ pub const DomainEntry = struct {
     is_regex: bool = false,
     ip: ?[]const u8 = null,
     regex_code: ?*platform.bindings.regex.pcre2_code = null,
+
+    pub fn deinit(entry: DomainEntry, allocator: std.mem.Allocator) void {
+        if (entry.regex_code) |code| platform.bindings.regex.pcre2_code_free_8(code);
+        if (entry.ip) |ip| allocator.free(ip);
+        allocator.free(entry.domain);
+    }
+
+    pub fn freeSlice(allocator: std.mem.Allocator, entries: []const DomainEntry) void {
+        for (entries) |entry| entry.deinit(allocator);
+        allocator.free(entries);
+    }
 };
 
 /// IP range entry decoded from sing-box IPSet.
@@ -164,8 +175,8 @@ pub fn splitAddrRanges(allocator: std.mem.Allocator, ranges: []const AddrRange) 
     for (ranges) |range| {
         if (range.family == 4) {
             v4[v4_i] = .{
-                .from = bytesToU32(range.from[0..4]),
-                .to = bytesToU32(range.to[0..4]),
+                .from = std.mem.readInt(u32, range.from[0..4], .big),
+                .to = std.mem.readInt(u32, range.to[0..4], .big),
             };
             v4_i += 1;
         } else {
@@ -233,13 +244,6 @@ pub fn sortAndMergeV6(allocator: std.mem.Allocator, ranges: []AddrRangeV6) ![]Ad
     return merged;
 }
 
-fn bytesToU32(bytes: []const u8) u32 {
-    return (@as(u32, bytes[0]) << 24) |
-        (@as(u32, bytes[1]) << 16) |
-        (@as(u32, bytes[2]) << 8) |
-        @as(u32, bytes[3]);
-}
-
 pub const SrsLogicalMode = enum(u8) {
     and_mode = 0,
     or_mode = 1,
@@ -264,6 +268,16 @@ pub const SrsRuleNode = struct {
     addr_ranges_v6: []AddrRangeV6,
     has_addr_items: bool, // An explicit empty IP set is still an address predicate.
     has_unsupported_items: bool,
+
+    pub fn deinit(rule: *SrsRuleNode, allocator: std.mem.Allocator) void {
+        ResourceData.freeMatcherList(allocator, rule.domain_matchers);
+        ResourceData.freeMatcherList(allocator, rule.adguard_matchers);
+        for (rule.keyword_entries) |item| allocator.free(item);
+        allocator.free(rule.keyword_entries);
+        DomainEntry.freeSlice(allocator, rule.regex_entries);
+        allocator.free(rule.addr_ranges_v4);
+        allocator.free(rule.addr_ranges_v6);
+    }
 };
 
 /// Zone-file records reuse the wire response-section record model.
@@ -299,7 +313,6 @@ pub const ResourceMemoryBreakdown = struct {
     }
 };
 
-/// 资源数据（内存中的解析结果）
 pub const ResourceData = union(enum) {
     hosts: struct {
         entries: []DomainEntry,
@@ -307,32 +320,31 @@ pub const ResourceData = union(enum) {
         allocator: std.mem.Allocator,
     },
     sing_box: struct {
-        domain_matchers: []@import("query/matcher.zig").DomainMatcher,
-        adguard_matchers: []@import("query/matcher.zig").AdGuardMatcher,
-        adguard_exclude_matchers: []@import("query/matcher.zig").AdGuardMatcher,
-        adguard_important_matchers: []@import("query/matcher.zig").AdGuardMatcher,
-        adguard_important_exclude_matchers: []@import("query/matcher.zig").AdGuardMatcher,
-        keyword_entries: []const []const u8,
-        regex_entries: []DomainEntry,
-        adguard_exclude_regex_entries: []DomainEntry,
-        adguard_important_regex_entries: []DomainEntry,
-        adguard_important_exclude_regex_entries: []DomainEntry,
-        addr_ranges_v4: []AddrRangeV4,
-        addr_ranges_v6: []AddrRangeV6,
-        rules: []SrsRuleNode,
-        rule_children: []u32,
-        root_rules: []u32,
+        domain_matchers: []@import("query/matcher.zig").DomainMatcher = &.{},
+        adguard_matchers: []@import("query/matcher.zig").AdGuardMatcher = &.{},
+        adguard_exclude_matchers: []@import("query/matcher.zig").AdGuardMatcher = &.{},
+        adguard_important_matchers: []@import("query/matcher.zig").AdGuardMatcher = &.{},
+        adguard_important_exclude_matchers: []@import("query/matcher.zig").AdGuardMatcher = &.{},
+        keyword_entries: []const []const u8 = &.{},
+        regex_entries: []DomainEntry = &.{},
+        adguard_exclude_regex_entries: []DomainEntry = &.{},
+        adguard_important_regex_entries: []DomainEntry = &.{},
+        adguard_important_exclude_regex_entries: []DomainEntry = &.{},
+        addr_ranges_v4: []AddrRangeV4 = &.{},
+        addr_ranges_v6: []AddrRangeV6 = &.{},
+        rules: []SrsRuleNode = &.{},
+        rule_children: []u32 = &.{},
+        root_rules: []u32 = &.{},
         allocator: std.mem.Allocator,
     },
     zone_file: struct {
         records: []ZoneRecord,
         index: std.StringHashMapUnmanaged(NameIndex),
-        origin: []const u8, // $ORIGIN 值（如 "example.com."）
-        default_ttl: u32, // $TTL 值
+        origin: []const u8,
+        default_ttl: u32,
         allocator: std.mem.Allocator,
     },
 
-    /// 释放资源数据
     pub fn deinit(self: *ResourceData) void {
         switch (self.*) {
             .hosts => |*h| deinitHostsData(h),
@@ -341,9 +353,7 @@ pub const ResourceData = union(enum) {
         }
     }
 
-    /// 统计资源中的逻辑条目数，供 metrics snapshot 使用。
-    /// 对复合格式（如 sing-box/adguard）返回各主要条目集合之和，
-    /// 便于观察资源规模变化，而不把内部实现细节暴露给上层。
+    /// Count logical entries across all component matchers.
     pub fn entryCount(self: *const ResourceData) u64 {
         return switch (self.*) {
             .hosts => |h| h.entries.len,
@@ -468,28 +478,13 @@ pub const ResourceData = union(enum) {
         };
     }
 
-    fn freeRegexDomainEntries(allocator: std.mem.Allocator, entries: []DomainEntry) void {
-        const pcre2 = platform.bindings.regex;
-        for (entries) |entry| {
-            if (entry.regex_code) |code| pcre2.pcre2_code_free_8(code);
-            allocator.free(entry.domain);
-        }
-        allocator.free(entries);
-    }
-
     fn freeMatcherList(allocator: std.mem.Allocator, matchers: anytype) void {
         for (matchers) |*matcher| matcher.deinit(allocator);
         allocator.free(matchers);
     }
 
     fn deinitHostsData(h: anytype) void {
-        const pcre2 = platform.bindings.regex;
-        for (h.entries) |entry| {
-            h.allocator.free(entry.domain);
-            if (entry.ip) |ip| h.allocator.free(ip);
-            if (entry.regex_code) |code| pcre2.pcre2_code_free_8(code);
-        }
-        h.allocator.free(h.entries);
+        DomainEntry.freeSlice(h.allocator, h.entries);
         h.index.deinit(h.allocator);
     }
 
@@ -503,22 +498,14 @@ pub const ResourceData = union(enum) {
         for (s.keyword_entries) |item| s.allocator.free(item);
         s.allocator.free(s.keyword_entries);
 
-        freeRegexDomainEntries(s.allocator, s.regex_entries);
-        freeRegexDomainEntries(s.allocator, s.adguard_exclude_regex_entries);
-        freeRegexDomainEntries(s.allocator, s.adguard_important_regex_entries);
-        freeRegexDomainEntries(s.allocator, s.adguard_important_exclude_regex_entries);
+        DomainEntry.freeSlice(s.allocator, s.regex_entries);
+        DomainEntry.freeSlice(s.allocator, s.adguard_exclude_regex_entries);
+        DomainEntry.freeSlice(s.allocator, s.adguard_important_regex_entries);
+        DomainEntry.freeSlice(s.allocator, s.adguard_important_exclude_regex_entries);
         s.allocator.free(s.addr_ranges_v4);
         s.allocator.free(s.addr_ranges_v6);
 
-        for (s.rules) |*rule| {
-            freeMatcherList(s.allocator, rule.domain_matchers);
-            freeMatcherList(s.allocator, rule.adguard_matchers);
-            for (rule.keyword_entries) |item| s.allocator.free(item);
-            s.allocator.free(rule.keyword_entries);
-            freeRegexDomainEntries(s.allocator, rule.regex_entries);
-            s.allocator.free(rule.addr_ranges_v4);
-            s.allocator.free(rule.addr_ranges_v6);
-        }
+        for (s.rules) |*rule| rule.deinit(s.allocator);
         s.allocator.free(s.rules);
         s.allocator.free(s.rule_children);
         s.allocator.free(s.root_rules);
@@ -572,16 +559,16 @@ pub const Resource = struct {
             .local => |source| if (!source.auto_reload)
                 null
             else if (source.watch_interval) |interval|
-                try source_duration.parseIntervalSeconds(interval)
+                try duration.parseIntervalSeconds(interval)
             else
                 60,
-            .remote => |source| try source_duration.parseIntervalSeconds(source.update_interval),
+            .remote => |source| try duration.parseIntervalSeconds(source.update_interval),
         };
         const remote_timeout_ms: ?u64 = switch (config.source) {
             .remote => |source| if (source.timeout) |timeout|
-                try source_duration.parseTimeoutMilliseconds(timeout)
+                try duration.parseTimeoutMilliseconds(timeout)
             else
-                source_duration.DEFAULT_TIMEOUT_MS,
+                30 * std.time.ms_per_s,
             else => null,
         };
         const resource = try allocator.create(Resource);

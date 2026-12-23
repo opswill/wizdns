@@ -80,17 +80,8 @@ fn loadRemoteContent(
     force_remote_download: bool,
     has_ready_snapshot: bool,
 ) !LoadContentResult {
-    if (force_remote_download) {
-        const result = try downloadRemote(ctx, src, timeout_ms, name, has_ready_snapshot);
-        return .{
-            .content = result.content,
-            .cache_meta = result.cache_meta,
-            .used_cache = false,
-            .not_modified = result.not_modified,
-        };
-    }
-
-    if (src.cache_path) |cache_path| {
+    const cache_dir = if (force_remote_download) null else src.cache_path;
+    if (cache_dir) |cache_path| {
         if (remote_cache.loadFromCache(
             ctx.io,
             ctx.allocator,
@@ -98,7 +89,7 @@ fn loadRemoteContent(
             name,
             src.url,
         )) |cached| {
-            logger.debug(SCOPE, "Using cached resource data: {s}", .{src.url});
+            logger.debug(SCOPE, "Using cached resource data: {s}", .{name});
             return .{ .content = cached, .used_cache = true };
         } else |err| {
             if (err == error.OutOfMemory) return err;
@@ -137,11 +128,10 @@ fn downloadRemote(
                 if (err == error.Interrupted and ctx.shuttingDown()) return err;
                 if (retry_deadline_ns == null) retry_deadline_ns = retryDeadlineNs(timeout_ms);
                 const wait_ms = retryWaitMs(attempt_index, retry_deadline_ns.?) orelse return err;
-                logger.warn(SCOPE, "Download failed, retrying resource '{s}' ({d}/{d}): {s} ({})", .{
+                logger.warn(SCOPE, "Download failed, retrying resource '{s}' ({d}/{d}): {}", .{
                     name,
                     attempt_index + 1,
                     src.retry,
-                    src.url,
                     err,
                 });
                 if (ctx.wait(@intCast(wait_ms))) return error.Interrupted;

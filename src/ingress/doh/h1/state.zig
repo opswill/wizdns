@@ -12,15 +12,8 @@ pub const WaitIo = enum {
     write,
 };
 
-pub fn tlsIoPollInterest(base: WaitIo, wait_io: WaitIo) stream_connection.PollInterest {
-    var want_read = base == .read;
-    var want_write = base == .write;
-    if (wait_io == .read) want_read = true;
-    if (wait_io == .write) want_write = true;
-
-    if (want_read and want_write) return .readWrite();
-    if (want_write) return .writable();
-    return .readable();
+pub fn tlsIoPollInterest(wait_io: WaitIo) stream_connection.PollInterest {
+    return if (wait_io == .read) .readable() else .writable();
 }
 
 pub fn readDeadlineTimeoutMsForState(has_pending_input: bool, has_pending_work: bool) u64 {
@@ -31,7 +24,7 @@ pub fn readDeadlineTimeoutMsForState(has_pending_input: bool, has_pending_work: 
 
 pub fn readingPollInterestForState(can_accept_more_requests: bool, has_pending_input: bool, wait_io: WaitIo) stream_connection.PollInterest {
     if (can_accept_more_requests) {
-        return tlsIoPollInterest(.read, wait_io);
+        return tlsIoPollInterest(wait_io);
     }
     if (wait_io == .write and has_pending_input) {
         return .writable();

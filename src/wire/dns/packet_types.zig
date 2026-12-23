@@ -1,7 +1,7 @@
 // wire/dns/packet_types.zig - Basic DNS packet header, query, and resource record types.
 /// DNS query information (Question section).
 pub const DnsQueryInfo = struct {
-    name: []u8, // 由调用方负责 free（通常使用 ArenaAllocator）
+    name: []u8, // Caller owns the decoded name.
     qtype: u16,
     class: u16,
 };
@@ -12,7 +12,6 @@ pub const DnsQueryInfoView = struct {
     class: u16,
 };
 
-/// DNS Header 信息（完整解析）
 pub const DnsHeader = struct {
     id: u16,
     qr: u1, // 0=query, 1=response
@@ -31,12 +30,11 @@ pub const DnsHeader = struct {
     arcount: u16, // Additional Count
 };
 
-/// DNS 资源记录信息（简化版）
 pub const DnsResourceRecord = struct {
-    name: []u8, // 由调用方负责 free
+    name: []u8, // Caller owns the decoded name.
     rtype: u16,
     class: u16,
     ttl: u32,
     rdlength: u16,
-    rdata: []const u8, // 指向原始包中的数据，不需要 free
+    rdata: []const u8, // Borrows the original packet.
 };

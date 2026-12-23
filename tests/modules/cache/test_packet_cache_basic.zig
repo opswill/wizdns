@@ -110,6 +110,10 @@ test "cache.key: response keys isolate matched rule" {
         .variant = "variant",
     };
     const a = try wizdns.cache.key.encodeResponse(base, &a_buf);
+    try std.testing.expectEqualSlices(u8, "\x01\x01\x00\x00\x00\x0bexample.com\x00\x01\x00\x01" ++
+        "\x00\x00\x00\x08udp-main\x00\x00\x00\x07primary" ++
+        "\x00\x00\x00\x01\x00\x00\x00\x07variant", a);
+    try std.testing.expectError(error.WriteFailed, wizdns.cache.key.encodeResponse(base, b_buf[0 .. a.len - 1]));
     var other = base;
     other.matched_rule_id = 2;
     const b = try wizdns.cache.key.encodeResponse(other, &b_buf);
@@ -271,4 +275,14 @@ test "query.cache_write: policy change rejects an in-flight result" {
     _ = wizdns.cache.policy_epoch.bump();
     try std.testing.expect(!wizdns.query.cache_write.packet(cache, "epoch-key", 1, response, query_epoch, "epoch"));
     try std.testing.expectEqual(@as(usize, 0), cache.stats().entries);
+}
+
+test "response cache rule IDs reserve zero and reject overflow before increment" {
+    const key = wizdns.internals.query_cache_key;
+    const query = try buildDnsQuery(std.testing.allocator, 1, "example.test", 1);
+    defer std.testing.allocator.free(query);
+    _ = try key.response("example.test", 1, 1, null, "local", std.math.maxInt(u32) - 1, query, .stream);
+    for ([_]usize{ std.math.maxInt(u32), std.math.maxInt(usize) }) |idx| {
+        try std.testing.expectError(error.RuleIndexOverflow, key.response("example.test", 1, 1, null, "local", idx, query, .stream));
+    }
 }

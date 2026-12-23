@@ -113,10 +113,8 @@ pub const DohClient = struct {
     }
 
     pub fn reset(self: *Self) void {
-        self.closeConnection();
+        session_impl.close(self);
         StreamState.discardOutstanding(self);
-        self.io_continuation = false;
-        self.io_turn_remaining = 0;
         self.last_used_ns = 0;
     }
 
@@ -135,10 +133,6 @@ pub const DohClient = struct {
 
     pub fn findActiveStreamById(self: *Self, stream_id: i32) ?*StreamContext {
         return self.objects.getObject(.doh2, self, stream_id);
-    }
-
-    fn closeConnection(self: *Self) void {
-        session_impl.close(self);
     }
 
     pub fn markStreamReady(self: *Self, ctx: *StreamContext) void {
@@ -164,7 +158,7 @@ pub const DohClient = struct {
         const reused_existing = self.connected and !self.idleExpired(now_ns);
         if (reused_existing) return;
 
-        if (self.phase == .active) self.closeConnection();
+        if (self.phase == .active) session_impl.close(self);
         const started = self.phase == .idle;
         if (started) try session_impl.startConnection(self);
         // A replaced connection cannot use readiness collected for the old fd.
@@ -187,8 +181,6 @@ pub const DohClient = struct {
         pub const StreamContext = doh2_stream.StreamContext;
         pub const AsyncPollResult = DohClient.AsyncPollResult;
         pub const ReadyResult = DohClient.ReadyResult;
-        pub const pooled_request_buffer_retain_limit_bytes = reuse_limits.REQUEST_BUFFER_RETAIN_BYTES;
-        pub const pooled_response_buffer_retain_limit_bytes = reuse_limits.RESPONSE_BUFFER_RETAIN_BYTES;
     });
     const StreamFlow = doh2_stream_flow.Handler(Self);
 
@@ -270,8 +262,7 @@ pub const DohClient = struct {
     }
 
     pub fn hasWork(self: *Self) bool {
-        if (self.ready_streams.len != 0) return true;
-        return self.io_continuation;
+        return self.ready_streams.len != 0 or self.io_continuation;
     }
 
     pub fn pollFd(self: *Self) ?async_driver.DriverFd {
@@ -330,56 +321,28 @@ pub const DohClient = struct {
         self.schedule.expire(self, now_ns);
         // Pending cancellation must not depend on completing TCP/TLS setup.
         if (!self.connected) try StreamFlow.submitPendingStreams(self);
+        self.driveTransport(now_ns, readable, writable) catch |err| {
+            if (tls_resumption.shouldDiscardAfterHandshakeFailure(err)) self.tls_session_cache.deinit();
+            StreamState.failAll(self, err);
+            session_impl.close(self);
+            return err;
+        };
+    }
+
+    fn driveTransport(self: *Self, now_ns: u64, readable: bool, writable: bool) !void {
         const has_transport_work = self.pending_streams.len != 0 or self.active_streams.len != 0 or self.pending_send_off < self.pending_send.items.len;
-        if (!has_transport_work) {
-            if (!self.connected or self.idleExpired(now_ns)) {
-                self.closeConnection();
-                return;
-            }
-        } else {
-            self.ensureConnected(now_ns, readable, writable) catch |err| {
-                self.discardCachedTlsSessionAfterFailure(err);
-                self.failAllStreams(err);
-                self.closeConnection();
-                return err;
-            };
+        if (has_transport_work) {
+            try self.ensureConnected(now_ns, readable, writable);
+        } else if (self.idleExpired(now_ns)) {
+            session_impl.close(self);
+            return;
         }
         if (!self.connected) return;
 
-        StreamFlow.submitPendingStreams(self) catch |err| {
-            self.discardCachedTlsSessionAfterFailure(err);
-            self.failAllStreams(err);
-            self.closeConnection();
-            return err;
-        };
-
-        // Successful cancellation still requires I/O to flush queued RST_STREAM frames.
-        _ = StreamFlow.cancelCanceledStreams(self) catch |err| {
-            self.closeConnection();
-            self.failAllStreams(err);
-            return err;
-        };
-
-        io_impl.driveConnectionOnce(self, readable, writable) catch |err| {
-            self.discardCachedTlsSessionAfterFailure(err);
-            self.failAllStreams(err);
-            self.closeConnection();
-            return err;
-        };
-
-        self.reapFinishedStreams();
-    }
-
-    fn failAllStreams(self: *Self, err: anyerror) void {
-        StreamState.failAll(self, err);
-    }
-
-    fn discardCachedTlsSessionAfterFailure(self: *Self, err: anyerror) void {
-        if (!tls_resumption.shouldDiscardAfterHandshakeFailure(err)) return;
-        self.tls_session_cache.deinit();
-    }
-
-    fn reapFinishedStreams(self: *Self) void {
+        try StreamFlow.submitPendingStreams(self);
+        // Flush queued RST_STREAM frames before reaping canceled streams.
+        try StreamFlow.cancelCanceledStreams(self);
+        try io_impl.driveConnectionOnce(self, readable, writable);
         StreamState.reapFinished(self);
     }
 };

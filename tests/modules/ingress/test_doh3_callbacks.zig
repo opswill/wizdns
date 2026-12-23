@@ -5,10 +5,14 @@ const wizdns = @import("wizdns");
 const callbacks = wizdns.internals.ingress.doh.h3_callbacks;
 const nghttp3 = wizdns.platform.bindings.http3;
 
-test "ingress.doh3: end-stream shared storage exhaustion aborts the callback" {
+test "ingress.doh3: end-stream shared storage exhaustion rejects only the stream" {
     const Connection = struct {
+        rejected_stream: ?i64 = null,
         pub fn handleRequestEndStream(_: *@This(), _: i64) error{CapacityExceeded}!void {
             return error.CapacityExceeded;
+        }
+        pub fn rejectStreamCapacity(self: *@This(), stream_id: i64) void {
+            self.rejected_stream = stream_id;
         }
     };
     const Handlers = callbacks.Handlers(Connection);
@@ -17,7 +21,8 @@ test "ingress.doh3: end-stream shared storage exhaustion aborts the callback" {
     const h3_conn: *nghttp3.Connection = @ptrFromInt(1);
     const result = Handlers.http3EndStreamCallback(h3_conn, 7, &conn, null);
 
-    try std.testing.expectEqual(nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE, result);
+    try std.testing.expectEqual(@as(c_int, 0), result);
+    try std.testing.expectEqual(@as(?i64, 7), conn.rejected_stream);
 }
 
 test "ingress.doh3: parser failure saves application close without calling QUIC inside its callback" {

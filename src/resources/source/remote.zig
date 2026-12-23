@@ -62,8 +62,8 @@ pub fn loadWithOptions(
     proxy_resolver: ?socks5.ProxyAddressResolver,
     options: LoadOptions,
 ) !LoadResult {
-    logger.info(SCOPE, "Loading remote resource: url={s} proxy={s}", .{
-        source.url,
+    logger.info(SCOPE, "Loading remote resource: name={s} proxy={s}", .{
+        resource_name,
         if (source.proxy == null) "disabled" else "socks5",
     });
 
@@ -71,12 +71,12 @@ pub fn loadWithOptions(
     defer if (meta) |m| m.deinit(allocator);
 
     const uri = std.Uri.parse(source.url) catch |err| {
-        logger.err(SCOPE, "Invalid URL: {s}", .{source.url});
+        logger.err(SCOPE, "Invalid URL for resource: {s}", .{resource_name});
         return err;
     };
 
     if (defaultPortForScheme(uri.scheme) == null) {
-        logger.err(SCOPE, "Unsupported scheme: {s}", .{uri.scheme});
+        logger.err(SCOPE, "Unsupported URL scheme for resource: {s}", .{resource_name});
         return error.UnsupportedScheme;
     }
 
@@ -122,13 +122,13 @@ pub fn loadWithOptions(
         } else null;
 
         if (options.has_ready_snapshot) {
-            logger.info(SCOPE, "Not modified (304), keeping in-memory snapshot: {s}", .{source.url});
+            logger.info(SCOPE, "Not modified (304), keeping in-memory snapshot: {s}", .{resource_name});
             return .{ .content = &.{}, .cache_meta = updated_meta, .not_modified = true };
         }
 
         if (source.cache_path) |cache_dir| {
             if (remote_cache.loadFromCache(io, allocator, cache_dir, resource_name, source.url)) |cached| {
-                logger.info(SCOPE, "Not modified (304), reusing disk cache: {s}", .{source.url});
+                logger.info(SCOPE, "Not modified (304), reusing disk cache: {s}", .{resource_name});
                 return .{ .content = cached, .cache_meta = updated_meta, .not_modified = true };
             } else |err| {
                 if (updated_meta) |m| m.deinit(allocator);
@@ -138,7 +138,7 @@ pub fn loadWithOptions(
             m.deinit(allocator);
         }
 
-        logger.warn(SCOPE, "Server returned 304 without cached body; retrying unconditional GET: {s}", .{source.url});
+        logger.warn(SCOPE, "Server returned 304 without cached body; retrying unconditional GET: {s}", .{resource_name});
         const fallback = try downloadHttp(allocator, uri, try remainingTimeoutMs(deadline_ns), &.{}, mode, options.stop_requested);
         download.deinit(allocator);
         download = fallback;
@@ -152,7 +152,7 @@ pub fn loadWithOptions(
     download.etag = null;
     download.last_modified = null;
 
-    logger.info(SCOPE, "Remote resource downloaded: url={s} bytes={d}", .{ source.url, content.len });
+    logger.info(SCOPE, "Remote resource downloaded: name={s} bytes={d}", .{ resource_name, content.len });
     return .{ .content = content, .cache_meta = cache_meta, .not_modified = false };
 }
 
@@ -260,8 +260,8 @@ fn downloadHttp(
             if (current_uri_text_owned) |value| allocator.free(value);
             current_uri_text_owned = next_uri.text;
             redirect_count += 1;
-            logger.info(SCOPE, "Following remote resource redirect: to={s} status={d}", .{
-                next_uri.text,
+            logger.info(SCOPE, "Following remote resource redirect: count={d} status={d}", .{
+                redirect_count,
                 @backingInt(response.status),
             });
             continue;
@@ -396,7 +396,7 @@ fn resolveRemoteAddress(
         return dns_resolve.parseIpLiteral(host_raw, port);
     }
     if (resolver) |r| {
-        // 直连远程资源也复用 bootstrap resolver，避免系统 resolver 阻塞停机路径。
+        // Direct downloads also use the bootstrap resolver.
         return r.resolve(host_raw, port, allocator);
     }
     return dns_resolve.resolveAddressBlocking(host_raw, port);

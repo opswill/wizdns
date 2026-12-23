@@ -18,19 +18,22 @@ pub fn Handler(comptime Ctx: type) type {
             return false;
         }
 
-        pub fn driveBufferedPlaintext(loop: anytype, conn: anytype, initial_data: []const u8) !void {
-            if (initial_data.len != 0) {
-                const received = nghttp2.nghttp2_session_mem_recv2(conn.session, initial_data.ptr, initial_data.len);
-                if (received < 0) return error.Http2RecvFailed;
-                try Ctx.flushSendNonBlocking(&conn.tls_session, conn.allocator, &conn.pending_send, &conn.pending_send_off, &conn.pending_send_wait, conn.session);
-            }
+        pub fn driveBufferedPlaintext(loop: anytype, conn: anytype) !void {
             while (!conn.closed.load(.acquire) and conn.tls_session.hasPendingPlaintext()) {
                 try driveReadable(loop, conn);
                 if (!loop.connections_index.contains(conn)) return;
             }
         }
 
+        fn flush(conn: anytype) !void {
+            try Ctx.flushSendNonBlocking(&conn.tls_session, conn.allocator, &conn.pending_send, &conn.pending_send_off, &conn.pending_send_wait, conn.session);
+        }
+
         pub fn driveReadable(loop: anytype, conn: anytype) !void {
+            if (conn.pending_send_wait == .read) {
+                try flush(conn);
+                if (maybeCloseConnection(loop, conn)) return;
+            }
             var buf: [policy_mod.READ_BUFFER_BYTES]u8 = undefined;
             var steps: usize = 0;
             while (steps < MAX_READ_STEPS_PER_EVENT) : (steps += 1) {
@@ -57,7 +60,7 @@ pub fn Handler(comptime Ctx: type) type {
                 const r = nghttp2.nghttp2_session_mem_recv2(conn.session, buf[0..n].ptr, n);
                 if (r < 0) return error.Http2RecvFailed;
                 conn.refreshIdleDeadline();
-                try Ctx.flushSendNonBlocking(&conn.tls_session, conn.allocator, &conn.pending_send, &conn.pending_send_off, &conn.pending_send_wait, conn.session);
+                try flush(conn);
                 if (maybeCloseConnection(loop, conn)) return;
             }
             if (!conn.closed.load(.acquire)) {
@@ -70,7 +73,7 @@ pub fn Handler(comptime Ctx: type) type {
                 try driveReadable(loop, conn);
                 if (!loop.connections_index.contains(conn) or conn.closed.load(.acquire)) return;
             }
-            try Ctx.flushSendNonBlocking(&conn.tls_session, conn.allocator, &conn.pending_send, &conn.pending_send_off, &conn.pending_send_wait, conn.session);
+            try flush(conn);
             _ = maybeCloseConnection(loop, conn);
         }
     };

@@ -154,3 +154,11 @@ test "platform.process: live thread count includes all held threads" {
     const during = (try (try process.readProcessStatus(std.testing.io)).threads).thread_count;
     try std.testing.expectEqual(before + count, during);
 }
+
+test "platform.process: proc stat skips embedded parentheses and requires both counters" {
+    const stat = "42 (a ) b) S 1 2 3 4 5 6 7 8 9 10\t 12";
+    try std.testing.expectError(error.InvalidProcStat, process.parseProcStatWithClockTicks(stat, 100));
+    const cpu = try process.parseProcStatWithClockTicks(stat ++ "  3\n", 100);
+    try std.testing.expectEqual(120 * std.time.ns_per_ms, cpu.user_ns);
+    try std.testing.expectEqual(30 * std.time.ns_per_ms, cpu.system_ns);
+}

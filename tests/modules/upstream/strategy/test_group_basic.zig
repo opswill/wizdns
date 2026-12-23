@@ -24,7 +24,7 @@ test "upstreams.group: every strategy rejects nested members before allocation" 
 
 const FakeAsyncDriver = @import("../../support/slow_fixtures.zig").FakeAsyncDriver;
 
-/// 构造带有单个 FakeAsyncDriver 的 Server（不拥有 driver 数组，调用方负责保活）
+/// The caller must keep the driver array alive.
 fn makeServer(name: []const u8, allocator: std.mem.Allocator, driver_arr: []async_driver_mod.AsyncDriver) upstreams.Server {
     return .{
         .name = name,
@@ -34,7 +34,7 @@ fn makeServer(name: []const u8, allocator: std.mem.Allocator, driver_arr: []asyn
             .name = name,
             .allocator = allocator,
             .async_drivers = driver_arr,
-            .owns_async_drivers = false, // 调用方拥有 driver，不由 resolver deinit
+            .owns_async_drivers = false,
             .query_limit = driver_arr.len,
             .protocol_type = .udp,
         },
@@ -227,7 +227,6 @@ test "upstreams.strategy/group: qname_hash selects same member for same domain" 
     }
     const h_r2 = try dns.parseHeader(r2.body.slice());
 
-    // 中文说明：qname_hash 策略对同一 domain 必须稳定命中同一成员。
     try std.testing.expectEqual(h_r1.rcode, h_r2.rcode);
 }
 
@@ -330,8 +329,6 @@ test "upstreams.strategy/group: adaptive_score picks lowest score" {
     var g = try upstreams.Group.init(std.testing.io, "g", allocator, members[0..], .adaptive_score);
     defer g.deinit();
 
-    // 中文说明：当前 AdaptiveScore 使用 EWMA 原子统计。
-    // 这里人为把成员1设置成"更差"（高 EWMA 延迟），成员2设置成"更优"（低 EWMA 延迟）。
     // ewma_latency_x1024: 500ms × 1024 = 512000 (member0), 10ms × 1024 = 10240 (member1)
     g.strategy_ctx.adaptive_score.stats[0].total_queries.store(100, .release);
     g.strategy_ctx.adaptive_score.stats[0].successful_queries.store(100, .release);

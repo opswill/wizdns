@@ -5,11 +5,12 @@ const config = @import("../config/mod.zig");
 const upstream_plan = @import("upstream_plan.zig");
 const stop_source = @import("../runtime/stop_source.zig");
 const socks5 = @import("../transport/socks5/mod.zig");
+const metrics = @import("../observability/metrics.zig");
+const metrics_sources = @import("metrics_sources.zig");
 const upstream = @import("../upstream/mod.zig");
 
 pub fn findFirstDirectServerIndex(cfg: *const config.types.Config) ?usize {
-    // 默认 bootstrap server 选取“第一个不走 proxy 的 upstream.server”，
-    // 避免“代理地址的域名解析还要再经过代理”形成自举递归。
+    // A proxied bootstrap could depend on resolving its own proxy.
     for (cfg.upstreams, 0..) |up_cfg, idx| {
         switch (up_cfg) {
             .server => |s| if (s.proxy == null) return idx,
@@ -61,4 +62,21 @@ pub fn initServerUpstream(
     errdefer serv.deinit();
     try serv.resolver.ensureRuntime();
     return serv;
+}
+
+/// Consumes the target on both success and failure.
+pub fn registerOwned(
+    map: *std.StringHashMap(upstream.Upstream),
+    target: upstream.Upstream,
+    collector: ?*metrics.MetricsCollector,
+) !void {
+    errdefer target.deinit(map.allocator);
+    const name = target.getName();
+    try map.putNoClobber(name, target);
+    errdefer _ = map.remove(name);
+
+    if (collector) |sink| switch (target) {
+        .server => |server| try sink.attachUpstream(server, metrics_sources.snapshotUpstreamMetrics),
+        .group => |group| try sink.attachUpstreamGroup(group, metrics_sources.snapshotUpstreamGroupMetrics),
+    };
 }

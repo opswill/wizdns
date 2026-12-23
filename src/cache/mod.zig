@@ -1,4 +1,4 @@
-// src/cache/mod.zig - 缓存模块导出接口
+// Packet and response cache exports.
 
 pub const packet_store = @import("packet_store.zig");
 pub const key = @import("key.zig");

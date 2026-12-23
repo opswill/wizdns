@@ -1,4 +1,4 @@
-// rules/action.zig - 动作执行相关工具（当前由 RuleEngine 驱动）
+// Rule actions and result ownership.
 const std = @import("std");
 const types = @import("../config/mod.zig").types;
 const dns_match = @import("dns_match.zig");
@@ -14,15 +14,13 @@ pub const ForwardTarget = union(enum) {
     named: []const u8,
 };
 
-/// 动作执行结果
 pub const ActionResult = union(enum) {
     forward: ForwardTarget,
     reject_rcode: u8,
     reject_drop: void,
     reply_response: []u8,
 
-    // reply/reject 等终止动作可能携带堆分配的响应包；
-    // 当调用方在返回给下游前放弃该结果时，需要显式释放，避免泄漏。
+    // Release an owned reply if the caller discards the result.
     pub fn deinit(self: ActionResult, allocator: std.mem.Allocator) void {
         switch (self) {
             .reply_response => |response_packet| allocator.free(response_packet),
@@ -31,7 +29,6 @@ pub const ActionResult = union(enum) {
     }
 };
 
-/// 修改上下文（传递给 modify action）
 pub const ModifyContext = struct {
     dns_packet: []const u8,
     edns_opt: ?edns.EdnsOpt,
@@ -39,12 +36,40 @@ pub const ModifyContext = struct {
     request_id: []const u8,
 };
 
-/// 解析 RCODE 字符串为数字
-/// 支持字符串：NOERROR/NODATA、FORMERR、SERVFAIL、NXDOMAIN、NOTIMP、REFUSED 等
-/// 也支持直接数字字符串 "0".."15"
+/// Each action borrows the previous packet until the replacement and its EDNS view are ready.
+pub const PacketEdits = struct {
+    packet: ?[]u8 = null,
+    opt: ?edns.EdnsOpt = null,
+
+    pub fn apply(self: *PacketEdits, action: *const types.ModifyAction, initial: ModifyContext) !bool {
+        var context = initial;
+        if (self.packet) |current| {
+            context.dns_packet = current;
+            context.edns_opt = self.opt;
+        }
+        const updated = try executeModifyAction(action, &context) orelse return false;
+        errdefer context.allocator.free(updated);
+        const opt = try edns.parseEdnsFromPacket(updated, context.allocator);
+        self.deinit(context.allocator);
+        self.* = .{ .packet = updated, .opt = opt };
+        return true;
+    }
+
+    pub fn takePacket(self: *PacketEdits) ?[]u8 {
+        const result = self.packet;
+        self.packet = null;
+        return result;
+    }
+
+    pub fn deinit(self: *PacketEdits, allocator: std.mem.Allocator) void {
+        if (self.opt) |opt| opt.deinitView(allocator);
+        if (self.packet) |bytes| allocator.free(bytes);
+    }
+};
+
 pub fn parseRcode(rcode_str: []const u8) !u8 {
     const trimmed = std.mem.trim(u8, rcode_str, " \t\r\n");
-    // 动作阶段把 NODATA 映射为 NOERROR(0)；response match 仍检查真实 NODATA 语义。
+    // NODATA uses the NOERROR wire code.
     if (dns_match.isNodataToken(trimmed)) return packet.rcode.NOERROR;
     if (packet.rcode.parseBaseCode(trimmed)) |rcode| return rcode;
 
@@ -129,8 +154,6 @@ fn applyEdnsOps(
     logger.debugWithId(SCOPE, request_id, "修改动作完成: kind=edns packet_len={d}", .{edns_modified.len});
 }
 
-/// 执行单个 modify action 并返回修改后的 DNS 包
-/// 这个函数由外部调用来实际执行 DNS 包修改
 pub fn executeModifyAction(
     modify_action: *const types.ModifyAction,
     context: *ModifyContext,

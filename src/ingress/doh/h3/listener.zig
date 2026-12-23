@@ -7,7 +7,7 @@ const Retirement = @import("../../../runtime/listener/datagram_retirement.zig");
 const query_mod = @import("../../../query/mod.zig");
 const logger = @import("../../../observability/logger.zig");
 const config = @import("../../../config/mod.zig");
-const datagram_runtime = @import("../../../runtime/listener/datagram_runtime.zig");
+const owners = @import("../../quic/connection_owner.zig");
 const quic_runtime = @import("../../../transport/quic/runtime.zig");
 const listener_limits = @import("../../../runtime/limits.zig");
 const lifecycle = @import("../../../runtime/listener/lifecycle.zig");
@@ -22,7 +22,7 @@ const request_flow_mod = @import("request_flow.zig");
 const response_submit = @import("response_submit.zig");
 const result_processor = @import("result_processor.zig");
 const stream_state = @import("stream_state.zig");
-const tls_mod = @import("tls.zig");
+const alpn = @import("../../../wire/mod.zig").alpn;
 const quic_connection_loop = @import("../../quic/connection_loop.zig");
 const quic_limits = @import("../../quic/limits.zig");
 const quic_listener_runtime = @import("../../quic/listener_runtime.zig");
@@ -38,43 +38,14 @@ const boringssl = platform.bindings.ssl;
 
 const SCOPE = "listener.doh3";
 
-// - QUIC/H3 状态机必须由 listener 线程单线程驱动。
-// - dispatcher 上游查询优先走 query operation direct submit；异步回调线程只产出 DNS response bytes，listener 线程回收结果后再调用 nghttp3 提交响应。
-
-const ListenerStats = struct {
-    accepted: usize = 0,
-    live_peak: usize = 0,
-    requests_total: usize = 0,
-};
-
 const Doh3MailboxEvent = mailbox.Mailbox.Message;
 const Doh3QueryResult = mailbox.Result;
 const Doh3ResultQueue = mailbox.Mailbox;
-const Doh3ResultCtx = struct {
-    quic_memory: *@import("../../../runtime/native_memory.zig").Memory,
-    stream_storage: *quic_streams.Storage(StreamState),
-    runtime: *datagram_runtime.Runtime,
-    results: *Doh3ResultQueue,
-    wakeup: *@import("../../quic/connection_owner.zig").Loop,
-};
-const MetricsRuntimeCtx = quic_metrics_runtime.RuntimeCtx(Doh3ResultQueue, stream_state.StreamState);
+const Doh3ResultCtx = owners.ResultContext(StreamState);
+const Doh3MetricsRuntimeCtx = quic_metrics_runtime.RuntimeCtx(Doh3ResultQueue, stream_state.StreamState);
 const H3Handlers = callback_handlers.Handlers(Connection);
 
-const LoopCtx = struct {
-    sender: *@import("../../quic/send_queue.zig").Queue.Endpoint,
-    retry_secret: [32]u8,
-    runtime: *datagram_runtime.Runtime,
-    local_addr: dns_resolve.Address,
-    ssl_ctx: *boringssl.SSL_CTX,
-    dispatcher: *query_mod.Dispatcher,
-    listener_name: []const u8,
-    allocator: std.mem.Allocator,
-    retirements: *Retirement.Queue(Connection),
-    dirty_conns: *intrusive_list.List(Connection, "dirty_link"),
-    result_ctx: *Doh3ResultCtx,
-    results: *Doh3ResultQueue,
-    stats: *ListenerStats,
-};
+const Doh3LoopCtx = owners.LoopContext(Connection, StreamState);
 
 const AsyncSubmitCtx = struct {
     pub const InlineResultCtx = struct {
@@ -177,7 +148,7 @@ const connection_routes = @import("../../quic/connection_routes.zig");
 const Routes = connection_routes.Routes(Connection);
 const Connections = Routes.Owner;
 const StreamState = stream_state.StreamState;
-const PacketIngress = quic_connection_loop.PacketIngress(Connection, LoopCtx, Connections, SCOPE, "doh3", newConnectionFromPacket);
+const PacketIngress = quic_connection_loop.PacketIngress(Connection, Doh3LoopCtx, Connections, SCOPE, "doh3", ConnectionFactory.create);
 
 const Connection = struct {
     allocator: std.mem.Allocator,
@@ -185,7 +156,7 @@ const Connection = struct {
     listener_name: []const u8,
 
     result_ctx: *Doh3ResultCtx,
-    stats: *ListenerStats,
+    stats: *owners.ListenerStats,
     // Each completion keeps its pending job until the listener consumes it.
     pending_jobs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     dirty_conns: *intrusive_list.List(Connection, "dirty_link"),
@@ -215,11 +186,7 @@ const Connection = struct {
     conn_ref: ngtcp2.c.ngtcp2_crypto_conn_ref = undefined,
 
     server_scid: ngtcp2.ConnectionID,
-    initial_dcid: ngtcp2.ConnectionID,
 
-    control_stream_id: i64 = -1,
-    qpack_enc_stream_id: i64 = -1,
-    qpack_dec_stream_id: i64 = -1,
     h3_setup_done: bool = false,
     closed: bool = false,
     close_error: ?ngtcp2.c.ngtcp2_ccerr = null,
@@ -248,7 +215,7 @@ const Connection = struct {
         const route = self.route;
         defer routes.release(route) catch platform.compat.process.terminateFailure();
         routes.retire(route) catch platform.compat.process.terminateFailure();
-        // 先销毁协议连接，避免它们继续持有 stream state 指针。
+        // Destroy protocol objects before releasing the streams they reference.
         ngtcp2.conn_del(self.conn);
         nghttp3.conn_del(self.h3);
 
@@ -280,35 +247,8 @@ const Connection = struct {
     }
 
     pub fn maybeSetupHttp3(self: *Connection) !void {
-        if (self.h3_setup_done) return;
-        if (!ngtcp2.conn_get_handshake_completed(self.conn)) return;
-
-        // Open and bind control stream idempotently across partial-failure retries.
-        if (self.control_stream_id < 0) {
-            var stream_id: i64 = -1;
-            var rv = ngtcp2.conn_open_uni_stream(self.conn, &stream_id, null);
-            if (rv != 0) return error.OpenControlStreamFailed;
-            rv = nghttp3.conn_bind_control_stream(self.h3, stream_id);
-            if (rv != 0) return error.BindControlStreamFailed;
-            self.control_stream_id = stream_id;
-        }
-
-        // Open QPACK encoder/decoder streams
-        if (self.qpack_enc_stream_id < 0) {
-            var stream_id: i64 = -1;
-            const rv = ngtcp2.conn_open_uni_stream(self.conn, &stream_id, null);
-            if (rv != 0) return error.OpenQpackEncStreamFailed;
-            self.qpack_enc_stream_id = stream_id;
-        }
-        if (self.qpack_dec_stream_id < 0) {
-            var stream_id: i64 = -1;
-            const rv = ngtcp2.conn_open_uni_stream(self.conn, &stream_id, null);
-            if (rv != 0) return error.OpenQpackDecStreamFailed;
-            self.qpack_dec_stream_id = stream_id;
-        }
-        const bind_rv = nghttp3.conn_bind_qpack_streams(self.h3, self.qpack_enc_stream_id, self.qpack_dec_stream_id);
-        if (bind_rv != 0) return error.BindQpackStreamsFailed;
-
+        if (self.h3_setup_done or !ngtcp2.conn_get_handshake_completed(self.conn)) return;
+        try quic_runtime.bindHttp3Streams(self.conn, self.h3);
         self.h3_setup_done = true;
     }
 
@@ -318,7 +258,7 @@ const Connection = struct {
 
     pub fn sendErrorResponse(self: *Connection, stream_id: i64, st: *StreamState, status: u16, msg: []const u8) void {
         if (st.responded) return;
-        response_submit.setTextResponse(self.allocator, st, status, msg) catch {
+        response_submit.setTextResponse(st, msg) catch {
             logger.warn(SCOPE, "错误响应准备失败: protocol=doh3 stream_id={d} status={d} action=close_stream", .{ stream_id, status });
             self.dropStream(stream_id, st);
             return;
@@ -326,9 +266,7 @@ const Connection = struct {
 
         const rv = response_submit.submitTextResponse(self.h3, stream_id, st, status);
         if (rv != 0) {
-            // 一旦 submit_response 失败，说明 H3 流状态已经不允许再发响应。
-            // 这时如果再尝试回 500，会再次提交 :status，客户端就会看到
-            // "pseudo header in trailer" / H3_FRAME_UNEXPECTED。正确做法是直接关流。
+            // Retrying with a 500 would send a second :status in trailers.
             logger.warn(SCOPE, "错误响应提交失败: protocol=doh3 stream_id={d} status={d} error={s}", .{ stream_id, status, std.mem.span(nghttp3.strerror(rv)) });
             response_submit.clearResponse(st);
             st.responded = true;
@@ -345,13 +283,21 @@ const Connection = struct {
         self.abortResponseStream(stream_id, nghttp3.c.NGHTTP3_H3_REQUEST_CANCELLED);
     }
 
-    fn abortResponseStream(self: *Connection, stream_id: i64, app_error_code: u64) void {
-        const h3_rv = nghttp3.conn_close_stream(self.h3, stream_id, app_error_code);
-        const quic_rv = ngtcp2.conn_shutdown_stream_write(self.conn, 0, stream_id, app_error_code);
-        quic_runtime.checkStreamOperationResult(h3_rv, .http3) catch {
-            logger.warn(SCOPE, "关闭 HTTP/3 stream 失败: protocol=doh3 stream_id={d} error={s}", .{ stream_id, std.mem.span(nghttp3.strerror(h3_rv)) });
+    pub fn rejectStreamCapacity(self: *Connection, stream_id: i64) void {
+        _ = nghttp3.conn_shutdown_stream_read(self.h3, stream_id);
+        nghttp3.conn_shutdown_stream_write(self.h3, stream_id);
+        const quic_rv = ngtcp2.c.ngtcp2_conn_shutdown_stream(self.conn, 0, stream_id, nghttp3.c.NGHTTP3_H3_REQUEST_REJECTED);
+        quic_runtime.checkStreamOperationResult(quic_rv, .quic) catch {
+            logger.warn(SCOPE, "拒绝超限 QUIC stream 失败: protocol=doh3 stream_id={d} error={s}", .{ stream_id, quic_runtime.ngtcp2StrError(quic_rv) });
             self.markClosed();
         };
+        self.requestFlush();
+    }
+
+    fn abortResponseStream(self: *Connection, stream_id: i64, app_error_code: u64) void {
+        // nghttp3 can still be parsing this stream. Delete it only on QUIC close.
+        nghttp3.conn_shutdown_stream_write(self.h3, stream_id);
+        const quic_rv = ngtcp2.conn_shutdown_stream_write(self.conn, 0, stream_id, app_error_code);
         quic_runtime.checkStreamOperationResult(quic_rv, .quic) catch {
             logger.warn(SCOPE, "关闭 QUIC stream 失败: protocol=doh3 stream_id={d} error={s}", .{ stream_id, quic_runtime.ngtcp2StrError(quic_rv) });
             self.markClosed();
@@ -368,12 +314,6 @@ const Doh3StreamState = StreamState;
 const Doh3Connection = Connection;
 const Doh3Routes = Routes;
 const Doh3StreamMap = quic_streams.Index(StreamState);
-const Doh3HandlersType = H3Handlers;
-const Doh3ResultCtxType = Doh3ResultCtx;
-const Doh3ResultQueueType = Doh3ResultQueue;
-const Doh3ListenerStatsType = ListenerStats;
-const Doh3LoopCtxType = LoopCtx;
-const Doh3MetricsRuntimeCtxType = MetricsRuntimeCtx;
 
 const ConnectionFactory = h3_connection.Handler(struct {
     pub const scope = SCOPE;
@@ -381,41 +321,9 @@ const ConnectionFactory = h3_connection.Handler(struct {
     pub const Connection = Doh3Connection;
     pub const Routes = Doh3Routes;
     pub const StreamMap = Doh3StreamMap;
-    pub const Handlers = Doh3HandlersType;
-    pub const ResultCtx = Doh3ResultCtxType;
-    pub const ListenerStats = Doh3ListenerStatsType;
+    pub const Handlers = H3Handlers;
+    pub const LoopCtx = Doh3LoopCtx;
 });
-
-fn newConnectionFromPacket(
-    ctx: *const LoopCtx,
-    conns: *Connections,
-    route: connection_routes.Lease,
-    peer_storage: compat_socket.sockaddr_storage,
-    peer_len: compat_socket.socklen_t,
-    wire_dcid: ngtcp2.ConnectionID,
-    client_scid: ngtcp2.ConnectionID,
-    retry: ?quic_runtime.ValidatedRetry,
-) !*Connection {
-    return ConnectionFactory.create(
-        ctx.allocator,
-        ctx.sender,
-        ctx.local_addr.storage,
-        ctx.local_addr.len,
-        peer_storage,
-        peer_len,
-        wire_dcid,
-        client_scid,
-        retry,
-        ctx.ssl_ctx,
-        ctx.dispatcher,
-        ctx.listener_name,
-        conns.routes,
-        route,
-        ctx.result_ctx,
-        ctx.stats,
-        ctx.dirty_conns,
-    );
-}
 
 pub fn run(
     addr: dns_resolve.Address,
@@ -431,15 +339,15 @@ pub fn run(
         pub const protocol = "doh3";
         pub const display_protocol = "DoH3";
         pub const Connection = Doh3Connection;
-        pub const LoopCtx = Doh3LoopCtxType;
+        pub const LoopCtx = Doh3LoopCtx;
         pub const Routes = Doh3Routes;
-        pub const ResultQueue = Doh3ResultQueueType;
+        pub const ResultQueue = Doh3ResultQueue;
         pub const MailboxEvent = Doh3MailboxEvent;
         pub const StreamState = Doh3StreamState;
-        pub const ResultCtx = Doh3ResultCtxType;
-        pub const ListenerStats = Doh3ListenerStatsType;
-        pub const MetricsRuntimeCtx = Doh3MetricsRuntimeCtxType;
-        pub const makeServerSslCtx = tls_mod.makeServerSslCtx;
+        pub const ResultCtx = Doh3ResultCtx;
+        pub const ListenerStats = owners.ListenerStats;
+        pub const MetricsRuntimeCtx = Doh3MetricsRuntimeCtx;
+        pub const matchesAlpn = alpn.isHttp3;
         pub const processInboundPacket = PacketIngress.processInboundPacket;
         pub const deinitConnection = quic_connection_loop.deinitConnection;
 

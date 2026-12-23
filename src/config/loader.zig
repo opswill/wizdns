@@ -183,118 +183,10 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !std.jso
                     },
                 };
 
-                const request: ?[]const types.RequestRule = if (obj.get("request")) |req_val| blk: {
-                    if (req_val == .null) break :blk null;
-                    if (req_val != .array) {
-                        var pbuf2: [common.MAX_PATH_BUF]u8 = undefined;
-                        const request_path = common.formatPath(&pbuf2, rule_path, "request", .{});
-                        common.reportLoadError(SCOPE, request_path, "必须是数组", .{});
-                        return error.InvalidRequestType;
-                    }
-                    const req_array = req_val.array;
-                    var request_rules = try arena_allocator.alloc(types.RequestRule, req_array.items.len);
-
-                    for (req_array.items, 0..) |req_item, j| {
-                        var pbuf3: [common.MAX_PATH_BUF]u8 = undefined;
-                        const req_item_path = std.mem.print(&pbuf3, "{s}.request[{d}]", .{ rule_path, j }) catch rule_path;
-
-                        const req_obj = switch (req_item) {
-                            .object => |o| o,
-                            else => {
-                                common.reportLoadError(SCOPE, req_item_path, "request 元素必须是对象", .{});
-                                return error.InvalidRequestType;
-                            },
-                        };
-
-                        try common.requireKnownFields(types.RequestRule, SCOPE, req_obj, req_item_path);
-
-                        const match_val = req_obj.get("match") orelse {
-                            var pbuf4: [common.MAX_PATH_BUF]u8 = undefined;
-                            const match_path = common.formatPath(&pbuf4, req_item_path, "match", .{});
-                            common.reportLoadError(SCOPE, match_path, "缺少字段", .{});
-                            return error.MissingMatch;
-                        };
-                        var pbuf4: [common.MAX_PATH_BUF]u8 = undefined;
-                        const match_path = common.formatPath(&pbuf4, req_item_path, "match", .{});
-                        const match = try cloneRequestMatch(arena_allocator, try parser.parseRequestMatch(match_val, arena_allocator, match_path));
-
-                        const actions_val = req_obj.get("actions") orelse {
-                            var pbuf5: [common.MAX_PATH_BUF]u8 = undefined;
-                            const actions_path = common.formatPath(&pbuf5, req_item_path, "actions", .{});
-                            common.reportLoadError(SCOPE, actions_path, "缺少字段", .{});
-                            return error.MissingActions;
-                        };
-                        var pbuf5: [common.MAX_PATH_BUF]u8 = undefined;
-                        const actions_path = common.formatPath(&pbuf5, req_item_path, "actions", .{});
-                        const actions = try cloneActions(arena_allocator, try parser.parseActions(actions_val, arena_allocator, actions_path));
-
-                        request_rules[j] = types.RequestRule{
-                            .match = match,
-                            .actions = actions,
-                        };
-                    }
-
-                    break :blk request_rules;
-                } else null;
-
-                const response: ?[]const types.ResponseRule = if (obj.get("response")) |resp_val| blk: {
-                    if (resp_val == .null) break :blk null;
-                    if (resp_val != .array) {
-                        var pbuf2: [common.MAX_PATH_BUF]u8 = undefined;
-                        const response_path = common.formatPath(&pbuf2, rule_path, "response", .{});
-                        common.reportLoadError(SCOPE, response_path, "必须是数组", .{});
-                        return error.InvalidResponseType;
-                    }
-                    const resp_array = resp_val.array;
-                    var response_rules = try arena_allocator.alloc(types.ResponseRule, resp_array.items.len);
-
-                    for (resp_array.items, 0..) |resp_item, j| {
-                        var pbuf3: [common.MAX_PATH_BUF]u8 = undefined;
-                        const resp_item_path = std.mem.print(&pbuf3, "{s}.response[{d}]", .{ rule_path, j }) catch rule_path;
-
-                        const resp_obj = switch (resp_item) {
-                            .object => |o| o,
-                            else => {
-                                common.reportLoadError(SCOPE, resp_item_path, "必须是对象", .{});
-                                return error.InvalidResponseEntryType;
-                            },
-                        };
-
-                        try common.requireKnownFields(types.ResponseRule, SCOPE, resp_obj, resp_item_path);
-
-                        const match_val = resp_obj.get("match") orelse {
-                            var pbuf4: [common.MAX_PATH_BUF]u8 = undefined;
-                            const match_path = common.formatPath(&pbuf4, resp_item_path, "match", .{});
-                            common.reportLoadError(SCOPE, match_path, "缺少字段", .{});
-                            return error.MissingMatch;
-                        };
-                        var pbuf4: [common.MAX_PATH_BUF]u8 = undefined;
-                        const match_path = common.formatPath(&pbuf4, resp_item_path, "match", .{});
-                        const match = try cloneResponseMatch(arena_allocator, try parser.parseResponseMatch(match_val, arena_allocator, match_path));
-
-                        const actions_val = resp_obj.get("actions") orelse {
-                            var pbuf5: [common.MAX_PATH_BUF]u8 = undefined;
-                            const actions_path = common.formatPath(&pbuf5, resp_item_path, "actions", .{});
-                            common.reportLoadError(SCOPE, actions_path, "缺少字段", .{});
-                            return error.MissingActions;
-                        };
-                        var pbuf5: [common.MAX_PATH_BUF]u8 = undefined;
-                        const actions_path = common.formatPath(&pbuf5, resp_item_path, "actions", .{});
-                        const actions = try cloneActions(arena_allocator, try parser.parseActions(actions_val, arena_allocator, actions_path));
-
-                        response_rules[j] = types.ResponseRule{
-                            .match = match,
-                            .actions = actions,
-                        };
-                    }
-
-                    break :blk response_rules;
-                } else null;
-
                 rules[i] = types.Rule{
                     .name = name,
-                    .request = request,
-                    .response = response,
+                    .request = try parseRuleList(types.RequestRule, obj, arena_allocator, rule_path),
+                    .response = try parseRuleList(types.ResponseRule, obj, arena_allocator, rule_path),
                 };
             }
             config.rules = rules;
@@ -330,6 +222,54 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !std.jso
         .arena = out_arena,
         .value = config,
     };
+}
+
+fn parseRuleList(
+    comptime Rule: type,
+    obj: std.json.ObjectMap,
+    allocator: std.mem.Allocator,
+    rule_path: []const u8,
+) !?[]const Rule {
+    const request = Rule == types.RequestRule;
+    const field = if (request) "request" else "response";
+    const value = obj.get(field) orelse return null;
+    if (value == .null) return null;
+    if (value != .array) {
+        var buf: [common.MAX_PATH_BUF]u8 = undefined;
+        common.reportLoadError(SCOPE, common.formatPath(&buf, rule_path, field, .{}), "必须是数组", .{});
+        return if (request) error.InvalidRequestType else error.InvalidResponseType;
+    }
+
+    const rules = try allocator.alloc(Rule, value.array.items.len);
+    for (value.array.items, rules, 0..) |item, *rule, i| {
+        var item_buf: [common.MAX_PATH_BUF]u8 = undefined;
+        const path = common.formatIndexPath(&item_buf, rule_path, "." ++ field ++ "[{d}]", .{i});
+        if (item != .object) {
+            common.reportLoadError(SCOPE, path, if (request) "request 元素必须是对象" else "必须是对象", .{});
+            return if (request) error.InvalidRequestType else error.InvalidResponseEntryType;
+        }
+        const entry = item.object;
+        try common.requireKnownFields(Rule, SCOPE, entry, path);
+
+        var buf: [common.MAX_PATH_BUF]u8 = undefined;
+        const match_path = common.formatPath(&buf, path, "match", .{});
+        const match = entry.get("match") orelse {
+            common.reportLoadError(SCOPE, match_path, "缺少字段", .{});
+            return error.MissingMatch;
+        };
+        rule.match = if (request)
+            try cloneRequestMatch(allocator, try parser.parseRequestMatch(match, allocator, match_path))
+        else
+            try cloneResponseMatch(allocator, try parser.parseResponseMatch(match, allocator, match_path));
+
+        const actions_path = common.formatPath(&buf, path, "actions", .{});
+        const actions = entry.get("actions") orelse {
+            common.reportLoadError(SCOPE, actions_path, "缺少字段", .{});
+            return error.MissingActions;
+        };
+        rule.actions = try cloneActions(allocator, try parser.parseActions(actions, allocator, actions_path));
+    }
+    return rules;
 }
 
 fn parseOptionalRootString(allocator: std.mem.Allocator, value: std.json.Value, path: []const u8) !?[]const u8 {

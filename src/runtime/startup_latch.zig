@@ -1,4 +1,4 @@
-// runtime/startup_latch.zig - 启动阶段通用初始化与资源检查
+// Worker startup synchronization.
 
 const std = @import("std");
 const logger = @import("../observability/logger.zig");
@@ -11,9 +11,6 @@ const compat_wakeup = platform.compat.wakeup;
 
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 15_000;
 
-/// 统一的启动同步器：
-/// - 子线程通过 markReady/markFailed 上报状态。
-/// - 等待方通过 wakeup socket 阻塞等待，避免固定 sleep 轮询。
 pub const StartupLatch = struct {
     ready_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     failed_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
@@ -75,7 +72,6 @@ pub const StartupLatch = struct {
     }
 };
 
-/// 统一的监听器启动通知与日志输出。
 pub fn notifyReady(
     scope: []const u8,
     startup_latch: *StartupLatch,
@@ -86,7 +82,6 @@ pub fn notifyReady(
     var addr_buf: [dns_resolve.address_text_max_len]u8 = undefined;
     const addr_str = dns_resolve.formatAddress(&addr_buf, &addr) catch "<unknown>";
 
-    // 启动阶段不需要 request_id；request_id 主要用于追踪单个请求链路的日志。
     logger.info(scope, "监听器已启动: protocol={s} addr={s} name={s}", .{ protocol_label, addr_str, listener_name });
     startup_latch.markReady();
 }

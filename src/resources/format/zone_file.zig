@@ -42,14 +42,12 @@ pub fn parse(
     }
 
     const records = try parser.records.toOwnedSlice(allocator);
-    parser.records = .empty;
     errdefer {
         freeZoneRecords(allocator, records);
         allocator.free(records);
     }
 
     const origin = try allocator.dupe(u8, parser.origin);
-    errdefer allocator.free(origin);
 
     return types.ResourceData{
         .zone_file = .{
@@ -62,7 +60,6 @@ pub fn parse(
     };
 }
 
-/// 域名匹配（用于规则系统）
 pub fn match(
     data: *const types.ResourceData,
     query_domain: []const u8,
@@ -77,8 +74,7 @@ pub fn match(
     return zone_data.index.contains(normalized);
 }
 
-/// 查询域名记录
-/// 调用方释放外层切片；记录字符串借用快照，使用期间须保持资源读锁。
+/// Free the outer slice only. Record data belongs to the resource.
 pub fn lookup(
     data: *const types.ResourceData,
     query_name: []const u8,
@@ -103,7 +99,6 @@ pub fn lookup(
             if (std.mem.eql(u8, current_name, visited[0..visited_len])) return finishLookup(&matches, allocator);
         }
 
-        var found_cname = false;
         var cname_target: ?[]const u8 = null;
         const follow_cname = qtype != QueryType.ANY.toU16() and qtype != QueryType.CNAME.toU16();
 
@@ -111,11 +106,7 @@ pub fn lookup(
         const end = range.start + range.len;
 
         for (zone_data.records[range.start..end]) |record| {
-            // 域名匹配
-            // 类型匹配：
-            // - qtype = 255 表示 ANY，返回所有类型
-            // - 具体类型查询也返回并跟随 CNAME
-            // - 其他类型必须精确匹配
+            // Specific types also follow CNAME records. ANY includes all types.
             const is_cname = @backingInt(record.rtype) == QueryType.CNAME.toU16();
             const exact_match = @backingInt(record.rtype) == qtype;
 
@@ -126,14 +117,12 @@ pub fn lookup(
             try matches.append(allocator, record);
 
             if (is_cname and follow_cname and record.rdata == .CNAME) {
-                found_cname = true;
                 cname_target = record.rdata.CNAME;
             }
         }
 
-        // 如果找到 CNAME，继续查找 CNAME 目标
-        if (found_cname and cname_target != null) {
-            current_name = try dns_name.normalizeAbsoluteInto(cname_target.?, &names[depth + 1]);
+        if (cname_target) |target| {
+            current_name = try dns_name.normalizeAbsoluteInto(target, &names[depth + 1]);
             name_lengths[depth + 1] = current_name.len;
         } else {
             break;
@@ -148,14 +137,12 @@ fn finishLookup(matches: *std.ArrayList(types.ZoneRecord), allocator: std.mem.Al
     return try matches.toOwnedSlice(allocator);
 }
 
-/// Parser 结构体（内部使用）
 const Parser = struct {
     allocator: std.mem.Allocator,
     records: std.ArrayList(types.ZoneRecord),
     origin: []const u8,
     origin_owned: ?[]u8,
     default_ttl: u32,
-    last_owner: ?[]const u8, // 上一条记录的域名（用于空白域名）
 
     fn init(allocator: std.mem.Allocator) Parser {
         return .{
@@ -164,17 +151,12 @@ const Parser = struct {
             .origin = ".",
             .origin_owned = null,
             .default_ttl = 3600,
-            .last_owner = null,
         };
     }
 
     fn deinit(self: *Parser) void {
-        // 清理临时数据
         freeZoneRecords(self.allocator, self.records.items);
         self.records.deinit(self.allocator);
-        if (self.last_owner) |owner| {
-            self.allocator.free(owner);
-        }
         if (self.origin_owned) |origin| self.allocator.free(origin);
     }
 
@@ -281,13 +263,11 @@ const Parser = struct {
     }
 
     fn parseLine(self: *Parser, line: []const u8, owner_omitted: bool, line_num: usize) !void {
-        // 处理指令
         if (line.len > 0 and line[0] == '$') {
             try self.parseDirective(line, line_num);
             return;
         }
 
-        // 处理资源记录
         try self.parseResourceRecord(line, owner_omitted, line_num);
     }
 
@@ -327,29 +307,26 @@ const Parser = struct {
     }
 
     fn parseResourceRecord(self: *Parser, line: []const u8, owner_omitted: bool, line_num: usize) !void {
-        // 解析格式：[name] [ttl] [class] type rdata
-        // 简化实现，支持：name IN type rdata 或 name type rdata
         var parts = std.mem.tokenizeAny(u8, line, &std.ascii.whitespace);
 
-        // 1. 域名（可能为空，使用 last_owner）
+        // An omitted owner inherits the previous record's name.
         const first_token = parts.next() orelse return;
         var owner: []const u8 = undefined;
         var next_token: ?[]const u8 = null;
 
         if (owner_omitted) {
-            if (self.last_owner) |lo| {
-                owner = lo;
-            } else {
+            if (self.records.items.len == 0) {
                 logger.err(SCOPE, "第 {d} 行：省略 owner 但没有前一条记录", .{line_num});
                 return error.InvalidRecord;
             }
+            owner = self.records.getLast().name;
             next_token = first_token;
         } else {
             owner = first_token;
             next_token = parts.next();
         }
 
-        // 2. Parse optional TTL and CLASS (at most once each)
+        // TTL and CLASS may appear in either order, at most once each.
         var rtype_str: []const u8 = undefined;
         var current_ttl = self.default_ttl;
         var seen_ttl = false;
@@ -383,19 +360,16 @@ const Parser = struct {
             return error.InvalidRecord;
         }
 
-        // 4. 记录类型
         const rtype = types.ZoneRecordType.fromString(rtype_str) orelse {
             logger.err(SCOPE, "第 {d} 行：不支持的记录类型 {s}", .{ line_num, rtype_str });
             return error.UnsupportedRecordType;
         };
 
-        // 5. RDATA（根据类型解析）
-        const rdata = self.parseRdata(rtype, &parts, line_num) catch |err| {
+        const rdata = zone_file_rdata.parse(self.allocator, self.origin, rtype, &parts, line_num) catch |err| {
             logger.err(SCOPE, "第 {d} 行：解析 RDATA 失败：{}", .{ line_num, err });
             return err;
         };
-        var rdata_owned = true;
-        errdefer if (rdata_owned) rdata.deinitOwned(self.allocator);
+        errdefer rdata.deinitOwned(self.allocator);
         while (parts.next()) |token| {
             if (std.mem.trim(u8, token, "()").len != 0) {
                 logger.err(SCOPE, "第 {d} 行：RDATA 后存在多余字段 '{s}'", .{ line_num, token });
@@ -403,34 +377,15 @@ const Parser = struct {
             }
         }
 
-        // 6. 标准化域名
         const normalized_name = try dns_name.normalizeWithOriginAlloc(self.allocator, owner, self.origin);
-        var name_owned = true;
-        errdefer if (name_owned) self.allocator.free(normalized_name);
+        errdefer self.allocator.free(normalized_name);
 
-        // 7. 添加记录
         try self.records.append(self.allocator, .{
             .name = normalized_name,
             .rtype = rtype,
             .ttl = current_ttl,
             .rdata = rdata,
         });
-        rdata_owned = false;
-        name_owned = false;
-
-        // 8. 更新 last_owner
-        const new_last_owner = try self.allocator.dupe(u8, normalized_name);
-        if (self.last_owner) |old_owner| self.allocator.free(old_owner);
-        self.last_owner = new_last_owner;
-    }
-
-    fn parseRdata(
-        self: *Parser,
-        rtype: types.ZoneRecordType,
-        parts: *std.mem.TokenIterator(u8, .any),
-        line_num: usize,
-    ) !types.ZoneRecordData {
-        return zone_file_rdata.parse(self.allocator, self.origin, rtype, parts, line_num);
     }
 };
 

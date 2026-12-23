@@ -1,4 +1,4 @@
-/// 格式解析器模块
+/// Resource format decoders.
 pub const domain_list = @import("domain_list.zig");
 pub const addr_list = @import("addr_list.zig");
 pub const hosts = @import("hosts.zig");

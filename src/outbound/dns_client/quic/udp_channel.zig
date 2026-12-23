@@ -114,6 +114,27 @@ pub fn flushBlockedPacket(channel_owner: anytype, conn: *ngtcp2.Connection) !boo
     return true;
 }
 
+pub fn flushPendingPackets(owner: anytype, conn: *ngtcp2.Connection) !void {
+    if (!try flushBlockedPacket(owner, conn)) return;
+    var buf: [ngtcp2.MAX_PKTLEN_IPV4]u8 = undefined;
+
+    while (owner.io_turn.canSend()) {
+        const ts = ngtcp2.timestamp();
+        var path = owner.path_storage.path;
+        var pi: ngtcp2.PacketInfo = undefined;
+        @memset(@as([*]u8, @ptrCast(&pi))[0..@sizeOf(ngtcp2.PacketInfo)], 0);
+
+        const nwrite = ngtcp2.conn_write_pkt(conn, &path, &pi, &buf, buf.len, ts);
+        if (nwrite == 0) break;
+        if (nwrite < 0) {
+            if (nwrite == ngtcp2.c.NGTCP2_ERR_NOBUF) break;
+            return owner.callback_error orelse platform.bindings.protocol_error.fromCode(.quic, nwrite, error.WritePacketFailed);
+        }
+
+        if (!try sendPacket(owner, conn, buf[0..@intCast(nwrite)], ts)) break;
+    }
+}
+
 fn sendDatagram(channel_owner: anytype, packet: []const u8) !bool {
     while (true) {
         if (channel_owner.proxy_assoc) |*assoc| {

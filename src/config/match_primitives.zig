@@ -41,13 +41,7 @@ pub fn freeRRMatch(allocator: std.mem.Allocator, rr_match: *const types.RRMatch)
 
 pub fn freeRequestMatch(allocator: std.mem.Allocator, match: *const types.RequestMatch) void {
     switch (match.*) {
-        .@"and" => |conditions| {
-            for (conditions) |condition| {
-                freeRequestMatch(allocator, &condition);
-            }
-            allocator.free(conditions);
-        },
-        .@"or" => |conditions| {
+        .@"and", .@"or" => |conditions| {
             for (conditions) |condition| {
                 freeRequestMatch(allocator, &condition);
             }
@@ -57,10 +51,8 @@ pub fn freeRequestMatch(allocator: std.mem.Allocator, match: *const types.Reques
             freeRequestMatch(allocator, condition);
             allocator.destroy(@constCast(condition));
         },
-        .rcode => |items| allocator.free(items),
-        .listener => |items| allocator.free(items),
+        .rcode, .listener, .qtype => |items| allocator.free(items),
         .qname => |matcher| freeDomainMatcher(allocator, &matcher),
-        .qtype => |items| allocator.free(items),
         .source_addr => |matcher| freeAddrMatcher(allocator, &matcher),
         .time_range => |ranges| {
             for (ranges) |range| range.timezone.deinit();
@@ -72,13 +64,7 @@ pub fn freeRequestMatch(allocator: std.mem.Allocator, match: *const types.Reques
 
 pub fn freeResponseMatch(allocator: std.mem.Allocator, match: *const types.ResponseMatch) void {
     switch (match.*) {
-        .@"and" => |conditions| {
-            for (conditions) |condition| {
-                freeResponseMatch(allocator, &condition);
-            }
-            allocator.free(conditions);
-        },
-        .@"or" => |conditions| {
+        .@"and", .@"or" => |conditions| {
             for (conditions) |condition| {
                 freeResponseMatch(allocator, &condition);
             }
@@ -89,9 +75,7 @@ pub fn freeResponseMatch(allocator: std.mem.Allocator, match: *const types.Respo
             allocator.destroy(@constCast(condition));
         },
         .rcode => |items| allocator.free(items),
-        .answer => |rr_match| freeRRMatch(allocator, &rr_match),
-        .authority => |rr_match| freeRRMatch(allocator, &rr_match),
-        .additional => |rr_match| freeRRMatch(allocator, &rr_match),
+        .answer, .authority, .additional => |rr_match| freeRRMatch(allocator, &rr_match),
         else => {},
     }
 }
@@ -112,24 +96,21 @@ pub fn parseAddrMatcher(val: std.json.Value, allocator: std.mem.Allocator, path:
     try common.requireOnlyKnownFields(SCOPE, obj, path, .{ "addrs", "resource" }, "地址匹配器");
 
     var matcher = types.AddrMatcher{};
-    var has_any_field = false;
     errdefer freeAddrMatcher(allocator, &matcher);
 
     if (obj.get("addrs")) |addrs_val| {
         var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
         const p = common.formatPath(&pbuf, path, "addrs", .{});
         matcher.addrs = try parseAddrPatterns(addrs_val, allocator, p);
-        has_any_field = true;
     }
 
     if (obj.get("resource")) |resource_val| {
         var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
         const p = common.formatPath(&pbuf, path, "resource", .{});
         matcher.resource = try common.parseStringArray(SCOPE, resource_val, allocator, p);
-        has_any_field = true;
     }
 
-    if (!has_any_field) {
+    if (obj.count() == 0) {
         common.reportLoadError(SCOPE, path, "地址匹配器必须至少包含 addrs 或 resource 中的一个字段", .{});
         return error.EmptyAddrMatcher;
     }
@@ -186,13 +167,11 @@ fn parseStringMatcherField(
     allocator: std.mem.Allocator,
     path: []const u8,
     comptime field_name: []const u8,
-    has_any_field: *bool,
 ) !void {
     if (obj.get(field_name)) |field_val| {
         var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
         const field_path = common.formatPath(&pbuf, path, field_name, .{});
         @field(matcher.*, field_name) = try common.parseStringArray(SCOPE, field_val, allocator, field_path);
-        has_any_field.* = true;
     }
 }
 
@@ -204,20 +183,17 @@ pub fn parseDomainMatcher(val: std.json.Value, allocator: std.mem.Allocator, pat
             return error.InvalidDomainMatcherFormat;
         },
     };
-    try common.requireOnlyKnownFields(SCOPE, obj, path, .{ "full", "keyword", "suffix", "prefix", "regex", "resource" }, "域名匹配器");
+    const fields = .{ "full", "keyword", "suffix", "prefix", "regex", "resource" };
+    try common.requireOnlyKnownFields(SCOPE, obj, path, fields, "域名匹配器");
 
     var matcher = types.DomainMatcher{};
-    var has_any_field = false;
     errdefer freeDomainMatcher(allocator, &matcher);
 
-    try parseStringMatcherField(types.DomainMatcher, &matcher, obj, allocator, path, "full", &has_any_field);
-    try parseStringMatcherField(types.DomainMatcher, &matcher, obj, allocator, path, "keyword", &has_any_field);
-    try parseStringMatcherField(types.DomainMatcher, &matcher, obj, allocator, path, "suffix", &has_any_field);
-    try parseStringMatcherField(types.DomainMatcher, &matcher, obj, allocator, path, "prefix", &has_any_field);
-    try parseStringMatcherField(types.DomainMatcher, &matcher, obj, allocator, path, "regex", &has_any_field);
-    try parseStringMatcherField(types.DomainMatcher, &matcher, obj, allocator, path, "resource", &has_any_field);
+    inline for (fields) |field| {
+        try parseStringMatcherField(types.DomainMatcher, &matcher, obj, allocator, path, field);
+    }
 
-    if (!has_any_field) {
+    if (obj.count() == 0) {
         common.reportLoadError(SCOPE, path, "域名匹配器必须至少包含 full/keyword/suffix/prefix/regex/resource 中的一个字段", .{});
         return error.EmptyDomainMatcher;
     }
@@ -282,31 +258,27 @@ pub fn parseRRMatch(val: std.json.Value, allocator: std.mem.Allocator, path: []c
     try common.requireOnlyKnownFields(SCOPE, obj, path, .{ "type", "name", "rdata" }, "RR 匹配");
 
     var rr_match = types.RRMatch{};
-    var has_any_field = false;
     errdefer freeRRMatch(allocator, &rr_match);
 
     if (obj.get("type")) |type_val| {
         var pbuf_type: [common.MAX_PATH_BUF]u8 = undefined;
         const type_path = common.formatPath(&pbuf_type, path, "type", .{});
         rr_match.type = try common.parseStringArray(SCOPE, type_val, allocator, type_path);
-        has_any_field = true;
     }
 
     if (obj.get("name")) |name_val| {
         var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
         const p = common.formatPath(&pbuf, path, "name", .{});
         rr_match.name = try parseDomainMatcher(name_val, allocator, p);
-        has_any_field = true;
     }
 
     if (obj.get("rdata")) |rdata_val| {
         var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
         const p = common.formatPath(&pbuf, path, "rdata", .{});
         rr_match.rdata = try parseRdataMatcher(rdata_val, allocator, p);
-        has_any_field = true;
     }
 
-    if (!has_any_field) {
+    if (obj.count() == 0) {
         common.reportLoadError(SCOPE, path, "RR 匹配至少需要 type/name/rdata 之一", .{});
         return error.InvalidRRMatchFormat;
     }
@@ -325,31 +297,27 @@ fn parseRdataMatcher(val: std.json.Value, allocator: std.mem.Allocator, path: []
     try common.requireOnlyKnownFields(SCOPE, obj, path, .{ "addr", "domain", "text" }, "rdata");
 
     var matcher = types.RdataMatcher{};
-    var has_any_field = false;
     errdefer freeRdataMatcher(allocator, &matcher);
 
     if (obj.get("addr")) |addr_val| {
         var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
         const p = common.formatPath(&pbuf, path, "addr", .{});
         matcher.addr = try parseAddrMatcher(addr_val, allocator, p);
-        has_any_field = true;
     }
 
     if (obj.get("domain")) |domain_val| {
         var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
         const p = common.formatPath(&pbuf, path, "domain", .{});
         matcher.domain = try parseDomainMatcher(domain_val, allocator, p);
-        has_any_field = true;
     }
 
     if (obj.get("text")) |text_val| {
         var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
         const p = common.formatPath(&pbuf, path, "text", .{});
         matcher.text = try parseTextMatcher(text_val, allocator, p);
-        has_any_field = true;
     }
 
-    if (!has_any_field) {
+    if (obj.count() == 0) {
         common.reportLoadError(SCOPE, path, "rdata 必须至少包含 addr/domain/text 中的一个字段", .{});
         return error.EmptyRdataMatcher;
     }
@@ -365,17 +333,17 @@ fn parseTextMatcher(val: std.json.Value, allocator: std.mem.Allocator, path: []c
             return error.InvalidTextMatcherFormat;
         },
     };
-    try common.requireOnlyKnownFields(SCOPE, obj, path, .{ "full", "keyword", "regex" }, "文本匹配器");
+    const fields = .{ "full", "keyword", "regex" };
+    try common.requireOnlyKnownFields(SCOPE, obj, path, fields, "文本匹配器");
 
     var matcher = types.TextMatcher{};
-    var has_any_field = false;
     errdefer freeTextMatcher(allocator, &matcher);
 
-    try parseStringMatcherField(types.TextMatcher, &matcher, obj, allocator, path, "full", &has_any_field);
-    try parseStringMatcherField(types.TextMatcher, &matcher, obj, allocator, path, "keyword", &has_any_field);
-    try parseStringMatcherField(types.TextMatcher, &matcher, obj, allocator, path, "regex", &has_any_field);
+    inline for (fields) |field| {
+        try parseStringMatcherField(types.TextMatcher, &matcher, obj, allocator, path, field);
+    }
 
-    if (!has_any_field) {
+    if (obj.count() == 0) {
         common.reportLoadError(SCOPE, path, "文本匹配器必须至少包含 full/keyword/regex 中的一个字段", .{});
         return error.EmptyTextMatcher;
     }

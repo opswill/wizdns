@@ -10,10 +10,9 @@ const quic_tls = @import("../quic/tls.zig");
 const async_driver = @import("../async_driver.zig");
 const protocol = @import("../protocol.zig");
 const doq_connection = @import("connection.zig");
-const doq_io = @import("io.zig");
 const doq_stream = @import("stream.zig");
 const doq_stream_flow = @import("stream_flow.zig");
-const doq_stream_state = @import("stream_state.zig");
+const quic_stream_state = @import("../quic/stream_state.zig");
 const quic_metrics = @import("../quic/metrics.zig");
 const quic_client_connection = @import("../quic/client_connection.zig");
 const tls_resumption = @import("../tls_resumption.zig");
@@ -65,7 +64,7 @@ pub const DoqClient = struct {
         token: async_driver.QueryToken,
         result: AsyncPollResult,
     };
-    const StreamState = doq_stream_state.Handler(struct {
+    const StreamState = quic_stream_state.Handler(.doq, struct {
         pub const StreamContext = doq_stream.StreamContext;
         pub const AsyncPollResult = DoqClient.AsyncPollResult;
         pub const ReadyResult = DoqClient.ReadyResult;
@@ -97,7 +96,7 @@ pub const DoqClient = struct {
         ClientSessionCache.detach(self.ssl_ctx);
         boringssl.SSL_CTX_free(self.ssl_ctx);
         self.tls_session_cache.deinit();
-        StreamState.deinitStreams(self);
+        StreamState.discardOutstanding(self);
         if (self.owns_objects) self.objects.destroy();
     }
 
@@ -105,12 +104,8 @@ pub const DoqClient = struct {
         quic_client_connection.closeConnection(self);
     }
 
-    fn idleExpired(self: *Self) bool {
-        return quic_client_connection.idleExpired(self, compat_time.monotonicNs());
-    }
-
     pub fn idleExpiredForMetrics(self: *Self) bool {
-        return self.idleExpired();
+        return quic_client_connection.idleExpired(self, compat_time.monotonicNs());
     }
 
     pub fn closeIdleConnectionIfQuiescent(self: *Self, now_ns: u64) bool {
@@ -137,10 +132,6 @@ pub const DoqClient = struct {
         errdefer StreamState.release(self, stream_ctx);
         try stream_ctx.prepare(dns_query, deadline_ns);
 
-        return self.submitPreparedStream(stream_ctx);
-    }
-
-    fn submitPreparedStream(self: *Self, stream_ctx: *StreamContext) !*AsyncHandle {
         try self.ensureConnected(compat_time.monotonicNs());
         self.pending_streams.push(stream_ctx);
         self.schedule.add(stream_ctx);
@@ -189,107 +180,50 @@ pub const DoqClient = struct {
     }
 
     pub fn nextDeadlineNs(self: *Self) ?u64 {
-        var nearest = self.schedule.nextDeadline();
-        if (self.conn) |conn| {
-            if (!conn.handshake_complete and (nearest == null or conn.handshake_deadline_ns < nearest.?)) {
-                nearest = conn.handshake_deadline_ns;
-            }
-            // QUIC timers start driving only after SOCKS5 negotiation finishes.
-            if (conn.proxy_assoc) |*assoc| {
-                if (assoc.setup != null) {
-                    if (assoc.setup_deadline_ns) |deadline| {
-                        if (nearest == null or deadline < nearest.?) nearest = deadline;
-                    }
-                    return nearest;
-                }
-            }
-            const expiry_ts = ngtcp2.c.ngtcp2_conn_get_expiry2(conn.conn.?);
-            if (expiry_ts != std.math.maxInt(u64) and (nearest == null or expiry_ts < nearest.?)) nearest = expiry_ts;
-        }
-        return nearest;
+        const deadline = self.schedule.nextDeadline();
+        const conn = self.conn orelse return deadline;
+        return quic_client_connection.nextDeadlineNs(conn, conn.conn.?, deadline);
     }
 
     pub fn pollFd(self: *Self) ?async_driver.DriverFd {
         const conn = self.conn orelse return null;
-        if (conn.proxy_assoc) |*assoc| {
-            if (assoc.setup) |*setup| return .{
-                .fd = assoc.control_fd,
-                .interest = .{ .read = setup.waitFor() == .read, .write = setup.waitFor() == .write },
-            };
-        }
-        return .{
-            .fd = conn.socket,
-            .read_watch_fd = if (conn.proxy_assoc) |assoc| assoc.control_fd else null,
-            .interest = .{
-                .read = true,
-                // Only retained datagrams or unsent stream data need UDP write readiness.
-                .write = conn.pending_packet.len != 0 or self.writable_streams.list.first != null,
-            },
-        };
+        return quic_client_connection.pollFd(conn, self.writable_streams.list.first != null);
     }
 
     /// Owner turn time controls connection deadlines; packet I/O timestamps remain live.
     pub fn drive(self: *Self, now_ns: u64, readable: bool, writable: bool) !void {
         self.schedule.expire(self, now_ns);
-        const has_work = self.pending_streams.len != 0 or self.active_streams.len != 0;
-        const has_connection = self.conn != null;
-        if (!has_work and !has_connection) return;
-
-        if (has_work) self.ensureConnected(now_ns) catch |err| {
-            self.failConnection(err);
+        self.driveStreams(now_ns, readable, writable) catch |err| {
+            self.closeConnection();
+            logger.warn(SCOPE, "DoQ 连接错误，所有流已取消: upstream={s}:{d} error={s}", .{ self.config.address, self.config.port, @errorName(err) });
+            StreamState.failAll(self, err);
             return err;
         };
+    }
+
+    fn driveStreams(self: *Self, now_ns: u64, readable: bool, writable: bool) !void {
+        const has_work = self.pending_streams.len != 0 or self.active_streams.len != 0;
+        if (!has_work and self.conn == null) return;
+
+        if (has_work) try self.ensureConnected(now_ns);
 
         const resume_send = self.conn.?.io_turn.begin();
-
-        StreamFlow.submitPendingStreams(self) catch |err| {
-            self.failConnection(err);
-            return err;
-        };
+        try StreamFlow.submitPendingStreams(self);
 
         // Stream cancellation still leaves QUIC control frames to flush.
-        const canceled_any = StreamFlow.processChangedStreams(self) catch |err| {
-            self.failConnection(err);
-            return err;
-        };
-        if (canceled_any) {
-            _ = StreamFlow.processChangedStreams(self) catch |err| {
-                self.failConnection(err);
-                return err;
-            };
+        const canceled_any = try StreamFlow.processChangedStreams(self);
+        if (self.pending_streams.len == 0 and self.active_streams.len == 0 and !self.conn.?.handshake_complete) {
+            self.closeConnection();
+            return;
         }
-        const abandoned_handshake = self.pending_streams.len == 0 and self.active_streams.len == 0 and
-            !self.conn.?.handshake_complete;
-        if (abandoned_handshake) self.closeConnection();
-        if (abandoned_handshake) return;
 
-        self.driveConnectionOnce(now_ns, readable, writable or canceled_any or resume_send) catch |err| {
-            self.failConnection(err);
-            return err;
-        };
-
-        StreamFlow.submitPendingStreams(self) catch |err| {
-            self.failConnection(err);
-            return err;
-        };
-
-        _ = StreamFlow.processChangedStreams(self) catch |err| {
-            self.failConnection(err);
-            return err;
-        };
+        try self.driveConnectionOnce(now_ns, readable, writable or canceled_any or resume_send);
+        try StreamFlow.submitPendingStreams(self);
+        _ = try StreamFlow.processChangedStreams(self);
     }
 
     pub fn releaseRetainedStream(self: *Self, ctx: *StreamContext) void {
         StreamState.release(self, ctx);
-    }
-
-    fn failAllStreams(self: *Self, err: anyerror) void {
-        StreamState.failAll(self, err);
-    }
-
-    fn failConnection(self: *Self, err: anyerror) void {
-        self.closeConnection();
-        self.failAllStreams(err);
     }
 
     pub fn markStreamWritePending(self: *Self, ctx: *StreamContext) void {
@@ -315,11 +249,11 @@ pub const DoqClient = struct {
                 return;
             }
             try assoc.checkControl();
-            if (was_pending) try doq_io.flushPendingPackets(qconn);
+            if (was_pending) try quic_udp_channel.flushPendingPackets(qconn, qconn.conn.?);
         }
 
-        // QUIC 协议要求：在定时器到期时必须先调用 handle_expiry，否则重传/探测包无法正常触发。
-        // ngtcp2_conn_get_expiry 返回 UINT64_MAX 表示无活跃定时器。
+        // Process expiry before writing retransmissions or probes.
+        // UINT64_MAX means no active timer.
         const now_ts = ngtcp2.timestamp();
         const expiry_ts = ngtcp2.c.ngtcp2_conn_get_expiry2(qconn.conn.?);
         const expired = expiry_ts != std.math.maxInt(u64) and expiry_ts <= now_ts;
@@ -334,7 +268,7 @@ pub const DoqClient = struct {
         }
 
         if (writable or !readable or expired) {
-            try doq_io.flushPendingPackets(qconn);
+            try quic_udp_channel.flushPendingPackets(qconn, qconn.conn.?);
         }
         var recv_packets: usize = 0;
         while (qconn.io_turn.canReceive(recv_packets)) : (recv_packets += 1) {
@@ -363,16 +297,14 @@ pub const DoqClient = struct {
             if (!accepted) continue;
             self.last_used_ns = compat_time.monotonicNs();
 
-            try doq_io.flushPendingPackets(qconn);
+            try quic_udp_channel.flushPendingPackets(qconn, qconn.conn.?);
             try self.completeHandshakeIfReady(qconn);
             if (!qconn.handshake_complete and now_ns >= qconn.handshake_deadline_ns) {
                 return error.HandshakeTimeout;
             }
             _ = try StreamFlow.processChangedStreams(self);
 
-            // 中文说明：不能无限读空 socket。持续压测时，过度 drain 会把已完成响应
-            // 压在 owner 线程里，直到接收队列耗尽后才转发给 listener。这里保留小批量聚合，
-            // 但有完成结果后尽早让出，并用硬预算防止单个上游连接长期占用 owner loop。
+            // Bound reads so a busy socket cannot delay completed responses.
             if (self.readyCount() != 0 and recv_packets + 1 >= READY_YIELD_PACKET_BUDGET) {
                 qconn.io_turn.read_pending = true;
                 return;

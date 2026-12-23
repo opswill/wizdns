@@ -4,8 +4,6 @@ const std = @import("std");
 const fixtures = @import("../../support/scenario_fixtures.zig");
 
 test "support.scenario_fixtures: exports dns helpers and metrics parser" {
-    // 中文说明：该测试专门验证 support 层暴露的稳定公共 API，
-    // 避免只能靠 case 间接发现导出断裂。
     const packet = try fixtures.buildDnsQuery(std.testing.allocator, 0xCAFE, "exports.test", 1);
     defer std.testing.allocator.free(packet);
 

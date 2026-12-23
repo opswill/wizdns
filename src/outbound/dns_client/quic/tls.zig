@@ -28,26 +28,10 @@ pub fn initClientSslCtx(
 
     try tls_context.configureContextSecurity(allocator, ssl_ctx, tls_cfg);
 
-    if (tls_cfg.alpn_protocols) |protocols| {
-        if (protocols.len != 0) {
-            var alpn_buf = try std.ArrayList(u8).initCapacity(allocator, 32);
-            defer alpn_buf.deinit(allocator);
-            for (protocols) |proto| {
-                if (proto.len == 0) return error.InvalidALPNProtocol;
-                if (proto.len > 255) return error.ALPNProtocolTooLong;
-                try alpn_buf.append(allocator, @intCast(proto.len));
-                try alpn_buf.appendSlice(allocator, proto);
-            }
-            if (boringssl.SSL_CTX_set_alpn_protos(ssl_ctx, alpn_buf.items.ptr, alpn_buf.items.len) != 0) {
-                return error.SSLSetALPNFailed;
-            }
-            return ssl_ctx;
-        }
-    }
-
-    if (boringssl.SSL_CTX_set_alpn_protos(ssl_ctx, default_alpn_wire.ptr, default_alpn_wire.len) != 0) {
-        return error.SSLSetALPNFailed;
-    }
+    const protocols = tls_cfg.alpn_protocols orelse &.{};
+    const wire = if (protocols.len == 0) default_alpn_wire else try tls_context.encodeAlpn(allocator, protocols);
+    defer if (protocols.len != 0) allocator.free(wire);
+    if (boringssl.SSL_CTX_set_alpn_protos(ssl_ctx, wire.ptr, wire.len) != 0) return error.SSLSetALPNFailed;
     return ssl_ctx;
 }
 

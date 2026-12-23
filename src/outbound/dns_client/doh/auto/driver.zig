@@ -262,16 +262,10 @@ pub const DohAutoAsyncDriver = struct {
                 }
                 return;
             } else |err| {
-                // Attempt ALPN/protocol fallback before consuming failed negotiation responses
-                // so requests remain tracked and candidate_confirmed stays false.
-                if (!self.candidate_confirmed and doh_auto_candidates.isFallbackableError(err)) {
-                    if (try self.tryFallback(err, now_ns)) {
-                        for (out.items[start_len..]) |*resp| resp.body.deinit();
-                        out.items.len = start_len;
-                        // Poll readiness belongs to the discarded candidate's fd.
-                        candidate_ready = .{};
-                        continue;
-                    }
+                if (try self.tryFallback(err, now_ns, out, start_len)) {
+                    // Poll readiness belongs to the discarded candidate's fd.
+                    candidate_ready = .{};
+                    continue;
                 }
                 self.processCompletedResponses(start_len, out);
                 return err;
@@ -307,12 +301,19 @@ pub const DohAutoAsyncDriver = struct {
         try self.switchToCandidate(self.current_candidate_index, 0);
     }
 
-    fn tryFallback(self: *DohAutoAsyncDriver, err: anyerror, now_ns: u64) !bool {
+    fn tryFallback(
+        self: *DohAutoAsyncDriver,
+        err: anyerror,
+        now_ns: u64,
+        out: *std.ArrayList(async_driver.QueryResponse),
+        start_len: usize,
+    ) !bool {
         if (self.candidate_confirmed) return false;
-        if (!doh_auto_candidates.isFallbackableError(err)) return false;
-        // 自动候选切换只用于协议协商阶段；传输失败直接上报给 upstream policy。
-
         const next_idx = doh_auto_candidates.nextIndex(self.candidates, self.current_candidate_index, err) orelse return false;
+
+        // The lane publishes partial results even if activating the next candidate fails.
+        for (out.items[start_len..]) |*resp| resp.body.deinit();
+        out.items.len = start_len;
         try self.switchToCandidate(next_idx, now_ns);
         logger.info(SCOPE, "DoH 自动协议回退完成: upstream={s}:{d} protocol={s} from_error={s}", .{
             self.address, self.port, self.candidates[next_idx].protocol.toString(), @errorName(err),

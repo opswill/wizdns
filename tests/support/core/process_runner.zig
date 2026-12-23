@@ -5,7 +5,7 @@ const tmpdir = @import("tmpdir.zig");
 const trace = @import("../platform/process_trace.zig");
 const subprocess = @import("../platform/subprocess.zig");
 
-const socket = wizdns.platform.compat.socket;
+const ports = @import("port_reservation.zig");
 const dns_resolve = wizdns.platform.compat.dns_resolve;
 
 /// Resolves the selected WizDNS binary path before a subprocess changes working directory.
@@ -53,15 +53,7 @@ pub fn listenerPort(tmp: *tmpdir.Tmp, filename: []const u8, name: []const u8) !u
 }
 
 pub fn pickEphemeralTcpPort() !u16 {
-    const sockfd = try socket.socket(socket.AF.INET, socket.SOCK.STREAM, socket.IPPROTO.TCP);
-    defer socket.close(sockfd);
-
-    var bind_addr = dns_resolve.initIp4(.{ 127, 0, 0, 1 }, 0);
-    try socket.bind(sockfd, bind_addr.sockaddrConst(), bind_addr.getOsSockLen());
-
-    var got: dns_resolve.Address = .{ .storage = std.mem.zeroes(socket.sockaddr_storage), .len = @sizeOf(socket.sockaddr_storage) };
-    try socket.getsockname(sockfd, got.sockaddrMut(), &got.len);
-    return got.getPort();
+    return (try ports.releasedTcpAddress()).getPort();
 }
 
 fn spawnWizdnsWithCapturedStderr(cwd_dir: std.Io.Dir, cfg_name: []const u8, mode: ?trace.Mode) !std.process.Child {
@@ -178,6 +170,7 @@ pub fn waitForStartup(tmp: *tmpdir.Tmp, filename: []const u8) !void {
                                 "[listener.manager] [ERROR] 监听器启动超时:",
                                 "[listener.manager] [ERROR] 监听器运行失败:",
                                 "[listener.metrics_http] [ERROR] Metrics HTTP 管理端口启动失败:",
+                                "[listener.metrics_http] [ERROR] Metrics HTTP 管理端口运行失败:",
                                 "[app.server] [ERROR] Metrics HTTP 管理端口启动失败:",
                             }) |failure| {
                                 if (std.mem.startsWith(u8, record, failure)) return error.ListenerStartupFailed;

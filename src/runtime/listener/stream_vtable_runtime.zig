@@ -7,18 +7,6 @@ const stream_poller = @import("stream_poller.zig");
 
 const compat_poll = platform.compat.poll;
 
-fn hasInterest(interest: stream_connection.PollInterest) bool {
-    return interest.hasAny();
-}
-
-fn isTrackedVTableConnectionPtr(poller: anytype, conn_ptr: *const anyopaque) bool {
-    return stream_poller.hasLiveConnPointer(poller, conn_ptr);
-}
-
-fn isTrackedVTableConnection(poller: anytype, conn: anytype) bool {
-    return isTrackedVTableConnectionPtr(poller, @ptrCast(conn));
-}
-
 pub fn appendVTableConnection(
     comptime ConnectionType: type,
     poller: anytype,
@@ -31,7 +19,7 @@ pub fn appendVTableConnection(
         poller,
         conn,
         state.socket_fd,
-        !state.closed and hasInterest(state.interest),
+        !state.closed and state.interest.hasAny(),
         state.interest.toPollEvents(),
     );
     errdefer {
@@ -53,7 +41,7 @@ pub fn refreshVTablePollRegistration(
         poller,
         conn,
         state.socket_fd,
-        !state.closed and hasInterest(state.interest),
+        !state.closed and state.interest.hasAny(),
         state.interest.toPollEvents(),
     );
     try trackVTableDeadlineHint(poller, conn, state);
@@ -73,9 +61,7 @@ pub fn finalizeVTableConnection(
 
     removeVTableDeadlineHint(poller, conn);
 
-    // 连接可能在 drive_readable/drive_writable 内部直接进入 closed 状态。
-    // 这条路径不会先经过 closeVTableConnection，因此 finalize 时必须主动摘掉 poll 槽位，
-    // 否则下一轮 poll 会对已销毁对象继续回调 current_state，触发悬空指针崩溃。
+    // A drive callback may destroy the connection without going through the close callback.
     stream_poller.removePollSlot(poller, conn);
     stream_poller.removeActiveConnection(poller, conn);
     if (@hasField(@TypeOf(poller.*), "closing_wait")) {
@@ -208,9 +194,9 @@ pub fn handleVTablePollEvent(
             closeVTableConnection(ConnectionType, poller, scope, protocol_label, vtable, ctx, conn, drive_error_reason_fn(err), @errorName(err));
             return;
         };
-        if (!isTrackedVTableConnection(poller, conn)) return;
+        if (!stream_poller.hasLiveConnPointer(poller, conn)) return;
         finalizeVTableConnection(ConnectionType, poller, vtable, ctx, conn);
-        if (!isTrackedVTableConnection(poller, conn)) return;
+        if (!stream_poller.hasLiveConnPointer(poller, conn)) return;
         state = vtable.current_state(ctx, @ptrCast(conn));
         if (state.closed) return;
         driven = true;
@@ -221,9 +207,9 @@ pub fn handleVTablePollEvent(
             closeVTableConnection(ConnectionType, poller, scope, protocol_label, vtable, ctx, conn, drive_error_reason_fn(err), @errorName(err));
             return;
         };
-        if (!isTrackedVTableConnection(poller, conn)) return;
+        if (!stream_poller.hasLiveConnPointer(poller, conn)) return;
         finalizeVTableConnection(ConnectionType, poller, vtable, ctx, conn);
-        if (!isTrackedVTableConnection(poller, conn)) return;
+        if (!stream_poller.hasLiveConnPointer(poller, conn)) return;
         state = vtable.current_state(ctx, @ptrCast(conn));
         if (state.closed) return;
         driven = true;

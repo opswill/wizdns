@@ -22,19 +22,12 @@ pub fn Handler(comptime Ctx: type) type {
             const conn = try allocator.create(Ctx.Conn);
             errdefer allocator.destroy(conn);
 
-            const tls_session = try Ctx.TLSSession.init(tls_ctx, sock, null);
-            errdefer {
-                var tmp = tls_session;
-                tmp.deinit();
-            }
-
             conn.* = .{
-                .io = poller.io,
                 .allocator = allocator,
                 .poller = poller,
                 .dispatcher = dispatcher,
                 .listener_name = listener_name,
-                .tls_session = tls_session,
+                .tls_session = try Ctx.TLSSession.init(tls_ctx, sock, null),
                 .peer_addr = peer_addr,
                 .deadline_ns = runtime_common.deadline.afterMs(stream_io.LISTENER_HANDSHAKE_TIMEOUT_MS),
             };

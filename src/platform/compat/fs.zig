@@ -1,4 +1,4 @@
-// src/platform/compat/fs.zig - Cross-platform filesystem helpers.
+// Bounded file reads and cross-platform filesystem operations.
 
 const std = @import("std");
 
@@ -27,40 +27,25 @@ pub fn readOpenFileAlloc(io: std.Io, allocator: std.mem.Allocator, file: File, m
     if (known_length) |length| if (length > max_bytes) return error.FileTooBig;
 
     const known_capacity: usize = if (known_length) |length| @intCast(length) else 0;
-    var cap = @min(max_bytes, @max(@as(usize, 4096), known_capacity));
-    if (cap == 0) {
-        var extra: [1]u8 = undefined;
-        const extra_n = try readStreamingChunk(file, io, &extra);
-        if (extra_n != 0) return error.FileTooBig;
-        return try allocator.alloc(u8, 0);
-    }
-
-    var buf = try allocator.alloc(u8, cap);
+    const initial = @min(max_bytes, @max(@as(usize, 4096), known_capacity));
+    var buf = try allocator.alloc(u8, initial);
     errdefer allocator.free(buf);
 
     var used: usize = 0;
     while (true) {
-        if (used == cap) {
-            var extra: [1]u8 = undefined;
-            const extra_n = try readStreamingChunk(file, io, &extra);
-            if (extra_n == 0) break;
-            if (cap >= max_bytes) return error.FileTooBig;
+        used += try readStreamingChunk(file, io, buf[used..]);
+        if (used < buf.len) return allocator.realloc(buf, used);
 
-            const grown = if (cap > max_bytes / 2) max_bytes else cap * 2;
-            buf = try allocator.realloc(buf, grown);
-            cap = grown;
-            buf[used] = extra[0];
-            used += 1;
-            continue;
-        }
+        // Probe EOF before growing or rejecting a file exactly at the limit.
+        var extra: [1]u8 = undefined;
+        if (try readStreamingChunk(file, io, &extra) == 0) break;
+        if (used == max_bytes) return error.FileTooBig;
 
-        const n = try readStreamingChunk(file, io, buf[used..cap]);
-        const reached_end = n < cap - used;
-        used += n;
-        if (reached_end) break;
+        const grown = if (used > max_bytes / 2) max_bytes else used * 2;
+        buf = try allocator.realloc(buf, grown);
+        buf[used] = extra[0];
+        used += 1;
     }
-
-    if (used != cap) buf = try allocator.realloc(buf, used);
     return buf;
 }
 
@@ -71,33 +56,28 @@ pub fn readFileAlloc(io: std.Io, allocator: std.mem.Allocator, path: []const u8,
     return readOpenFileAlloc(io, allocator, file, max_bytes);
 }
 
-/// 确保目录路径存在。
 pub fn createDirPath(io: std.Io, sub_path: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io, sub_path);
 }
 
-/// 创建文件（可用于日志等）。
 pub fn createFile(io: std.Io, sub_path: []const u8, flags: std.Io.Dir.CreateFileOptions) !File {
     return std.Io.Dir.cwd().createFile(io, sub_path, flags);
 }
 
-/// 打开文件。
 pub fn openFile(io: std.Io, sub_path: []const u8, flags: std.Io.Dir.OpenFileOptions) !File {
     return std.Io.Dir.cwd().openFile(io, sub_path, flags);
 }
 
-/// 删除文件。
 pub fn deleteFile(io: std.Io, sub_path: []const u8) !void {
     try std.Io.Dir.cwd().deleteFile(io, sub_path);
 }
 
-/// 原子重命名（同一目录内）。
+/// Atomic within the same directory.
 pub fn renameFile(io: std.Io, old_path: []const u8, new_path: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     try cwd.rename(old_path, cwd, new_path, io);
 }
 
-/// 返回目录中匹配前后缀的普通文件完整路径；调用方释放每个路径及外层 slice。
 pub fn listFilePathsMatchingAlloc(
     io: std.Io,
     allocator: std.mem.Allocator,

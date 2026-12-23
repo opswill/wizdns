@@ -1,5 +1,4 @@
-// upstream/resolver/resolver.zig
-// Protocol-aware DNS resolver supporting multiple transport protocols
+// Resolves DNS queries through protocol-specific transport lanes.
 
 const std = @import("std");
 const compat_atomic = @import("../../platform/mod.zig").compat.atomic;
@@ -29,7 +28,6 @@ const resolver_snapshot = @import("snapshot.zig");
 const SCOPE = "upstream.resolver";
 const DURATION_BUCKET_COUNT: usize = resolver_metrics.DURATION_BUCKET_COUNT;
 const RCODE_BUCKET_COUNT: usize = resolver_metrics.RCODE_BUCKET_COUNT;
-const initAtomicArray = resolver_metrics.initAtomicArray;
 const observeDurationHistogram = @import("../../observability/metrics_atomic.zig").observeDurationHistogram;
 const rcodeBucketIndex = resolver_metrics.rcodeBucketIndex;
 const updateEwmaLatency = resolver_metrics.updateEwmaLatency;
@@ -58,12 +56,7 @@ pub const Plan = struct {
 
 var async_token_counter: compat_atomic.Value(async_driver.QueryToken) = compat_atomic.Value(async_driver.QueryToken).init(1);
 
-/// ProtocolResolver only owns protocol-agnostic coordination:
-/// - budget / circuit / metrics / timeout
-/// - owner lane selection for protocol drivers
-/// - lifecycle glue between dispatcher/upstream_async and protocol drivers
-///
-/// It does not directly drive runtime transport fds anymore.
+/// Coordinates admission, circuit state and metrics. Lane owners drive transport I/O.
 pub const ProtocolResolver = struct {
     name: []const u8,
     allocator: std.mem.Allocator,
@@ -117,14 +110,14 @@ pub const ProtocolResolver = struct {
     display_protocol_type: dns_transport.Protocol = .udp,
     timeout_ms: u32 = init_config.DEFAULT_REQUEST_TIMEOUT_MS,
     requests_total: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    responses_by_rcode: [RCODE_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(RCODE_BUCKET_COUNT),
-    request_duration_counts: [DURATION_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(DURATION_BUCKET_COUNT),
+    responses_by_rcode: [RCODE_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
+    request_duration_counts: [DURATION_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
     request_duration_sum_ns: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
     request_duration_count: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    lane_queue_wait_counts: [DURATION_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(DURATION_BUCKET_COUNT),
+    lane_queue_wait_counts: [DURATION_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
     lane_queue_wait_sum_ns: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
     lane_queue_wait_count: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    lane_completion_latency_counts: [DURATION_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(DURATION_BUCKET_COUNT),
+    lane_completion_latency_counts: [DURATION_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
     lane_completion_latency_sum_ns: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
     lane_completion_latency_count: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
     success_total: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
@@ -147,12 +140,10 @@ pub const ProtocolResolver = struct {
         plan: Plan,
     ) !ProtocolResolver {
         const derived = plan.config;
-        const protocol_type = derived.protocol_type;
         const display_protocol_type = derived.display_protocol_type;
 
         const query_limit = plan.capacity;
-        var proto_config = try protocol_config_owner.clone(allocator, derived.protocol_config);
-        errdefer protocol_config_owner.free(allocator, &proto_config);
+        const proto_config = try protocol_config_owner.clone(allocator, derived.protocol_config);
 
         logger.info(
             SCOPE,
@@ -177,7 +168,7 @@ pub const ProtocolResolver = struct {
             .configured_driver_count = plan.drivers,
             .fallback_h1_drivers = plan.fallback_h1_drivers,
             .workers = plan.workers,
-            .protocol_type = protocol_type,
+            .protocol_type = derived.protocol_type,
             .display_protocol_type = display_protocol_type,
             .timeout_ms = proto_config.timeout_ms,
         };
@@ -384,10 +375,7 @@ pub const ProtocolResolver = struct {
                 resp,
                 self.response_expectation,
             ) catch |err| {
-                const local_failure = resp.failure_origin == .local or err == error.Interrupted or switch (classifyTransportFailure(err)) {
-                    .allocator_out_of_memory, .fd_quota_exceeded, .system_fd_quota_exceeded, .socket_buffer_exhausted => true,
-                    else => false,
-                };
+                const local_failure = resp.failure_origin == .local or err == error.Interrupted or resolver_metrics.isLocalResourceError(err);
                 if (!local_failure and err != error.Canceled and err != error.Stopping and err != error.Interrupted) {
                     self.lane.completion_batch.completion_latency.observe(completion_latency_ns);
                 }

@@ -35,6 +35,13 @@ pub fn Handlers(comptime Connection: type) type {
             return 0;
         }
 
+        fn cancelOrRemoveStream(self: *Connection, stream_id: i64) void {
+            const st = self.streams.get(stream_id) orelse return;
+            if (!st.processing) return self.removeStream(stream_id);
+            st.operation.cancel();
+            st.close_pending = true;
+        }
+
         pub fn streamCloseCallback(
             conn: ?*ngtcp2.Connection,
             flags: u32,
@@ -49,14 +56,7 @@ pub fn Handlers(comptime Connection: type) type {
             _ = stream_user_data;
 
             const self = callback_guards.connectionFromUserData(SCOPE, "doq", Connection, user_data, "streamCloseCallback") orelse return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
-            if (self.streams.get(stream_id)) |st| {
-                if (st.processing) {
-                    st.operation.cancel();
-                    st.close_pending = true;
-                } else {
-                    self.removeStream(stream_id);
-                }
-            }
+            cancelOrRemoveStream(self, stream_id);
 
             if ((@as(u64, @bitCast(stream_id)) & 0x3) == 0) {
                 _ = ngtcp2.c.ngtcp2_conn_extend_max_streams_bidi(self.conn, 1);
@@ -132,14 +132,7 @@ pub fn Handlers(comptime Connection: type) type {
                 logger.warn(SCOPE, "关闭 RESET stream 写侧失败: protocol=doq stream_id={d} error={s}", .{ stream_id, @errorName(err) });
                 return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
             };
-            if (self.streams.get(stream_id)) |st| {
-                if (st.processing) {
-                    st.operation.cancel();
-                    st.close_pending = true;
-                } else {
-                    self.removeStream(stream_id);
-                }
-            }
+            cancelOrRemoveStream(self, stream_id);
             self.requestFlush();
             return 0;
         }
@@ -158,14 +151,7 @@ pub fn Handlers(comptime Connection: type) type {
             const self = callback_guards.connectionFromUserData(SCOPE, "doq", Connection, user_data, "quicRecvStopSendingCallback") orelse return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
             const rv = ngtcp2.conn_shutdown_stream_write(self.conn, 0, stream_id, app_error_code);
             if (rv == 0 or rv == ngtcp2.c.NGTCP2_ERR_STREAM_NOT_FOUND) {
-                if (self.streams.get(stream_id)) |st| {
-                    if (st.processing) {
-                        st.operation.cancel();
-                        st.close_pending = true;
-                    } else {
-                        self.removeStream(stream_id);
-                    }
-                }
+                cancelOrRemoveStream(self, stream_id);
                 self.requestFlush();
                 return 0;
             }

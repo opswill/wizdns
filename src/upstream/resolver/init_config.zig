@@ -32,19 +32,16 @@ pub fn derive(
         return error.UnsupportedProtocol;
     };
     const is_doh = resolved_protocol_type == .doh;
-    const preferred_doh_selection = if (is_doh)
-        (protocols.selectDohUpstream(requested_alpn) orelse {
+    const protocol_type = if (is_doh) blk: {
+        const selection = protocols.selectDohUpstream(requested_alpn) orelse {
             logger.err(SCOPE, "DoH 上游缺少可用 ALPN: protocol={s}", .{protocol_str});
             return error.UnsupportedProtocol;
-        })
-    else
-        null;
-    const protocol_type = if (preferred_doh_selection) |selection| selection.protocol else resolved_protocol_type;
-    const driver_protocol_type: dns_transport.Protocol = if (is_doh) .doh else resolved_protocol_type;
-    const display_protocol_type: dns_transport.Protocol = if (is_doh) .doh else resolved_protocol_type;
+        };
+        break :blk selection.protocol;
+    } else resolved_protocol_type;
 
     var proto_tls_config: ?tls_context.TLSConfig = null;
-    if (driver_protocol_type.requiresTLS()) {
+    if (resolved_protocol_type.requiresTLS()) {
         if (tls_config) |tls| {
             var min_version = tls_context.TLSVersion.tls_1_2;
             if (tls.min_version) |min_ver_str| {
@@ -81,9 +78,9 @@ pub fn derive(
 
     var derived: DerivedConfig = .{
         .protocol_type = protocol_type,
-        .display_protocol_type = display_protocol_type,
+        .display_protocol_type = resolved_protocol_type,
         .protocol_config = .{
-            .protocol = driver_protocol_type,
+            .protocol = resolved_protocol_type,
             .address = address,
             .port = port,
             .tls_config = proto_tls_config,

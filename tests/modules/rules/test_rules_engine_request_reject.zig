@@ -8,7 +8,6 @@ const types = @import("wizdns").config.types;
 test "rules.engine: request match -> reject NXDOMAIN" {
     const allocator = std.testing.allocator;
 
-    // 构造一个永远为真的 match：and([]) => true
     const match = types.RequestMatch{ .@"and" = &.{} };
 
     const actions = &[_]types.Action{

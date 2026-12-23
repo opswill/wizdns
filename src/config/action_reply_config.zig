@@ -203,7 +203,7 @@ fn parseReplyRecord(val: std.json.Value, allocator: std.mem.Allocator, path: []c
             common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "name", .{}), "必须是字符串", .{});
             return error.InvalidReplyRecordNameType;
         }
-        break :blk try normalizeAbsoluteDomain(allocator, name_val.string);
+        break :blk try dns_name.normalizeAbsoluteAlloc(allocator, name_val.string);
     } else try allocator.dupe(u8, "");
     errdefer allocator.free(name_norm);
 
@@ -216,7 +216,7 @@ fn parseReplyRecord(val: std.json.Value, allocator: std.mem.Allocator, path: []c
         common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "type", .{}), "必须是字符串", .{});
         return error.InvalidReplyRecordRtypeType;
     }
-    const rtype = parseReplyRecordType(type_val.string) orelse {
+    const rtype = ZoneRecordType.fromString(type_val.string) orelse {
         var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
         common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "type", .{}), "不支持的 RR 类型（当前仅支持 A/AAAA/CNAME/NS/PTR/TXT/MX/SOA/SRV）", .{});
         return error.UnsupportedReplyRecordType;
@@ -319,7 +319,7 @@ fn parseDomainRdata(data_val: std.json.Value, allocator: std.mem.Allocator, path
         common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "data", .{}), label ++ " 记录 data 必须是字符串域名", .{});
         return error.InvalidReplyRecordDataType;
     }
-    const target = try normalizeAbsoluteDomain(allocator, data_val.string);
+    const target = try dns_name.normalizeAbsoluteAlloc(allocator, data_val.string);
     if (std.mem.eql(u8, label, "CNAME")) return .{ .CNAME = target };
     if (std.mem.eql(u8, label, "NS")) return .{ .NS = target };
     return .{ .PTR = target };
@@ -350,7 +350,7 @@ fn parseMxRdata(data_val: std.json.Value, allocator: std.mem.Allocator, path: []
         common.reportLoadError(SCOPE, path, "MX 记录 priority 必须在 u16 范围内", .{});
         return error.InvalidReplyRecordDataValue;
     }
-    const exchange = try normalizeAbsoluteDomain(allocator, ex_val.string);
+    const exchange = try dns_name.normalizeAbsoluteAlloc(allocator, ex_val.string);
     return .{ .MX = .{ .priority = @intCast(pri_i), .exchange = exchange } };
 }
 
@@ -375,19 +375,19 @@ fn parseSoaRdata(data_val: std.json.Value, allocator: std.mem.Allocator, path: [
         return error.InvalidReplyRecordDataType;
     }
 
-    const mname = try normalizeAbsoluteDomain(allocator, mname_val.string);
+    const mname = try dns_name.normalizeAbsoluteAlloc(allocator, mname_val.string);
     errdefer allocator.free(mname);
-    const rname = try normalizeAbsoluteDomain(allocator, rname_val.string);
+    const rname = try dns_name.normalizeAbsoluteAlloc(allocator, rname_val.string);
     errdefer allocator.free(rname);
 
     return .{ .SOA = .{
         .mname = mname,
         .rname = rname,
-        .serial = try parseU32Field(data_val.object, path, "serial"),
-        .refresh = try parseU32Field(data_val.object, path, "refresh"),
-        .retry = try parseU32Field(data_val.object, path, "retry"),
-        .expire = try parseU32Field(data_val.object, path, "expire"),
-        .minimum = try parseU32Field(data_val.object, path, "minimum"),
+        .serial = try parseUnsignedField(u32, data_val.object, path, "serial"),
+        .refresh = try parseUnsignedField(u32, data_val.object, path, "refresh"),
+        .retry = try parseUnsignedField(u32, data_val.object, path, "retry"),
+        .expire = try parseUnsignedField(u32, data_val.object, path, "expire"),
+        .minimum = try parseUnsignedField(u32, data_val.object, path, "minimum"),
     } };
 }
 
@@ -408,10 +408,10 @@ fn parseSrvRdata(data_val: std.json.Value, allocator: std.mem.Allocator, path: [
         return error.InvalidReplyRecordDataType;
     }
 
-    const priority = try parseU16Field(data_val.object, path, "priority");
-    const weight = try parseU16Field(data_val.object, path, "weight");
-    const port = try parseU16Field(data_val.object, path, "port");
-    const target = try normalizeAbsoluteDomain(allocator, target_val.string);
+    const priority = try parseUnsignedField(u16, data_val.object, path, "priority");
+    const weight = try parseUnsignedField(u16, data_val.object, path, "weight");
+    const port = try parseUnsignedField(u16, data_val.object, path, "port");
+    const target = try dns_name.normalizeAbsoluteAlloc(allocator, target_val.string);
     return .{ .SRV = .{
         .priority = priority,
         .weight = weight,
@@ -420,7 +420,7 @@ fn parseSrvRdata(data_val: std.json.Value, allocator: std.mem.Allocator, path: [
     } };
 }
 
-fn parseU32Field(obj: std.json.ObjectMap, path: []const u8, field: []const u8) !u32 {
+fn parseUnsignedField(comptime T: type, obj: std.json.ObjectMap, path: []const u8, field: []const u8) !T {
     const value = obj.get(field) orelse {
         common.reportLoadError(SCOPE, path, "记录 data 缺少字段 {s}", .{field});
         return error.InvalidReplyRecordDataValue;
@@ -429,33 +429,9 @@ fn parseU32Field(obj: std.json.ObjectMap, path: []const u8, field: []const u8) !
         common.reportLoadError(SCOPE, path, "记录 data.{s} 必须是整数", .{field});
         return error.InvalidReplyRecordDataType;
     }
-    if (value.integer < 0 or value.integer > std.math.maxInt(u32)) {
-        common.reportLoadError(SCOPE, path, "记录 data.{s} 超出 u32 范围", .{field});
+    if (value.integer < 0 or value.integer > std.math.maxInt(T)) {
+        common.reportLoadError(SCOPE, path, "记录 data.{s} 超出 {s} 范围", .{ field, @typeName(T) });
         return error.InvalidReplyRecordDataValue;
     }
     return @intCast(value.integer);
-}
-
-fn parseU16Field(obj: std.json.ObjectMap, path: []const u8, field: []const u8) !u16 {
-    const value = obj.get(field) orelse {
-        common.reportLoadError(SCOPE, path, "记录 data 缺少字段 {s}", .{field});
-        return error.InvalidReplyRecordDataValue;
-    };
-    if (value != .integer) {
-        common.reportLoadError(SCOPE, path, "记录 data.{s} 必须是整数", .{field});
-        return error.InvalidReplyRecordDataType;
-    }
-    if (value.integer < 0 or value.integer > std.math.maxInt(u16)) {
-        common.reportLoadError(SCOPE, path, "记录 data.{s} 超出 u16 范围", .{field});
-        return error.InvalidReplyRecordDataValue;
-    }
-    return @intCast(value.integer);
-}
-
-fn parseReplyRecordType(str: []const u8) ?ZoneRecordType {
-    return ZoneRecordType.fromString(str);
-}
-
-fn normalizeAbsoluteDomain(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
-    return dns_name.normalizeAbsoluteAlloc(allocator, name);
 }

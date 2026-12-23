@@ -16,9 +16,13 @@ pub const Capacity = struct {
 };
 
 pub fn tryAcquireCount(counter: *std.atomic.Value(usize), limit: usize) bool {
+    return tryAcquirePrevious(counter, limit) != null;
+}
+
+pub fn tryAcquirePrevious(counter: *std.atomic.Value(usize), limit: usize) ?usize {
     var current = counter.load(.acquire);
     while (current < limit) {
-        current = counter.cmpxchgWeak(current, current + 1, .acq_rel, .acquire) orelse return true;
+        current = counter.cmpxchgWeak(current, current + 1, .acq_rel, .acquire) orelse return current;
     }
-    return false;
+    return null;
 }

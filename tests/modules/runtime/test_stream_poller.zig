@@ -129,8 +129,7 @@ test "runtime.stream_poller: zero-interest registration keeps existing slot" {
 
     try std.testing.expectEqual(@as(i16, @intCast(compat_poll.POLL.IN)), poller.event_backend.interest);
 
-    // 中文说明：interest=none 仅表示当前阶段不关心读写事件，
-    // 不应把连接 slot 从 poller 内部结构里摘掉。
+    // Empty interest must preserve the poller slot.
     try stream_poller.updatePollRegistration(&poller, &conn, @as(compat_socket.socket_t, 41), false, 0);
     try std.testing.expectEqual(@as(?usize, 0), conn.slot_index);
     try std.testing.expect(poller.event_backend.connection(FakeConn, conn.slot_index.?) == &conn);

@@ -147,17 +147,12 @@ pub fn drainReadableSocketWithPool(
             if (err == error.Interrupted or err == error.MessageTooLarge or err == error.ConnectionReset) continue;
             return false;
         };
-        if (count == 0) {
-            for (packets[0..batch_len]) |packet| {
-                if (packet) |pkt| pool.releaseLocal(pkt);
-            }
-            return false;
-        }
-        remaining -= @max(count, 1);
-
         for (packets[count..batch_len]) |packet| {
             if (packet) |pkt| pool.releaseLocal(pkt);
         }
+
+        if (count == 0) return false;
+        remaining -= count;
 
         for (items[0..count], 0..) |item, i| {
             if (item.len == 0 or item.truncated) {

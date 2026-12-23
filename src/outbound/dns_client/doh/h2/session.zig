@@ -28,8 +28,6 @@ pub fn Handler(comptime Client: type, comptime Callbacks: type) type {
                 nghttp2.nghttp2_session_del(sess);
                 client.session = null;
             }
-            var next = client.active_streams.head;
-            while (next) |ctx| : (next = ctx.active_link.next) client.objects.unbindObject(client, ctx.stream_id);
             if (client.callbacks) |cbs| {
                 nghttp2.nghttp2_session_callbacks_del(cbs);
                 client.callbacks = null;
@@ -46,6 +44,8 @@ pub fn Handler(comptime Client: type, comptime Callbacks: type) type {
                 socket_retirement.close(client.config.socket_retirement, fd);
                 client.socket_fd = null;
             }
+            client.io_continuation = false;
+            client.io_turn_remaining = 0;
             client.callback_error = null;
             client.phase = .idle;
             client.connected = false;

@@ -9,6 +9,10 @@ const runtime_threading = @import("../../runtime/threading.zig");
 const stream_acceptor = @import("../../runtime/listener/stream_acceptor.zig");
 const stream_poller = @import("../../runtime/listener/stream_poller.zig");
 
+const stream_runtime = @import("../../runtime/listener/stream_runtime.zig");
+const stream_vtable = @import("../../runtime/listener/stream_vtable_runtime.zig");
+const stream_connection = @import("../../runtime/listener/stream_connection.zig");
+const stream_stats = @import("../../runtime/listener/stream_stats.zig");
 const StreamOwner = @import("../../runtime/listener/stream_owner.zig").Owner;
 
 pub fn Poller(comptime Ctx: type) type {
@@ -16,9 +20,8 @@ pub fn Poller(comptime Ctx: type) type {
         const Self = @This();
         pub const IncomingStorage = Ctx.InQueue.Storage;
         pub const ResultStorage = Ctx.ResQueue.Storage;
-        const TlsCtx = if (Ctx.has_tls_ctx) *Ctx.TLSContext else void;
+        pub const TlsCtx = if (Ctx.has_tls_ctx) *Ctx.TLSContext else void;
 
-        io: std.Io,
         allocator: std.mem.Allocator,
         runtime: *Ctx.StreamRuntime,
         connections_index: ConnectionIndex,
@@ -35,7 +38,7 @@ pub fn Poller(comptime Ctx: type) type {
         all_conns: @import("../../runtime/intrusive_list.zig").List(Ctx.Conn, "all_link") = .{},
         stats: Ctx.Stats = .{},
         thread: ?std.Thread = null,
-        stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        stopping: std.atomic.Value(bool) = .init(false),
         stop_closed_once: bool = false,
 
         pub fn init(
@@ -70,7 +73,6 @@ pub fn Poller(comptime Ctx: type) type {
             try result_drain.ensureTotalCapacityPrecise(allocator, compat.events.MAX_BATCH_EVENTS);
 
             self.* = .{
-                .io = std.Options.debug_io,
                 .allocator = allocator,
                 .runtime = runtime,
                 .connections_index = ConnectionIndex.initShared(runtime.connection_storage),
@@ -89,12 +91,58 @@ pub fn Poller(comptime Ctx: type) type {
         }
 
         pub fn start(self: *Self) !void {
-            self.thread = try runtime_threading.spawn(Ctx.runMain, .{self});
+            self.thread = try runtime_threading.spawn(runMain, .{self});
         }
 
         pub fn stop(self: *Self) void {
             self.results.requestStop(&self.event_backend.loop) catch compat.process.terminateFailure();
-            stream_poller.stopPoller(self, Ctx.drainIncomingQueue);
+            stream_poller.stopPoller(self, stream_acceptor.drainAcceptedQueue);
+        }
+
+        fn runMain(self: *Self) void {
+            stream_runtime.runSharedPollerLoop(self, Ctx.scope, Ctx.protocol, processQueues, closeOnStop, drained, timeout, handleEvents, finish) catch compat.process.terminateFailure();
+        }
+
+        fn processQueues(self: *Self) void {
+            stream_acceptor.processIncomingAccepted(self, &self.incoming, &self.incoming_drain, Ctx.initIncoming, Ctx.appendIncoming, stream_connection.destroy);
+            Ctx.QueryFlow.processReadyResults(self);
+            stream_vtable.expireVTableDeadlines(Ctx.Conn, self, Ctx.scope, Ctx.protocol, Ctx.vtable, self, compat.time.monotonicNs(), timeoutReason, Ctx.timeoutLabel);
+        }
+
+        fn timeoutReason(_: *Ctx.Conn) stream_connection.StreamCloseReason {
+            return .timeout;
+        }
+
+        fn closeOnStop(self: *Self) void {
+            if (!stream_acceptor.beginShutdown(self)) return;
+            self.results.requestStop(&self.event_backend.loop) catch compat.process.terminateFailure();
+            self.closeAll();
+        }
+
+        fn closeAll(self: *Self) void {
+            stream_vtable.closeAllOpenVTableConnections(Ctx.Conn, self, Ctx.scope, Ctx.protocol, Ctx.vtable, self, .stopping, "listener stopping");
+        }
+
+        fn drained(self: *Self) bool {
+            return self.stopping.load(.seq_cst) and self.all_conns.len == 0 and self.incoming.len() == 0 and self.results.state().live == 0;
+        }
+
+        fn timeout(self: *Self, _: u64) i32 {
+            return if (self.incoming.len() != 0 or self.results.hasPending()) 0 else -1;
+        }
+
+        fn handleEvents(self: *Self) void {
+            stream_vtable.handleAllVTablePollEvents(Ctx.Conn, self, Ctx.scope, Ctx.protocol, Ctx.vtable, self, driveErrorReason);
+        }
+
+        fn driveErrorReason(err: anyerror) stream_connection.StreamCloseReason {
+            return if (err == error.EndOfStream) .peer_eof else .internal_error;
+        }
+
+        fn finish(self: *Self) void {
+            self.closeAll();
+            Ctx.QueryFlow.processReadyResults(self);
+            stream_stats.logStreamPollerStats(Ctx.scope, Ctx.protocol, self.poller_id, &self.stats);
         }
 
         pub fn submitIncoming(self: *Self, job: stream_acceptor.AcceptedConnectionJob) !void {

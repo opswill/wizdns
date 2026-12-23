@@ -22,7 +22,6 @@ fn testWritesFileAndFlushes() !void {
 
     const test_logger = try logger_mod.Logger.init(io, std.heap.page_allocator, .debug, log_path, null);
 
-    // 多线程写入一些日志（覆盖 WithId 与普通日志）
     const ThreadArgs = struct {
         idx: usize,
         logger: *logger_mod.Logger,

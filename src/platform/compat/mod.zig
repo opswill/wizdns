@@ -1,4 +1,4 @@
-// src/platform/compat/mod.zig - 跨平台兼容层模块导出入口
+// Cross-platform system interfaces.
 
 pub const atomic = @import("atomic.zig");
 pub const time = @import("timekit.zig");

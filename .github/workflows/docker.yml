@@ -81,18 +81,14 @@ jobs:
         id: tags
         env:
           REQUEST_LATEST: ${{ inputs.latest }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           tags="$image:$RELEASE_TAG,$image:${RELEASE_TAG#v}"
           if [[ "$REQUEST_LATEST" == true && "$RELEASE_TAG" != *-* ]]; then
-            if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
-              published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"))')
-              newest=$(printf '%s\n%s\n' "$published" "$RELEASE_TAG" | LC_ALL=C sort -V | tail -n 1)
-              if [[ "$newest" == "$RELEASE_TAG" ]]; then tags+=",$image:latest"; fi
-            else
-              tags+=",$image:latest"
-            fi
+            # A newer release may have been published while this job was queued.
+            published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"))')
+            newest=$(printf '%s\n%s\n' "$published" "$RELEASE_TAG" | LC_ALL=C sort -V | tail -n 1)
+            if [[ "$newest" == "$RELEASE_TAG" ]]; then tags+=",$image:latest"; fi
           fi
           printf 'value=%s\n' "$tags" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v4

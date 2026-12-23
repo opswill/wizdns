@@ -1,4 +1,4 @@
-// Rules rule engine continue marks tests.
+// Rule continuation, packet ownership and action metrics.
 
 const std = @import("std");
 const ti = @import("wizdns").internals;
@@ -49,6 +49,15 @@ fn appendOptRecord(packet_bytes: []const u8, allocator: std.mem.Allocator, rdata
     return result;
 }
 
+fn expectLastEcs(allocator: std.mem.Allocator, modified: ?[]u8) !void {
+    const bytes = modified orelse return error.MissingModifiedPacket;
+    const opt = (try edns.parseEdnsFromPacket(bytes, allocator)) orelse return error.MissingEdns;
+    defer opt.deinitView(allocator);
+    const ecs = edns.findEdnsOption(&opt, .CLIENT_SUBNET) orelse return error.MissingEcs;
+    const address = try edns.EcsOption.parse(ecs.data);
+    try std.testing.expectEqualSlices(u8, &.{ 5, 6, 7 }, address.address);
+}
+
 fn evaluateResponseAndDeinit(
     allocator: std.mem.Allocator,
     engine: *const RuleEngine,
@@ -56,7 +65,8 @@ fn evaluateResponseAndDeinit(
     header: dns.DnsHeader,
 ) !void {
     const result = try engine.evaluateResponse(response, header, null, null, 0, allocator);
-    defer if (result.modified_packet) |packet_bytes| allocator.free(packet_bytes);
+    defer result.deinit(allocator);
+    try expectLastEcs(allocator, result.modified_packet);
     if (result.action != null) return error.TestUnexpectedResult;
 }
 
@@ -69,7 +79,8 @@ fn evaluateRequestAndDeinit(allocator: std.mem.Allocator, engine: *RuleEngine, q
         .request_packet = query,
     };
     const result = try engine.evaluateRequest(&context);
-    defer if (result.modified_packet) |packet_bytes| allocator.free(packet_bytes);
+    defer result.deinit(allocator);
+    try expectLastEcs(allocator, result.modified_packet);
 }
 
 test "rules.RuleEngine: continue(mark) accumulates mark and allows next rule to match" {
@@ -240,7 +251,6 @@ test "rules.RuleEngine: request modify + continue discards modified packet" {
         else => return error.UnexpectedAction,
     }
 
-    // 关键断言：modify 产生的修改包必须被 continue 丢弃，不得“泄漏”到最终结果。
     try std.testing.expect(result.modified_packet == null);
 }
 
@@ -403,7 +413,6 @@ test "rules.RuleEngine: response evaluation only uses matched rule (accept wins)
 
     const resp_res = try engine.evaluateResponse(resp, hdr, null, null, req_res.matched_rule_index, allocator);
 
-    // action=null 表示 accept；如果错误地去评估 r1 的 response，会变成 reject_rcode=2。
     try std.testing.expect(resp_res.action == null);
     try std.testing.expect(resp_res.modified_packet == null);
     try std.testing.expect(resp_res.continue_from_index == null);
@@ -603,7 +612,6 @@ test "rules.RuleEngine: response with invalid matched rule index accepts" {
 
     const resp_res = try engine.evaluateResponse(resp, hdr, null, null, 1, allocator);
 
-    // action=null 表示 accept
     try std.testing.expect(resp_res.action == null);
     try std.testing.expect(resp_res.modified_packet == null);
     try std.testing.expect(resp_res.continue_from_index == null);
@@ -881,7 +889,6 @@ test "rules.RuleEngine: response reply(resource=hosts) returns reply_response" {
         .source = .{
             .@"inline" = .{
                 .data = &[_][]const u8{
-                    // 中文说明：hosts 资源最小用例：domain -> IP。
                     "1.2.3.4 a.test",
                 },
             },
@@ -918,7 +925,6 @@ test "rules.RuleEngine: response reply(resource=hosts) returns reply_response" {
         .reply_response => |pkt| {
             defer allocator.free(pkt);
             const hdr2 = try dns.parseHeader(pkt);
-            // 至少应包含 answer 记录（来自 hosts resource）。
             try std.testing.expect(hdr2.ancount > 0);
         },
         else => return error.UnexpectedAction,
@@ -1173,10 +1179,8 @@ test "rules.RuleEngine: response reply(resource=zone_file) keeps CNAME chain for
         .source = .{
             .@"inline" = .{
                 .data = &[_][]const u8{
-                    // 中文说明：A 查询时应返回 CNAME + 目标 A（严格过滤额外保留 CNAME）。
                     "alias.test 60 IN CNAME target.test",
                     "target.test 60 IN A 5.6.7.8",
-                    // 额外放一个 TXT，确保不会被 A 查询带出。
                     "target.test 60 IN TXT \"hello\"",
                 },
             },
@@ -1214,7 +1218,6 @@ test "rules.RuleEngine: response reply(resource=zone_file) keeps CNAME chain for
             try std.testing.expectEqual(@as(u8, 0), hdr2.rcode);
             try std.testing.expect(hdr2.ancount >= 2);
 
-            // 粗解析 Answer RR：验证至少有一个 CNAME 和一个 A。
             var pos: usize = 12;
             for (0..hdr2.qdcount) |_| {
                 const qname = try dns.reconstructName(pkt, &pos, allocator);
@@ -1294,7 +1297,6 @@ test "rules.RuleEngine: response reply(explicit sections) filters by qtype and k
             defer allocator.free(pkt);
             const hdr2 = try dns.parseHeader(pkt);
 
-            // strict 过滤（qtype=A）：保留 A + CNAME；其它类型丢弃。authority/additional 也会被过滤。
             try std.testing.expectEqual(@as(u16, 2), hdr2.ancount);
             try std.testing.expectEqual(@as(u16, 0), hdr2.nscount);
             try std.testing.expectEqual(@as(u16, 0), hdr2.arcount);
@@ -1538,7 +1540,6 @@ test "rules.RuleEngine: response reply flags default keeps RD only" {
         else => return error.UnexpectedAction,
     }
 
-    // 2) RD=0（手工清掉 query flags 的 RD）
     const q2 = try buildDnsQuery(allocator, 0x4011, "a.test", 1);
     defer allocator.free(q2);
     std.mem.writeInt(u16, q2[2..4], 0x0000, .big);

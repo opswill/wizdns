@@ -38,19 +38,11 @@ pub fn formatJson(snapshot: metrics.MetricsSnapshot, writer: anytype) !void {
     try writer.print("\"total_queries\":{d},\"total_responses\":{d},\"queries_per_second\":{d:.3}", .{ snapshot.dns.requests_total, snapshot.dns.responses_total, queries_per_second });
 
     try writer.writeAll(",\"top_qtypes\":{");
-    for (snapshot.dns.requests_by_qtype, 0..) |count, idx| {
-        if (idx != 0) try writer.writeAll(",");
-        try writeJsonString(writer, @as(metrics.QtypeBucket, @fromBackingInt(@intCast(idx))).asString());
-        try writer.print(":{d}", .{count});
-    }
+    try json_writer.writeBucketCounts(writer, metrics.QtypeBucket, &snapshot.dns.requests_by_qtype);
     try writer.writeAll("}");
 
     try writer.writeAll(",\"top_rcodes\":{");
-    for (snapshot.dns.responses_by_rcode, 0..) |count, idx| {
-        if (idx != 0) try writer.writeAll(",");
-        try writeJsonString(writer, @as(metrics.RcodeBucket, @fromBackingInt(@intCast(idx))).asString());
-        try writer.print(":{d}", .{count});
-    }
+    try json_writer.writeBucketCounts(writer, metrics.RcodeBucket, &snapshot.dns.responses_by_rcode);
     try writer.writeAll("}");
 
     try writer.writeAll(",\"top_domains\":[");
@@ -81,37 +73,21 @@ pub fn formatJson(snapshot: metrics.MetricsSnapshot, writer: anytype) !void {
         try writer.print(",\"connections_active\":{d},\"connections_peak\":{d}", .{ listener.connections_active, listener.connections_peak });
 
         try writer.writeAll(",\"requests_by_family\":{");
-        for (listener.requests_by_family, 0..) |count, family_idx| {
-            if (family_idx != 0) try writer.writeAll(",");
-            try writeJsonString(writer, @as(metrics.AddressFamily, @fromBackingInt(@intCast(family_idx))).asString());
-            try writer.print(":{d}", .{count});
-        }
+        try json_writer.writeBucketCounts(writer, metrics.AddressFamily, &listener.requests_by_family);
         try writer.writeAll("}");
 
         try writer.writeAll(",\"requests_by_qtype\":{");
-        for (listener.requests_by_qtype, 0..) |count, qtype_idx| {
-            if (qtype_idx != 0) try writer.writeAll(",");
-            try writeJsonString(writer, @as(metrics.QtypeBucket, @fromBackingInt(@intCast(qtype_idx))).asString());
-            try writer.print(":{d}", .{count});
-        }
+        try json_writer.writeBucketCounts(writer, metrics.QtypeBucket, &listener.requests_by_qtype);
         try writer.writeAll("}");
 
         try writer.writeAll(",\"responses_by_rcode\":{");
-        for (listener.responses_by_rcode, 0..) |count, rcode_idx| {
-            if (rcode_idx != 0) try writer.writeAll(",");
-            try writeJsonString(writer, @as(metrics.RcodeBucket, @fromBackingInt(@intCast(rcode_idx))).asString());
-            try writer.print(":{d}", .{count});
-        }
+        try json_writer.writeBucketCounts(writer, metrics.RcodeBucket, &listener.responses_by_rcode);
         try writer.writeAll("}");
 
         try writer.writeAll(",\"connections\":{");
         try writer.print("\"active\":{d},\"total\":{d},\"peak\":{d},\"close_reasons\":", .{ listener.connections_active, listener.connections_total, listener.connections_peak });
         try writer.writeAll("{");
-        for (listener.close_reasons, 0..) |count, reason_idx| {
-            if (reason_idx != 0) try writer.writeAll(",");
-            try writeJsonString(writer, @as(metrics.ListenerCloseReason, @fromBackingInt(@intCast(reason_idx))).asString());
-            try writer.print(":{d}", .{count});
-        }
+        try json_writer.writeBucketCounts(writer, metrics.ListenerCloseReason, &listener.close_reasons);
         try writer.writeAll("}");
         if (listener.runtime) |runtime| {
             try writer.writeAll(",\"runtime\":{");
@@ -241,11 +217,7 @@ pub fn formatJson(snapshot: metrics.MetricsSnapshot, writer: anytype) !void {
         try writer.print(":{d}", .{forward.total});
     }
     try writer.writeAll("},\"reject_by_rcode\":{");
-    for (snapshot.actions.reject_by_rcode, 0..) |count, idx| {
-        if (idx != 0) try writer.writeAll(",");
-        try writeJsonString(writer, @as(metrics.RcodeBucket, @fromBackingInt(@intCast(idx))).asString());
-        try writer.print(":{d}", .{count});
-    }
+    try json_writer.writeBucketCounts(writer, metrics.RcodeBucket, &snapshot.actions.reject_by_rcode);
     try writer.writeAll("}}");
 
     try writer.writeAll("}");

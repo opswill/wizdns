@@ -1,4 +1,4 @@
-// src/outbound/dns_client/doh/h1/driver.zig - DoH/HTTP1 异步 client driver
+// HTTP/1.1 DNS query driver.
 
 const std = @import("std");
 const socket_retirement = @import("../../../../runtime/socket_retirement.zig");

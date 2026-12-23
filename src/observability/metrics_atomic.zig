@@ -4,15 +4,6 @@ const std = @import("std");
 const compat_atomic = @import("../platform/mod.zig").compat.atomic;
 const buckets = @import("metrics_buckets.zig");
 
-pub fn initAtomicArray(comptime N: usize) [N]compat_atomic.Value(u64) {
-    @setEvalBranchQuota(4096);
-    var values: [N]compat_atomic.Value(u64) = undefined;
-    inline for (0..N) |idx| {
-        values[idx] = compat_atomic.Value(u64).init(0);
-    }
-    return values;
-}
-
 pub fn loadAtomicArray(comptime N: usize, values: *const [N]compat_atomic.Value(u64)) [N]u64 {
     var snapshot: [N]u64 = undefined;
     inline for (0..N) |idx| {

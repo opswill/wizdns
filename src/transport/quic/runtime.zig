@@ -1,4 +1,4 @@
-// transport/quic/runtime.zig - ngtcp2/nghttp3 QUIC 连接运行时
+// QUIC connection runtime for ngtcp2 and nghttp3.
 
 const protocol_error = @import("../../platform/bindings/protocol_error.zig");
 const std = @import("std");
@@ -25,6 +25,27 @@ const NATIVE_CONTROL_BYTES: usize = 20 * 1024 * 1024;
 pub fn nativeMemoryBytes(records: usize) !usize {
     if (records == 0) return error.InvalidCapacity;
     return std.math.add(usize, NATIVE_CONTROL_BYTES, try std.math.mul(usize, records, @intCast(HTTP3_STREAM_WINDOW_BYTES)));
+}
+
+// Both endpoints retire the connection if any stream fails to open or bind.
+pub fn bindHttp3Streams(conn: *ngtcp2.Connection, h3: *nghttp3.Connection) !void {
+    var control_stream_id: i64 = undefined;
+    var rv = ngtcp2.conn_open_uni_stream(conn, &control_stream_id, null);
+    if (rv != 0) return protocol_error.fromCode(.quic, rv, error.OpenControlStreamFailed);
+
+    rv = nghttp3.conn_bind_control_stream(h3, control_stream_id);
+    if (rv != 0) return protocol_error.fromCode(.http3, rv, error.BindControlStreamFailed);
+
+    var qpack_enc_stream_id: i64 = undefined;
+    var qpack_dec_stream_id: i64 = undefined;
+    rv = ngtcp2.conn_open_uni_stream(conn, &qpack_enc_stream_id, null);
+    if (rv != 0) return protocol_error.fromCode(.quic, rv, error.OpenQpackEncStreamFailed);
+
+    rv = ngtcp2.conn_open_uni_stream(conn, &qpack_dec_stream_id, null);
+    if (rv != 0) return protocol_error.fromCode(.quic, rv, error.OpenQpackDecStreamFailed);
+
+    rv = nghttp3.conn_bind_qpack_streams(h3, qpack_enc_stream_id, qpack_dec_stream_id);
+    if (rv != 0) return protocol_error.fromCode(.http3, rv, error.BindQpackStreamsFailed);
 }
 
 pub const RecvStreamDataCallback = *const fn (
@@ -114,6 +135,11 @@ pub const ServerConnectionBootstrap = struct {
     server_scid: ngtcp2.ConnectionID,
     conn: *ngtcp2.Connection,
     conn_ref: ngtcp2.c.ngtcp2_crypto_conn_ref,
+
+    pub fn deinit(self: *const ServerConnectionBootstrap) void {
+        ngtcp2.conn_del(self.conn);
+        boringssl.SSL_free(self.ssl);
+    }
 };
 
 pub fn initPathStorage(
@@ -198,7 +224,13 @@ pub fn streamOpenCallback(comptime ConnectionType: type) *const fn (?*ngtcp2.Con
         fn f(_: ?*ngtcp2.Connection, stream_id: i64, user_data: ?*anyopaque) callconv(.c) c_int {
             if ((@as(u64, @bitCast(stream_id)) & 3) != 0) return 0;
             const self: *ConnectionType = @ptrCast(@alignCast(user_data.?));
-            _ = self.streams.acquire(self, stream_id) catch return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
+            _ = self.streams.acquire(self, stream_id) catch |err| {
+                if (err == error.CapacityExceeded and @hasDecl(ConnectionType, "rejectStreamCapacity")) {
+                    self.rejectStreamCapacity(stream_id);
+                    return 0;
+                }
+                return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
+            };
             return 0;
         }
     }.f;
@@ -268,10 +300,7 @@ pub fn initServerConnectionBootstrap(
     boringssl.SSL_set_quic_use_legacy_codepoint(ssl, 0);
 
     var path_storage: ngtcp2.PathStorage = undefined;
-    ngtcp2.path_storage_zero(&path_storage);
-    const local_len_c: ngtcp2.c.socklen_t = std.math.cast(ngtcp2.c.socklen_t, local_len) orelse return error.AddressTooLarge;
-    const remote_len_c: ngtcp2.c.socklen_t = std.math.cast(ngtcp2.c.socklen_t, remote_len) orelse return error.AddressTooLarge;
-    ngtcp2.path_storage_init(&path_storage, @ptrCast(&local_addr), local_len_c, @ptrCast(&remote_addr), remote_len_c, null);
+    try initPathStorage(&path_storage, &local_addr, local_len, &remote_addr, remote_len);
 
     var scid_data: [SERVER_CID_BYTES]u8 = undefined;
     compat_random.bytes(scid_data[0..]);
@@ -307,7 +336,6 @@ pub fn initServerConnectionBootstrap(
     var conn_ptr: ?*ngtcp2.Connection = null;
     const rv = ngtcp2.c.ngtcp2_conn_server_new(&conn_ptr, &client_scid, &server_scid, &path_storage.path, ngtcp2.c.NGTCP2_PROTO_VER_V1, callbacks, &settings, &params, memory, self);
     if (rv != 0) return protocol_error.fromCode(.quic, rv, error.NgtcpConnectionFailed);
-    errdefer ngtcp2.conn_del(conn_ptr.?);
 
     self.conn_ref.get_conn = getCryptoConnCallback(ConnectionType);
     self.conn_ref.user_data = self;

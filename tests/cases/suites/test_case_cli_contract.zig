@@ -78,6 +78,15 @@ test "CLI: malformed configuration and validation fail before opening the log" {
     defer tmp.deinit();
     const cases = [_]struct { data: []const u8, messages: []const []const u8 }{
         .{ .data = "{\n", .messages = &.{ "JSON 解析失败", "错误位置:", "UnexpectedEndOfInput" } },
+        .{ .data = "{\"password\":\"private-marker\",}", .messages = &.{ "错误位置:", "SyntaxError" } },
+        .{
+            .data =
+            \\{"listeners":[{"name":"l","protocol":"udp","address":"127.0.0.1","port":0}],
+            \\"upstreams":[{"server":{"name":"u","protocol":"udp","address":"127.0.0.1","port":53}}],
+            \\"resources":[{"name":"list","type":"remote","format":"domain_list","source":{"url":"ftp://example.com/?token=private-marker"}}]}
+            ,
+            .messages = &.{ "resources[0].source.url", "InvalidResourceUrl" },
+        },
         .{ .data = "[]\n", .messages = &.{ "配置文件根节点必须是 JSON 对象", "error: InvalidConfigRoot" } },
         .{ .data = @embedFile("../data/cli_validation/rotate.json"), .messages = &.{ "global.log.rotate.max_size", "max_size 必须大于 0（单位 MB）" } },
         .{ .data = @embedFile("../data/cli_validation/metrics_address.json"), .messages = &.{ "global.metrics.address", "metrics 监听地址格式非法（仅支持 IP/IPv6）" } },
@@ -89,6 +98,7 @@ test "CLI: malformed configuration and validation fail before opening the log" {
         try tmpdir.writeFile(tmp.dir(), "config.json", case.data);
         const result = try capture(a, tmp.dir(), &.{ "-c", "config.json" }, 1);
         try std.testing.expectEqualStrings("", result.stdout);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, "private-marker") == null);
         for (case.messages) |message| try contains(result.stderr, message);
         try std.testing.expectError(error.FileNotFound, tmp.dir().access(std.testing.io, "dns.log", .{}));
     }

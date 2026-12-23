@@ -27,7 +27,7 @@ pub fn appendData(ctx: *StreamContext, data: [*c]const u8, datalen: usize) !void
 pub fn applyHeader(ctx: *StreamContext, name: []const u8, value: []const u8) void {
     if (std.mem.eql(u8, name, ":status")) {
         ctx.http_status = std.fmt.parseInt(i32, value, 10) catch 0;
-        if (ctx.http_status >= 200 and ctx.http_status != 200) {
+        if (ctx.http_status > 200) {
             ctx.failed = ctx.failed orelse error.HttpError;
         }
     }

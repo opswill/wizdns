@@ -77,3 +77,14 @@ test "TZif rejects extreme leap corrections without signed overflow" {
         zone.deinit();
     }
 }
+
+test "configured IANA names require a region and share zone file path checks" {
+    const time = @import("wizdns").platform.compat.time;
+    try std.testing.expect(tzlib.isSafeZoneName("UTC"));
+    try std.testing.expect(!time.isSafeIanaName("UTC"));
+    try std.testing.expect(time.isSafeIanaName("Etc/GMT+1"));
+    for ([_][]const u8{ "", "/UTC", "Etc/", "Etc//UTC", "Etc/../UTC", ".hidden/UTC", "Etc/Bad Name" }) |name| {
+        try std.testing.expect(!tzlib.isSafeZoneName(name));
+        try std.testing.expect(!time.isSafeIanaName(name));
+    }
+}

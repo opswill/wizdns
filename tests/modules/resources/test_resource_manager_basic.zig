@@ -595,13 +595,24 @@ test "resource.auto_update: long intervals fit the poll timeout" {
 }
 
 test "resource.manager: pending immediate refresh clears after successful forced remote update" {
+    try checkRemoteRefresh("fresh.example\n", true);
+}
+
+test "resource.manager: identical downloads and 304 refresh validators without republishing" {
+    try checkRemoteRefresh("cached.example\n", false);
+    try checkRemoteRefresh(null, false);
+}
+
+fn checkRemoteRefresh(body: ?[]const u8, changed: bool) !void {
     const allocator = std.testing.allocator;
     var tmp = tmpdir.Tmp.init();
     defer tmp.deinit();
 
-    const body = "fresh.example\n";
-    const response = try allocator.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
-    defer allocator.free(response);
+    var buf: [256]u8 = undefined;
+    const response = if (body) |content|
+        try std.fmt.bufPrint(&buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nETag: new\r\nConnection: close\r\n\r\n{s}", .{ content.len, content })
+    else
+        "HTTP/1.1 304 Not Modified\r\nETag: new\r\nConnection: close\r\n\r\n";
     var server = try ResponseServer.init(allocator, &.{response}, &.{0}, null);
     defer server.deinit() catch |err| std.debug.panic("resource HTTP fixture failed: {t}", .{err});
 
@@ -612,12 +623,13 @@ test "resource.manager: pending immediate refresh clears after successful forced
     const url = try allocator.print("http://127.0.0.1:{d}/domains.txt", .{server.port});
     defer allocator.free(url);
 
-    try remote_cache.save(std.testing.io, allocator, cache_dir, resource_name, url, "cached.example\n", null, null);
+    try remote_cache.save(std.testing.io, allocator, cache_dir, resource_name, url, "cached.example\n", "old", null);
     const old_url = "https://example.com/obsolete-list";
     try remote_cache.save(std.testing.io, allocator, cache_dir, resource_name, old_url, "obsolete.example\n", "old-etag", null);
 
     var mgr = try resources.ResourceManager.init(std.testing.io, allocator, null);
     defer mgr.deinit();
+    mgr.setPolicyEpochBumper(wizdns.cache.policy_epoch.bump);
 
     try mgr.addResource(.{
         .name = resource_name,
@@ -637,6 +649,7 @@ test "resource.manager: pending immediate refresh clears after successful forced
     resource.mutex.unlockShared(std.testing.io);
     try std.testing.expect(pending_refresh);
     mgr.freeze();
+    const epoch = wizdns.cache.policy_epoch.current();
     const old_cache = try remote_cache.loadFromCache(std.testing.io, allocator, cache_dir, resource_name, old_url);
     allocator.free(old_cache);
 
@@ -653,13 +666,17 @@ test "resource.manager: pending immediate refresh clears after successful forced
         mgr.wakeup.trigger();
         try waitForReadyRemoteRefresh(resource, 2, 2000);
     }
-    try std.testing.expect(try mgr.isDomainInResource(resource_name, "fresh.example"));
-    try std.testing.expect(!try mgr.isDomainInResource(resource_name, "cached.example"));
+    try std.testing.expectEqual(epoch + @as(u64, @intFromBool(changed)), wizdns.cache.policy_epoch.current());
+    try std.testing.expectEqual(changed, try mgr.isDomainInResource(resource_name, "fresh.example"));
+    try std.testing.expectEqual(!changed, try mgr.isDomainInResource(resource_name, "cached.example"));
     try std.testing.expectError(error.FileNotFound, remote_cache.loadFromCache(std.testing.io, allocator, cache_dir, resource_name, old_url));
     try std.testing.expectError(error.FileNotFound, remote_cache.loadCacheMeta(std.testing.io, allocator, cache_dir, resource_name, old_url));
     const fresh_cache = try remote_cache.loadFromCache(std.testing.io, allocator, cache_dir, resource_name, url);
     defer allocator.free(fresh_cache);
-    try std.testing.expectEqualStrings(body, fresh_cache);
+    try std.testing.expectEqualStrings(if (changed) "fresh.example\n" else "cached.example\n", fresh_cache);
+    const meta = try remote_cache.loadCacheMeta(std.testing.io, allocator, cache_dir, resource_name, url);
+    defer meta.deinit(allocator);
+    try std.testing.expectEqualStrings("new", meta.etag.?);
 }
 
 test "resource.manager: failed forced refresh clears immediate pending and keeps old data" {
@@ -738,6 +755,7 @@ test "resource.manager: invalid downloaded content preserves the ready snapshot"
 
     var mgr = try resources.ResourceManager.init(std.testing.io, allocator, null);
     defer mgr.deinit();
+    mgr.setPolicyEpochBumper(wizdns.cache.policy_epoch.bump);
     try mgr.addResource(.{
         .name = name,
         .type = .remote,
@@ -749,6 +767,7 @@ test "resource.manager: invalid downloaded content preserves the ready snapshot"
             .timeout = "1s",
         } },
     });
+    mgr.freeze();
     const resource = mgr.getResource(name) orelse return error.TestExpectedResource;
     const old_hash = resource.last_content_hash;
     const old_update = resource.last_update;

@@ -127,7 +127,6 @@ pub fn conn_get_handshake_completed(conn: *Connection) bool {
 
 // Get timestamp in nanoseconds
 pub fn timestamp() u64 {
-    // 统一复用 platform.compat.time 的单调时钟实现，避免重复逻辑。
     return platform.compat.time.monotonicNs();
 }
 

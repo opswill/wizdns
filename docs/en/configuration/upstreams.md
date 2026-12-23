@@ -195,6 +195,10 @@ Supported `strategy` values:
 - `adaptive_score`: Select dynamically using historical success rates and latency
 - `least_inflight`: Prefer the member with the fewest in-flight requests
 
+If the local process runs out of memory, file descriptors, or socket buffers, `failover` ends the query and preserves the original error. If a server has reached its query limit, the group can still try the next member.
+
+After `race` returns the first successful response, other members release their slots when they finish processing cancellation. An individual upstream can therefore record a budget rejection even when the client receives a successful response.
+
 ---
 
 #### 8. Complete examples

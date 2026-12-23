@@ -10,28 +10,17 @@ pub const LogSettings = struct {
     rotate: ?logger.RotateConfig,
 };
 
-pub fn resolveLogSettings(g: ?config.types.Global) !LogSettings {
-    // 日志默认关闭，只有显式配置 global.log 才启用。
-    // 这样可以避免“仅配置 cache 但意外打印日志”的行为。
-    if (g) |gg| {
-        if (gg.log) |l| {
-            const rotate_cfg = if (l.rotate) |r|
-                logger.RotateConfig{
-                    .max_size_mb = r.max_size,
-                    .daily = r.daily,
-                    .max_files = r.max_files,
-                }
-            else
-                null;
-
-            return .{
-                .enabled = true,
-                .level = try logger.Level.fromString(l.level),
-                .output = l.output,
-                .rotate = rotate_cfg,
-            };
-        }
-    }
-
-    return .{ .enabled = false, .level = .info, .output = null, .rotate = null };
+pub fn resolveLogSettings(global: ?config.types.Global) !LogSettings {
+    const settings = if (global) |cfg| cfg.log else null;
+    const log = settings orelse return .{ .enabled = false, .level = .info, .output = null, .rotate = null };
+    return .{
+        .enabled = true,
+        .level = try logger.Level.fromString(log.level),
+        .output = log.output,
+        .rotate = if (log.rotate) |rotate| .{
+            .max_size_mb = rotate.max_size,
+            .daily = rotate.daily,
+            .max_files = rotate.max_files,
+        } else null,
+    };
 }

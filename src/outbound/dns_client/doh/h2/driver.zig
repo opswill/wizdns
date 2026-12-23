@@ -1,4 +1,4 @@
-// src/outbound/dns_client/doh/h2/driver.zig - DoH/HTTP2 异步 client driver
+// HTTP/2 DNS stream driver.
 
 const std = @import("std");
 const socket_retirement = @import("../../../../runtime/socket_retirement.zig");
@@ -134,8 +134,6 @@ pub const DohAsyncDriver = struct {
                 },
             }
         }
-
-        return;
     }
 
     fn cancelImpl(ptr: *anyopaque, token: async_driver.QueryToken) void {
@@ -181,12 +179,7 @@ pub const DohAsyncDriver = struct {
     ) anyerror!void {
         const self: *DohAsyncDriver = @ptrCast(@alignCast(ptr));
         try self.drainReady(now_ns, allocator, out);
-        self.client.drive(now_ns, false, false) catch |err| {
-            try self.drainReady(now_ns, allocator, out);
-            return err;
-        };
-        try self.drainReady(now_ns, allocator, out);
-        return;
+        return onEventImpl(ptr, now_ns, .{}, allocator, out);
     }
 
     fn resetImpl(ptr: *anyopaque) void {

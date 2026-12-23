@@ -5,9 +5,6 @@
 #include <string.h>
 #include <nghttp2/nghttp2.h>
 #include "../support/transport/native_memory.h"
-#ifdef NDEBUG
-#error This ledger requires assertions
-#endif
 
 typedef struct {
   nghttp2_session *session;

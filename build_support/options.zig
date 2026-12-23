@@ -53,10 +53,7 @@ pub fn parse(b: *std.Build) Options {
     const strip = b.option(bool, "strip", "Strip product symbols (default: false for debug, true otherwise)") orelse (optimize != .debug);
     const lto = b.option(bool, "lto", "Enable product LTO (default: non-debug except macOS/Windows; unsupported there)");
     const deps_lock_opt = b.option([]const u8, "deps-lock", "Dependency lockfile path (default: deps.lock)");
-    const deps_lock_path = if (deps_lock_opt) |path|
-        if (std.Io.Dir.path.isAbsolute(path)) path else build_steps.rootPath(b, path)
-    else
-        build_steps.rootPath(b, default_deps_lock);
+    const deps_lock_path = build_steps.rootPath(b, deps_lock_opt orelse default_deps_lock);
 
     const test_timeout = b.option(u32, "test-timeout", "Maximum seconds per test suite process (default: 600)") orelse 600;
     if (test_timeout == 0) std.process.fatal("test-timeout must be positive", .{});

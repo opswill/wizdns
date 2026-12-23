@@ -171,7 +171,7 @@ fn retainedQuic(comptime Driver: type, comptime kind: dns.request_objects.Kind) 
         pub const AsyncPollResult = Client.AsyncPollResult;
         pub const ReadyResult = Client.ReadyResult;
     };
-    const State = if (kind == .doh3) dns.doh3_stream_state.Handler(Context) else dns.doq_stream_state.Handler(Context);
+    const State = dns.quic_stream_state.Handler(kind, Context);
     const Flow = if (kind == .doh3) dns.doh3_stream_flow.Handler(Client) else dns.doq_stream_flow.Handler(Client);
     for (0..2) |index| {
         const ctx = try State.acquire(&first.client);

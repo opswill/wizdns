@@ -1,14 +1,9 @@
-// src/platform/compat/console.zig - 跨平台控制台输出封装
+// Cross-platform console output.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// 控制台输出兼容层（用于 Windows 解决 UTF-8 中文乱码）。
-///
-/// 说明：
-/// - platform 之外的模块禁止直接使用 std.posix/Win32，这里集中封装。
-/// - Windows 下如果目标是控制台句柄，使用 WriteConsoleW 以 UTF-16 输出。
-/// - 若输出被重定向（pipe/file），WriteConsoleW 会失败，此时回退为字节写入。
+/// Windows consoles use UTF-16. Redirected handles receive UTF-8 bytes.
 const windows_console = if (builtin.os.tag == .windows)
     struct {
         const HANDLE = *anyopaque;

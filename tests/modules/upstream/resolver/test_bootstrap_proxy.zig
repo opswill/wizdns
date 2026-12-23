@@ -179,8 +179,7 @@ const FailingTcpUpstreamServer = struct {
             _ = self.handled_queries.fetchAdd(1, .seq_cst);
 
             if (query_index > 0) {
-                // 中文说明：同一连接上的第二次查询故意不返回响应，直接关闭连接，
-                // 用来模拟“复用旧连接时才暴露出来的上游断连/失效”场景。
+                // Fail only on reuse of the same connection.
                 return;
             }
 
@@ -291,8 +290,6 @@ test "upstream fixture: multiplex response failure releases the removed pending 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, multiplexResponseOwnership, .{});
 }
 
-/// FakeBootstrapAsyncDriver：专用于测试 bootstrap proxy 地址解析逻辑。
-/// onEvent() 中解析 DNS 查询，根据 qtype 返回预设的 A/AAAA 答案。
 const FakeBootstrapAsyncDriver = struct {
     allocator: std.mem.Allocator,
     expect_name: []const u8,
@@ -302,7 +299,6 @@ const FakeBootstrapAsyncDriver = struct {
     answers_aaaa: []const []const u8 = &.{},
     query_error: ?anyerror = null,
     error_qtype: u16 = 1,
-    // pending 请求
     pending_token: ?async_driver_mod.QueryToken = null,
     pending_query: []const u8 = &.{},
 
@@ -351,7 +347,6 @@ const FakeBootstrapAsyncDriver = struct {
         };
         defer allocator.free(parsed.name);
 
-        // 验证域名
         if (!std.mem.eql(u8, self.expect_name, parsed.name)) {
             try out.append(allocator, .{ .token = tok, .err = error.UnexpectedDomainName });
             return;
@@ -1198,8 +1193,7 @@ const FakeClaimedMultiplexAsyncDriver = struct {
         _ = self.on_event_calls.fetchAdd(1, .seq_cst);
         _ = self.entered_count.fetchAdd(1, .seq_cst);
         while (!self.allow_complete.load(.acquire)) {
-            // 中文说明：这个 fake 用来验证 owner thread 独占驱动；取消后若没有
-            // pending 请求，onEvent 必须返回，否则 resolver.deinit() 会一直 join。
+            // Return when cancellation empties the queue so the owner can join.
             if (self.pending_count.load(.acquire) == 0) return;
             compat_time.sleepNs(100 * std.time.ns_per_us);
         }
@@ -4411,8 +4405,6 @@ test "upstream.resolver: runtime lane selection prefers cached lane metrics" {
         driver_e.metrics_calls.load(.seq_cst) +
         driver_f.metrics_calls.load(.seq_cst);
 
-    // 中文说明：lane 初始化和 owner-thread drive 仍会刷新 driver metrics，
-    // 但查询线程选择 lane 时不再按每条 lane 直接读取 live metrics。
     try std.testing.expect(total_metrics_calls >= 1);
     try std.testing.expect(total_metrics_calls <= drivers.len + 2);
 }

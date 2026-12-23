@@ -69,50 +69,28 @@ pub fn deinit(allocator: std.mem.Allocator, candidates: []Candidate) void {
 pub fn protocolConfig(base_config: protocol.ProtocolConfig, candidate: Candidate) !protocol.ProtocolConfig {
     var proto_cfg = base_config;
     proto_cfg.protocol = candidate.protocol;
-    if (proto_cfg.tls_config) |tls_config| {
-        var tls_copy = tls_config;
-        tls_copy.alpn_protocols = candidate.alpn_protocols;
-        if (candidate.protocol == .doh3) {
-            tls_copy.min_version = .tls_1_3;
-        }
-        proto_cfg.tls_config = tls_copy;
-    } else {
-        return error.TLSConfigRequired;
-    }
+    const tls = if (proto_cfg.tls_config) |*config| config else return error.TLSConfigRequired;
+    tls.alpn_protocols = candidate.alpn_protocols;
+    if (candidate.protocol == .doh3) tls.min_version = .tls_1_3;
     return proto_cfg;
 }
 
 pub fn nextIndex(candidates: []const Candidate, current_idx: usize, err: anyerror) ?usize {
-    switch (err) {
-        error.AlpnNegotiatedHttp1 => {
-            for (candidates[current_idx + 1 ..], current_idx + 1..) |candidate, idx| {
-                if (candidate.protocol == .doh1) return idx;
-            }
-            return null;
-        },
-        error.AlpnNegotiatedH2 => {
-            for (candidates[current_idx + 1 ..], current_idx + 1..) |candidate, idx| {
-                if (candidate.protocol == .doh2) return idx;
-            }
-            return null;
-        },
-        else => {},
+    const next = current_idx + 1;
+    if (next >= candidates.len) return null;
+    const negotiated: dns_transport.Protocol = switch (err) {
+        error.UnsupportedProtocol => return next,
+        error.AlpnNegotiatedHttp1 => .doh1,
+        error.AlpnNegotiatedH2 => .doh2,
+        else => return null,
+    };
+    for (candidates[next..], next..) |candidate, idx| {
+        if (candidate.protocol == negotiated) return idx;
     }
-    if (current_idx + 1 < candidates.len) return current_idx + 1;
     return null;
 }
 
-pub fn isFallbackableError(err: anyerror) bool {
-    return switch (err) {
-        error.UnsupportedProtocol,
-        error.AlpnNegotiatedHttp1,
-        error.AlpnNegotiatedH2,
-        => true,
-        else => false,
-    };
-}
-
-fn buildCandidateAlpnList(allocator: std.mem.Allocator, ordered_versions: []const alpn.DohVersion, start_idx: usize) !?[]const []const u8 {
+fn buildCandidateAlpnList(allocator: std.mem.Allocator, ordered_versions: []const alpn.DohVersion, start_idx: usize) ![]const []const u8 {
     if (ordered_versions[start_idx] == .h3) {
         const list = try allocator.alloc([]const u8, 1);
         list[0] = alpn.HTTP3;
@@ -123,7 +101,6 @@ fn buildCandidateAlpnList(allocator: std.mem.Allocator, ordered_versions: []cons
     for (ordered_versions[start_idx..]) |version| {
         if (version != .h3) count += 1;
     }
-    if (count == 0) return null;
 
     const list = try allocator.alloc([]const u8, count);
     var out_idx: usize = 0;

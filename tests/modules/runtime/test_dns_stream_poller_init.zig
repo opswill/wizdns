@@ -14,7 +14,6 @@ const Poller = wizdns.internals.ingress.dns_stream.poller_state.Poller(struct {
     pub const ResQueue = wizdns.runtime.owner_mailbox.Mailbox(noreturn, noreturn, u8, void);
     pub const MboxEvent = ResQueue.Message;
     pub const Stats = struct {};
-    pub const drainIncomingQueue = stream_acceptor.drainAcceptedQueue;
 });
 
 fn initializeAndRelease(allocator: std.mem.Allocator) !void {

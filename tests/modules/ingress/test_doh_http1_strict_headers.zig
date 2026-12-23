@@ -48,7 +48,7 @@ test "ingress.doh.http1: headerless requests reach version and Host validation" 
         };
         defer conn.conn_buf.deinit(allocator);
 
-        const request = (try reader.tryReadRequestNonBlocking(&conn)).?;
+        const request = try reader.tryReadRequestNonBlocking(&conn);
         try std.testing.expectEqualStrings(version, request.version);
         try std.testing.expectEqual(packet.len, request.consumed_len);
         try std.testing.expectEqual(@as(usize, 0), request.body.len);
@@ -186,7 +186,7 @@ test "ingress.doh.http1: header limit excludes body read in the same batch" {
     defer conn.conn_buf.deinit(allocator);
     try conn.conn_buf.appendSlice(allocator, header[0..split]);
 
-    const request = (try reader.tryReadRequestNonBlocking(&conn)).?;
+    const request = try reader.tryReadRequestNonBlocking(&conn);
     try std.testing.expectEqualStrings(body, request.body);
 }
 
@@ -204,7 +204,7 @@ test "ingress.doh.http1: fragmented body rebinds header slices after buffer grow
     defer conn.conn_buf.deinit(allocator);
     try conn.conn_buf.appendSlice(allocator, header);
 
-    const request = (try reader.tryReadRequestNonBlocking(&conn)).?;
+    const request = try reader.tryReadRequestNonBlocking(&conn);
     try std.testing.expectEqualStrings("application/dns-message", request.content_type.?);
     try std.testing.expectEqualStrings("abcd", request.body);
     const buffer_start = @intFromPtr(conn.conn_buf.items.ptr);

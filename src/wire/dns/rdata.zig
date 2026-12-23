@@ -1,10 +1,9 @@
-// src/wire/dns/rdata.zig - DNS RDATA 解析与格式化辅助
+// DNS record data decoding.
 
 const std = @import("std");
 const packet_parser = @import("packet_reader.zig");
 const packet_types = @import("packet_types.zig");
 
-/// 从响应包子切片计算 RDATA 在线格式包内的偏移。
 pub fn rdataOffsetInPacket(rdata: []const u8, packet: []const u8) !usize {
     const packet_start = @intFromPtr(packet.ptr);
     const packet_end = std.math.add(usize, packet_start, packet.len) catch return error.InvalidPointer;
@@ -17,7 +16,6 @@ pub fn rdataOffsetInPacket(rdata: []const u8, packet: []const u8) !usize {
     return rdata_start - packet_start;
 }
 
-/// 从 CNAME/NS/PTR/MX RDATA 中提取域名，支持 DNS 压缩指针。
 pub fn extractDomainFromRdata(
     rr: *const packet_types.DnsResourceRecord,
     packet: []const u8,
@@ -44,7 +42,6 @@ fn extractExactDomain(packet: []const u8, pos: *usize, end: usize, allocator: st
     return domain;
 }
 
-/// 从 TXT RDATA 中提取拼接后的 character-string 文本。
 pub fn extractTextFromRdata(
     rr: *const packet_types.DnsResourceRecord,
     allocator: std.mem.Allocator,

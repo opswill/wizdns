@@ -3,7 +3,7 @@
 const logger = @import("../../../observability/logger.zig");
 const metrics_registry = @import("../../../observability/metrics_registry.zig");
 const metrics_lib = @import("../../../observability/metrics.zig");
-const compat = @import("../../../platform/compat/mod.zig");
+const pending_request = @import("pending_request.zig");
 const ResponseBody = @import("../../../runtime/response_body.zig").ResponseBody;
 const stream_connection = @import("../../../runtime/listener/stream_connection.zig");
 const response_mod = @import("response.zig");
@@ -34,11 +34,7 @@ pub fn Handler(comptime Ctx: type) type {
                                     return deliverFinalEvent(loop, conn, event);
                                 };
                                 u.op.submitPendingOnOwner(pending) catch |err| {
-                                    var receiver = req.receiver.?;
-                                    req.receiver = null;
-                                    const ticket = receiver.ticket;
-                                    receiver.deinit();
-                                    loop.results.abandon(ticket) catch compat.process.terminateFailure();
+                                    pending_request.abandonReceiver(loop, req);
                                     logger.errWithId(Ctx.scope, &event.request_id, "提交后续 HTTP/1.1 异步查询失败: error={s}", .{@errorName(err)});
                                     u.op.finishOnOwner();
                                     var fail = response_types.upstreamFailure();
@@ -106,7 +102,6 @@ pub fn Handler(comptime Ctx: type) type {
 
             if (req.response_drop) {
                 logger.debugWithId(Ctx.scope, &req.request_id, "不发送响应: protocol=http1 reason=drop", .{});
-                conn.close_reason = .drop;
                 Ctx.closeConnection(loop, conn, .completed, "DROP 请求完成");
                 return false;
             }
@@ -141,8 +136,6 @@ pub fn Handler(comptime Ctx: type) type {
 
         pub fn closeConnWithStreamReason(loop: anytype, conn: anytype, reason: stream_connection.StreamCloseReason) void {
             if (conn.closed.load(.acquire)) return;
-            const http_reason = conn.close_reason orelse Ctx.mapStreamCloseReason(conn, reason);
-            conn.close_reason = http_reason;
             conn.deadline_ns = null;
             Ctx.cancelPendingRequests(conn);
 
@@ -150,13 +143,7 @@ pub fn Handler(comptime Ctx: type) type {
             if (metrics_registry.metricsCollector()) |collector| {
                 collector.noteConnectionClosed(conn.listener_name, metrics_lib.ListenerCloseReason.fromStreamReason(reason));
             }
-            loop.stats.noteClose(http_reason);
-            loop.stats.noteConnCloseDetail(.{
-                .requests_started = conn.requests_started,
-                .keep_alive = conn.request_keep_alive,
-                .reading = conn.phase == .reading,
-                .buffered_len = Ctx.connBufferedLen(conn),
-            }, http_reason);
+            loop.stats.base.noteClose(conn.close_reason orelse reason, conn.requests_started);
         }
     };
 }

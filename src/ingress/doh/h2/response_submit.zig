@@ -20,8 +20,7 @@ pub fn resetStream(session: ?*nghttp2.nghttp2_session, stream_id: i32) !void {
 }
 
 pub fn submitError(ctx: *ConnContext, session: ?*nghttp2.nghttp2_session, stream_id: i32, status: u16, msg: []const u8) !void {
-    const body = try ctx.allocator.alloc(u8, msg.len);
-    @memmove(body, msg);
+    const body = try ctx.allocator.dupe(u8, msg);
     var response_body = ResponseBody.allocatorOwned(ctx.allocator, body);
     errdefer response_body.deinit();
     const state = context_mod.getStreamState(session, stream_id);

@@ -24,14 +24,11 @@ pub fn ensureRuntime(comptime Resolver: type, resolver: *Resolver) !void {
     defer resolver.runtime_lanes_init_mutex.unlock(std.Options.debug_io);
 
     try ensureRunning(Resolver, resolver);
+    if (resolver.runtime_ready.load(.acquire)) return;
 
     if (resolver.async_drivers) |drivers| {
         if (resolver.runtime_lanes.len == 0) {
             try allocLanes(Resolver, resolver, drivers);
-        }
-        for (resolver.runtime_lanes) |*lane| {
-            lane.metrics_context = resolver;
-            lane.publish_metrics = Resolver.publishCompletionMetrics;
         }
         try runtime_event_loop_lifecycle.ensure(Resolver, resolver);
         resolver.runtime_ready.store(true, .release);
@@ -41,79 +38,58 @@ pub fn ensureRuntime(comptime Resolver: type, resolver: *Resolver) !void {
 
     const driver_count = resolver.configured_driver_count;
     if (driver_count == 0) return error.ProtocolHandlerNotInitialized;
-    var runtime_published = false;
-    errdefer {
-        if (!runtime_published) {
-            _ = resolver.runtime_create_fail_total.fetchAdd(1, .monotonic);
-        }
-    }
+    errdefer _ = resolver.runtime_create_fail_total.fetchAdd(1, .monotonic);
 
     var config = resolver.protocol_config;
+    const capacity = 2 * resolver.query_limit;
     errdefer destroyRequestStorage(Resolver, resolver);
     switch (config.protocol) {
         .doh, .doh1, .doh2, .doh3, .doq => {
-            const storage = blk: {
-                const storage = try resolver.allocator.create(request_tracker.Records(request_tracker.Record).Storage);
-                errdefer resolver.allocator.destroy(storage);
-                storage.* = try request_tracker.Records(request_tracker.Record).Storage.init(resolver.allocator, 2 * resolver.query_limit);
-                break :blk storage;
-            };
+            const Storage = request_tracker.Records(request_tracker.Record).Storage;
+            const storage = try resolver.allocator.create(Storage);
+            errdefer resolver.allocator.destroy(storage);
+            storage.* = try Storage.init(resolver.allocator, capacity);
             resolver.runtime_requests = storage;
             config.request_storage = storage;
         },
         else => {},
     }
-    switch (config.protocol) {
-        .tcp, .dot, .doh, .doh1, .doh2, .doh3, .doq => {
-            const objects = try @import("../../outbound/dns_client/request_objects.zig").Storage.create(resolver.allocator, 2 * resolver.query_limit);
-            resolver.runtime_objects = objects;
-            config.request_objects = objects;
-        },
-        else => {},
-    }
     if (config.protocol == .udp) {
-        const storage = try @import("../../outbound/dns_client/udp/state.zig").Storage.create(resolver.allocator, 2 * resolver.query_limit);
+        const storage = try @import("../../outbound/dns_client/udp/state.zig").Storage.create(resolver.allocator, capacity);
         resolver.runtime_udp = storage;
         config.udp_storage = storage;
+    } else {
+        const objects = try @import("../../outbound/dns_client/request_objects.zig").Storage.create(resolver.allocator, capacity);
+        resolver.runtime_objects = objects;
+        config.request_objects = objects;
     }
     if (config.protocol == .doh) {
         const storage = try resolver.allocator.create(negotiation.Requests.Storage);
         errdefer resolver.allocator.destroy(storage);
-        storage.* = try negotiation.Requests.Storage.init(resolver.allocator, 2 * resolver.query_limit);
+        storage.* = try negotiation.Requests.Storage.init(resolver.allocator, capacity);
         resolver.runtime_negotiations = storage;
         config.negotiation_storage = storage;
     }
-    var drivers_opt: ?[]async_driver.AsyncDriver = try driver_pool.create(resolver.io, resolver.allocator, config, driver_count, resolver.fallback_h1_drivers);
-    errdefer driver_pool.destroy(resolver.allocator, &drivers_opt);
-
-    try allocLanes(Resolver, resolver, drivers_opt.?);
-    const lanes = resolver.runtime_lanes;
-    errdefer if (!runtime_published) {
-        for (lanes) |*lane| lane.deinit();
-        resolver.allocator.free(lanes);
-        destroyStorage(Resolver, resolver);
-    };
-
-    resolver.async_drivers = drivers_opt;
+    const drivers = try driver_pool.create(resolver.io, resolver.allocator, config, driver_count, resolver.fallback_h1_drivers);
+    resolver.async_drivers = drivers;
     resolver.owns_async_drivers = true;
-    resolver.runtime_lanes = lanes;
-    errdefer if (!runtime_published) {
-        resolver.async_drivers = null;
+    errdefer {
+        driver_pool.destroy(resolver.allocator, &resolver.async_drivers);
         resolver.owns_async_drivers = false;
-        resolver.runtime_lanes = &.{};
-    };
-
-    for (lanes) |*lane| {
-        lane.metrics_context = resolver;
-        lane.publish_metrics = Resolver.publishCompletionMetrics;
     }
-    try runtime_event_loop_lifecycle.ensure(Resolver, resolver);
 
-    drivers_opt = null;
+    try allocLanes(Resolver, resolver, drivers);
+    errdefer {
+        for (resolver.runtime_lanes) |*lane| lane.deinit();
+        resolver.allocator.free(resolver.runtime_lanes);
+        resolver.runtime_lanes = &.{};
+        destroyStorage(Resolver, resolver);
+    }
+
+    try runtime_event_loop_lifecycle.ensure(Resolver, resolver);
     resolver.runtime_last_used_ns.store(compat_time.monotonicNs(), .release);
     _ = resolver.runtime_generation.fetchAdd(1, .monotonic);
     _ = resolver.runtime_warm_total.fetchAdd(1, .monotonic);
-    runtime_published = true;
     resolver.runtime_ready.store(true, .release);
 }
 

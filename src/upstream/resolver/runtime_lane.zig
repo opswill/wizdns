@@ -106,9 +106,7 @@ pub fn alloc(allocator: std.mem.Allocator, drivers: []async_driver.AsyncDriver, 
 }
 
 /// RuntimeLane owns exactly one runtime transport driver instance.
-/// Ownership model:
-/// - 每个 runtime lane 由所属的 owner shard 线程推进
-/// - query 线程只负责 submit/cancel；completion 直接投递给 token sink
+/// Only the owning shard drives a lane. Completions go directly to the token sink.
 pub const RuntimeLane = struct {
     allocator: std.mem.Allocator,
     driver: async_driver.AsyncDriver,

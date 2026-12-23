@@ -14,12 +14,10 @@ pub fn ensure(comptime Resolver: type, resolver: *Resolver) !void {
         if (source.isStopped()) return error.Interrupted;
     }
     if (resolver.runtime_shutdown.load(.acquire)) return error.Stopping;
-    if (resolver.runtime_lanes.len == 0) return error.ProtocolHandlerNotInitialized;
-
     if (resolver.runtime_event_loop_threads.len != 0) return;
 
     const event_loop_count = resolver.workers;
-    if (event_loop_count == 0) return error.ProtocolHandlerNotInitialized;
+    if (event_loop_count == 0 or event_loop_count > resolver.runtime_lanes.len) return error.ProtocolHandlerNotInitialized;
     const threads = try resolver.allocator.alloc(std.Thread, event_loop_count);
     errdefer resolver.allocator.free(threads);
 
@@ -43,6 +41,8 @@ pub fn ensure(comptime Resolver: type, resolver: *Resolver) !void {
         initialized += 1;
     }
     for (resolver.runtime_lanes, 0..) |*lane, index| {
+        lane.metrics_context = resolver;
+        lane.publish_metrics = Resolver.publishCompletionMetrics;
         lane.control = &controls[index % event_loop_count];
         lane.control_index = index / event_loop_count;
     }

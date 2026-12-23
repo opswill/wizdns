@@ -7,6 +7,7 @@ const cache = @import("../cache/mod.zig");
 const logger = @import("../observability/logger.zig");
 const metrics = @import("../observability/metrics.zig");
 
+const PacketStore = cache.packet_store.PacketStore;
 const SCOPE = "app.cache_runtime";
 
 pub const CacheRuntime = struct {
@@ -25,17 +26,8 @@ pub const CacheRuntime = struct {
 
         const cache_cfg = if (global_cfg) |g| g.cache else null;
         if (cache_cfg) |cfg| {
-            if (cfg.packet) |packet_cfg| {
-                const max_bytes = try config.types.cacheSizeLimitBytes(packet_cfg.max_size);
-                logger.info(SCOPE, "初始化 Packet Cache: max_entries={?d} max_bytes={?d}", .{ packet_cfg.max_entries, max_bytes });
-                runtime.packet = try cache.PacketCache.init(allocator, cacheOptions(packet_cfg, max_bytes));
-            }
-
-            if (cfg.response) |response_cfg| {
-                const max_bytes = try config.types.cacheSizeLimitBytes(response_cfg.max_size);
-                logger.info(SCOPE, "初始化 Response Cache: max_entries={?d} max_bytes={?d}", .{ response_cfg.max_entries, max_bytes });
-                runtime.response = try cache.ResponseCache.init(allocator, cacheOptions(response_cfg, max_bytes));
-            }
+            if (cfg.packet) |packet| runtime.packet = try initCache(allocator, "Packet", packet);
+            if (cfg.response) |response| runtime.response = try initCache(allocator, "Response", response);
             if (runtime.packet != null or runtime.response != null) {
                 runtime.refresh_concurrency = cfg.refresh_concurrency orelse limits.DEFAULT_REFRESH_CONCURRENCY;
             }
@@ -53,36 +45,29 @@ pub const CacheRuntime = struct {
             collector.attachCaches(null, null);
             self.metrics_collector = null;
         }
-        if (self.packet) |mgr| {
-            const stats = mgr.stats();
-            logger.info(SCOPE, "Packet Cache 统计: hits={d} misses={d} hit_rate={d:.2}% entries={d} total_bytes={d}", .{
-                stats.hits,
-                stats.misses,
-                stats.hitRate() * 100,
-                stats.entries,
-                stats.total_bytes,
-            });
-            mgr.deinit();
-            self.packet = null;
-        }
-
-        if (self.response) |mgr| {
-            const stats = mgr.stats();
-            logger.info(SCOPE, "Response Cache 统计: hits={d} misses={d} hit_rate={d:.2}% entries={d} total_bytes={d}", .{
-                stats.hits,
-                stats.misses,
-                stats.hitRate() * 100,
-                stats.entries,
-                stats.total_bytes,
-            });
-            mgr.deinit();
-            self.response = null;
-        }
+        deinitCache("Packet", &self.packet);
+        deinitCache("Response", &self.response);
     }
 };
 
-fn cacheOptions(cfg: anytype, max_bytes: ?u64) cache.packet_store.Options {
-    return .{
+fn deinitCache(comptime name: []const u8, slot: *?*PacketStore) void {
+    const store = slot.* orelse return;
+    const stats = store.stats();
+    logger.info(SCOPE, name ++ " Cache 统计: hits={d} misses={d} hit_rate={d:.2}% entries={d} total_bytes={d}", .{
+        stats.hits,
+        stats.misses,
+        stats.hitRate() * 100,
+        stats.entries,
+        stats.total_bytes,
+    });
+    store.deinit();
+    slot.* = null;
+}
+
+fn initCache(allocator: std.mem.Allocator, comptime name: []const u8, cfg: anytype) !*PacketStore {
+    const max_bytes = try config.types.cacheSizeLimitBytes(cfg.max_size);
+    logger.info(SCOPE, "初始化 " ++ name ++ " Cache: max_entries={?d} max_bytes={?d}", .{ cfg.max_entries, max_bytes });
+    return PacketStore.init(allocator, .{
         .max_entries = cfg.max_entries,
         .max_bytes = max_bytes,
         .max_entry_size = cfg.max_entry_size,
@@ -93,5 +78,5 @@ fn cacheOptions(cfg: anytype, max_bytes: ?u64) cache.packet_store.Options {
         .stale_reply_ttl = cfg.stale_reply_ttl,
         .prefetch_threshold = cfg.prefetch_threshold,
         .refresh_timeout_ms = cfg.refresh_timeout_ms,
-    };
+    });
 }

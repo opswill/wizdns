@@ -1,4 +1,4 @@
-// src/platform/bindings/translate_c/pcre2.h - PCRE2 8-bit translate-c 入口头
+// src/platform/bindings/translate_c/pcre2.h - PCRE2 8-bit translate-c entry point
 
 #pragma once
 

@@ -1,5 +1,8 @@
-// ingress/doh/response/types.zig - HTTP-version-neutral DoH response model.
+// DoH query outcomes and local HTTP responses.
 
+const std = @import("std");
+const async_types = @import("../../../runtime/async_query_types.zig");
+const query_result = @import("../../../runtime/listener/query_result.zig");
 const ResponseBody = @import("../../../runtime/response_body.zig").ResponseBody;
 const headers = @import("headers.zig");
 
@@ -17,6 +20,23 @@ pub const DoHResponse = struct {
     }
 };
 
+/// A null result requires HTTP 502 because no DNS SERVFAIL could be built.
+pub fn takeDnsResult(
+    allocator: std.mem.Allocator,
+    result: *async_types.AsyncQueryResult,
+    cancel_flag: ?*async_types.CancelFlag,
+) ?query_result.QueryResult {
+    return switch (result.kind) {
+        .ok => .{ .response_body = result.moveBody() },
+        .drop => .{ .drop = true },
+        .failed => {
+            const canceled = if (result.err) |err| err == error.Canceled else false;
+            if (canceled or async_types.CancelFlag.isCanceled(cancel_flag)) return .{ .drop = true };
+            return query_result.buildServfailResponse(allocator, result.input_query);
+        },
+    };
+}
+
 pub fn textError(status: u16, body: []const u8) DoHResponse {
     return .{
         .status = status,
@@ -26,25 +46,13 @@ pub fn textError(status: u16, body: []const u8) DoHResponse {
 }
 
 pub fn upstreamFailure() DoHResponse {
-    return .{
-        .status = 502,
-        .content_type = headers.TEXT_CONTENT_TYPE,
-        .body = ResponseBody.borrowed("upstream failure"),
-    };
+    return textError(502, "upstream failure");
 }
 
 pub fn emptyUpstream() DoHResponse {
-    return .{
-        .status = 502,
-        .content_type = headers.TEXT_CONTENT_TYPE,
-        .body = ResponseBody.borrowed("empty upstream response"),
-    };
+    return textError(502, "empty upstream response");
 }
 
 pub fn busy() DoHResponse {
-    return .{
-        .status = 503,
-        .content_type = headers.TEXT_CONTENT_TYPE,
-        .body = ResponseBody.borrowed("server busy"),
-    };
+    return textError(503, "server busy");
 }

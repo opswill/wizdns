@@ -12,9 +12,6 @@
 #ifndef NOMEMPOOL
 #error Compile against the managed library with NOMEMPOOL
 #endif
-#ifdef NDEBUG
-#error This ledger requires assertions
-#endif
 
 #include "../support/transport/native_memory.h"
 

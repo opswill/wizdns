@@ -29,3 +29,11 @@ test "app.cache_runtime: refresh concurrency follows configured caches" {
     try std.testing.expect(configured.packet != null);
     try std.testing.expect(configured.response != null);
 }
+
+test "cache startup releases packet storage when response initialization fails" {
+    const global = config.types.Global{ .cache = .{
+        .packet = .{ .max_entries = 16 },
+        .response = .{ .max_entries = 0 },
+    } };
+    try std.testing.expectError(error.InvalidCacheSize, cache_runtime.CacheRuntime.init(std.testing.allocator, global, null));
+}

@@ -14,7 +14,7 @@ const Scenario = plan.Scenario;
 const proxy = @import("proxy.zig");
 const client = @import("client.zig");
 const Worker = client.Worker;
-const cpu = @import("wizdns").platform.compat.process;
+
 fn stats(port: u16) !std.json.Parsed(std.json.Value) {
     var response = try fixtures.httpGet(port, "/stats", 5000, std.testing.allocator);
     defer response.deinit(std.testing.allocator);
@@ -61,18 +61,21 @@ const Peer = struct {
         const protocol = target.protocol();
         const tls_json = try listenerTls(protocol);
         defer a.free(tls_json);
+        var reservation = try ports.DualProtocolPort.init();
+        defer reservation.deinit();
+        const port = reservation.port;
         const metrics_port = try process.pickEphemeralTcpPort();
         const cfg = try a.print(
             \\{{"global":{{"log":{{"level":"info","output":"peer.log"}},"metrics":{{"address":"127.0.0.1","port":{d}}}}},
-            \\"listeners":[{{"name":"peer","protocol":"{s}","address":"127.0.0.1","port":0,"query_concurrency":128{s}}}],
+            \\"listeners":[{{"name":"peer","protocol":"{s}","address":"127.0.0.1","port":{d},"query_concurrency":128{s}}}],
             \\"upstreams":[{{"server":{{"name":"unused","protocol":"udp","address":"127.0.0.1","port":9}}}}],
             \\"rules":[{{"name":"static","request":[{{"match":{{"listener":["peer"]}},"actions":[{{"reply":{{"rcode":"NOERROR","ttl":600,"answer":[{{"name":"benchmark.listener.test","type":"A","data":"192.0.2.1"}}]}}}}]}}]}}]}}
-        , .{ metrics_port, protocolName(protocol), tls_json });
+        , .{ metrics_port, protocolName(protocol), port, tls_json });
         defer a.free(cfg);
+        reservation.deinit();
         var child = try process.spawnWithConfig(tmp, "peer.json", cfg);
         errdefer process.cleanupChild(&child);
         try process.waitForStartup(tmp, "peer.log");
-        const port = try process.listenerPort(tmp, "peer.log", "peer");
         return .{ .child = child, .port = port, .metrics_port = metrics_port };
     }
 
@@ -93,14 +96,21 @@ fn upstreamTls(target: Target) []const u8 {
     };
 }
 
-fn snapshot(port: u16, drain: bool) !std.json.Parsed(std.json.Value) {
+fn isDrained(value: std.json.Value, connections: bool) bool {
+    const listener = value.object.get("listeners").?.object.get("bench").?.object;
+    if (listener.get("inflight").?.integer != 0) return false;
+    if (connections and listener.get("connections_active").?.integer != 0) return false;
+    for (value.object.get("upstreams").?.object.values()) |server| {
+        if (server.object.get("inflight").?.integer != 0) return false;
+    }
+    return true;
+}
+
+fn snapshot(port: u16, drain: enum { none, queries, connections }) !std.json.Parsed(std.json.Value) {
     const deadline = runtime.time.monotonicNs() + std.time.ns_per_s;
     while (true) {
         var parsed = try stats(port);
-        if (!drain) return parsed;
-        var busy = parsed.value.object.get("listeners").?.object.get("bench").?.object.get("inflight").?.integer != 0;
-        for (parsed.value.object.get("upstreams").?.object.values()) |server| busy = busy or server.object.get("inflight").?.integer != 0;
-        if (!busy or runtime.time.monotonicNs() >= deadline) return parsed;
+        if (drain == .none or isDrained(parsed.value, drain == .connections) or runtime.time.monotonicNs() >= deadline) return parsed;
         parsed.deinit();
     }
 }
@@ -152,7 +162,16 @@ fn validate(case: Scenario, before: std.json.Value, after: std.json.Value, succe
     if (case.profile == .upstream_limit) {
         try std.testing.expectEqual(@as(i64, @intCast(rejected)), budget);
     }
-    try std.testing.expectEqual(@as(i64, @intCast(if (case.profile == .upstream_limit) 0 else rejected)), after_runtime.get("admission_rejected_ingress_queue").?.integer - before_runtime.get("admission_rejected_ingress_queue").?.integer);
+    const stream_rejected =
+        (after_runtime.get("h2_stream_rejected").?.integer - before_runtime.get("h2_stream_rejected").?.integer) +
+        (after_runtime.get("quic_stream_rejected").?.integer - before_runtime.get("quic_stream_rejected").?.integer);
+    const ingress_rejected = after_runtime.get("admission_rejected_ingress_queue").?.integer - before_runtime.get("admission_rejected_ingress_queue").?.integer;
+    if (case.profile == .streams) {
+        try std.testing.expect(ingress_rejected >= 0 and stream_rejected >= 0);
+        try std.testing.expect(ingress_rejected + stream_rejected >= @as(i64, @intCast(rejected)));
+    } else {
+        try std.testing.expectEqual(@as(i64, @intCast(if (case.profile == .upstream_limit) 0 else rejected)), ingress_rejected);
+    }
     for ([_][]const u8{ "admission_rejected_connections", "admission_rejected_result_queue", "ingress_queue_dropped", "result_queue_dropped", "h2_stream_rejected", "quic_stream_rejected" }) |key| {
         if (case.profile == .connections and std.mem.eql(u8, key, "admission_rejected_connections")) {
             try std.testing.expectEqual(1, before_runtime.get(key).?.integer);
@@ -160,6 +179,7 @@ fn validate(case: Scenario, before: std.json.Value, after: std.json.Value, succe
             continue;
         }
         try std.testing.expectEqual(0, before_runtime.get(key).?.integer);
+        if (case.profile == .streams and (std.mem.eql(u8, key, "h2_stream_rejected") or std.mem.eql(u8, key, "quic_stream_rejected"))) continue;
         try std.testing.expectEqual(0, after_runtime.get(key).?.integer);
     }
     const servers = [_][]const u8{ "local", "second" };
@@ -167,7 +187,8 @@ fn validate(case: Scenario, before: std.json.Value, after: std.json.Value, succe
         const old = before.object.get("upstreams").?.object.get(name).?.object;
         const current = after.object.get("upstreams").?.object.get(name).?.object;
         try std.testing.expectEqual(0, current.get("inflight").?.integer);
-        if (case.profile != .upstream_limit) try std.testing.expectEqual(0, current.get("budget_rejected_total").?.integer);
+        // Race completes on the first winner while slow-member cancellations drain asynchronously.
+        if (case.profile != .upstream_limit and workload != .race) try std.testing.expectEqual(0, current.get("budget_rejected_total").?.integer);
         if (workload != .race and !(workload == .failover and i == 0) and !workload.refresh()) try std.testing.expectEqual(@as(i64, @intCast(if (i == 0) first_count else second_count)), current.get("success_total").?.integer - old.get("success_total").?.integer);
     }
     const prior = before.object.get("rules").?.object.get("evaluations").?.object;
@@ -181,12 +202,10 @@ fn validate(case: Scenario, before: std.json.Value, after: std.json.Value, succe
     if (!workload.refresh()) try std.testing.expectEqual(@as(i64, @intCast(requests_run)), current.get("request").?.integer - prior.get("request").?.integer);
     try std.testing.expectEqual(@as(i64, @intCast(responses_run)), current.get("response").?.integer - prior.get("response").?.integer);
     if (workload.cacheName()) |name| {
-        const old_hits = before.object.get("cache").?.object.get(name).?.object.get("hits").?.integer;
-        const new_hits = after.object.get("cache").?.object.get(name).?.object.get("hits").?.integer;
-        const expected_hits = if (workload.refresh()) successes else successes - first_count;
-        try std.testing.expectEqual(@as(i64, @intCast(expected_hits)), new_hits - old_hits);
         const new = after.object.get("cache").?.object.get(name).?.object;
         const old = before.object.get("cache").?.object.get(name).?.object;
+        const expected_hits = if (workload.refresh()) successes else successes - first_count;
+        try std.testing.expectEqual(@as(i64, @intCast(expected_hits)), new.get("hits").?.integer - old.get("hits").?.integer);
         const key: ?[]const u8 = switch (workload) {
             .expired => "expired_misses",
             .stale => "stale_hits",
@@ -199,7 +218,8 @@ fn validate(case: Scenario, before: std.json.Value, after: std.json.Value, succe
     }
 }
 
-fn measure(report: *bench.Report, case: Scenario, id: usize, sample: usize, queries: usize) !void {
+fn measure(report: *bench.Report, case: Scenario, id: usize, sample: usize, stage: *[]const u8) !void {
+    const queries = case.queries_per_client;
     const protocol = case.protocol;
     const workload = case.workload;
     const workers = case.workers;
@@ -207,6 +227,27 @@ fn measure(report: *bench.Report, case: Scenario, id: usize, sample: usize, quer
     const capacity = case.listener_q;
     const target: ?Target = if (case.peer()) case.upstream else null;
     const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const traffic = try proxy.Traffic.prepare(arena.allocator(), workload, queries);
+    const latencies = try a.alloc(u64, try std.math.mul(usize, count, queries));
+    defer a.free(latencies);
+    const rejections = try a.alloc(bool, latencies.len);
+    defer a.free(rejections);
+    var round: client.Round = .{};
+    if (case.profile == .direct) {
+        var server = fixtures.CountingUdpServer{ .allocator = std.heap.c_allocator };
+        try server.init(0, .{ .fixed_a = .{ .ip = .{ 192, 0, 2, 1 } } });
+        defer server.deinit();
+        defer round.deinit();
+        const peers = try round.prepare(case, server.port, traffic, latencies, rejections);
+        const baseline = server.queryCount();
+        const timing = try round.measure();
+        if (peers[0].failure) |err| return err;
+        try std.testing.expectEqual(queries, server.queryCount() - baseline);
+        return record(report, id, sample, latencies, &.{}, timing.elapsed, .{ .status = "complete", .submitted = queries, .upstream_queries = queries, .driver_cpu_ns = timing.cpu_ns });
+    }
+
     var tmp = tmpdir.Tmp.init();
     defer tmp.deinit();
     try tls.writeDefaultTlsFixtures(&tmp);
@@ -228,7 +269,6 @@ fn measure(report: *bench.Report, case: Scenario, id: usize, sample: usize, quer
     defer if (workload.twoServers()) second.deinit();
     const extra = try workload.extraUpstreams(a, second.port);
     defer a.free(extra);
-    const metrics_port = try process.pickEphemeralTcpPort();
     const tls_json = if (case.profile == .mixed_http) try a.dupe(u8,
         \\,"tls":{"cert_file":"server.crt","key_file":"server.key","alpn_protocols":["http/1.1","h2","h3"]}
     ) else try listenerTls(protocol);
@@ -242,78 +282,24 @@ fn measure(report: *bench.Report, case: Scenario, id: usize, sample: usize, quer
         .prefetch => ",\"prefetch_threshold\":1.0",
         else => "",
     } }) else "";
-    var reservation: ?ports.DualProtocolPort = if (case.profile == .mixed_http) (try ports.reserve(1))[0] else null;
-    defer if (reservation) |*r| r.deinit();
-    const shared_port = if (reservation) |r| r.port else 0;
+    // A port-zero listener could claim the metrics port before the metrics server binds.
+    var reservation = try ports.DualProtocolPort.init();
+    defer reservation.deinit();
+    const port = reservation.port;
+    const metrics_port = try process.pickEphemeralTcpPort();
     const config = try a.print(
         \\{{"global":{{"log":{{"level":"info","output":"dns.log"}},"metrics":{{"address":"127.0.0.1","port":{d}}}{s}}},
         \\"listeners":[{{"name":"bench","protocol":"{s}","address":"127.0.0.1","port":{d},"worker_count":{d},"query_concurrency":{d}{s}}}],
         \\"upstreams":[{{"server":{{"name":"local","protocol":"{s}","address":"127.0.0.1","port":{d},"query_concurrency":{d}{s}{s}}}}}{s}],
         \\{s}}}
-    , .{ metrics_port, cache, protocolName(protocol), shared_port, workers, capacity, tls_json, protocolName(destination.protocol()), backend_port, case.server_u, if (workload == .failover) ",\"timeout\":20" else "", upstreamTls(destination), extra, workload.policy() });
+    , .{ metrics_port, cache, protocolName(protocol), port, workers, capacity, tls_json, protocolName(destination.protocol()), backend_port, case.server_u, if (workload == .failover) ",\"timeout\":20" else "", upstreamTls(destination), extra, workload.policy() });
     defer a.free(config);
-    if (reservation) |*r| r.deinit();
+    reservation.deinit();
     var child = try process.spawnWithConfig(&tmp, "config.json", config);
     defer process.cleanupChild(&child);
     try process.waitForStartup(&tmp, "dns.log");
-    const port = if (shared_port != 0) shared_port else try process.listenerPort(&tmp, "dns.log", "bench");
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const traffic = try proxy.Traffic.prepare(arena.allocator(), workload, queries);
-    const latencies = try a.alloc(u64, try std.math.mul(usize, count, queries));
-    defer a.free(latencies);
-    const rejections = try a.alloc(bool, latencies.len);
-    defer a.free(rejections);
-    var ready: std.Io.Event = .unset;
-    var start: std.Io.Event = .unset;
-    var done: std.Io.Event = .unset;
-    var ready_count: std.atomic.Value(usize) = .init(0);
-    var done_count: std.atomic.Value(usize) = .init(0);
-    var peers: [4]Worker = undefined;
-    var initialized: usize = 0;
-    defer for (peers[0..initialized]) |*peer| peer.driver.deinit();
-    for (peers[0..count], 0..) |*peer, i| {
-        const transport = if (case.profile == .mixed_http) ([_]Protocol{ .doh1, .doh2, .doh3 })[i] else protocol;
-        peer.* = .{
-            .driver = try client.connect(transport, port),
-            .protocol = transport,
-            .port = port,
-            .reconnect = case.profile == .reconnect,
-            .resumed = case.profile == .resumed,
-            .sequence = traffic.timed,
-            .warm = traffic.warm,
-            .latencies = latencies[i * queries ..][0..queries],
-            .rejections = rejections[i * queries ..][0..queries],
-            .allow_rejections = case.suite == .pressure,
-            .discover = destination.auto(),
-            .ready = &ready,
-            .start = &start,
-            .done = &done,
-            .ready_count = &ready_count,
-            .done_count = &done_count,
-            .count = count,
-            .window = case.inflight_per_client,
-        };
-        initialized += 1;
-    }
-    // Do not saturate shared budgets during preloading.
-    if (case.suite == .pressure) for (peers[0..count]) |*peer| peer.warmup();
-    var threads: [4]std.Thread = undefined;
-    var started: usize = 0;
-    defer {
-        start.set(std.testing.io);
-        for (threads[0..started]) |thread| thread.join();
-    }
-    for (peers[0..count], threads[0..count]) |*peer, *thread| {
-        thread.* = try std.Thread.spawn(.{}, Worker.run, .{peer});
-        started += 1;
-    }
-    ready.waitUncancelable(std.testing.io);
-    // If any client failed preloading, no peer should enter the timed phase.
-    for (peers[0..count]) |peer| if (peer.failure != null) {
-        for (peers[0..count]) |*other| other.skip_measurement = true;
-        break;
-    };
+    defer round.deinit();
+    const peers = try round.prepare(case, port, traffic, latencies, rejections);
     if (workload == .expired or workload == .stale) {
         // Cross the configured 1 s TTL outside the measured window. The replacement stays fresh.
         upstream.setBehavior(.{ .fixed_a = .{ .ip = .{ 192, 0, 2, 1 }, .ttl = 600 } });
@@ -326,40 +312,34 @@ fn measure(report: *bench.Report, case: Scenario, id: usize, sample: usize, quer
         if (client.probe(protocol, port, traffic.warm[0])) |_| return error.ConnectionLimitBypassed else |_| {}
         connection_probe_ns = runtime.time.monotonicNs() - t;
     }
+    stage.* = "stats_before";
     var before = try stats(metrics_port);
     defer before.deinit();
     const upstream_before = if (backend) |*p| try p.requests() else upstream.queryCount();
     const second_before = if (workload.twoServers()) second.queryCount() else 0;
-    const cpu_before = try cpu.readProcessCpu(std.testing.io);
-    const begin = runtime.time.monotonicNs();
-    start.set(std.testing.io);
-    done.waitUncancelable(std.testing.io);
-    const elapsed = runtime.time.monotonicNs() - begin;
-    const cpu_after = try cpu.readProcessCpu(std.testing.io);
-    for (threads[0..started]) |thread| thread.join();
-    started = 0;
-    var after = try snapshot(metrics_port, workload.refresh() or workload == .race);
+    stage.* = "driver";
+    const timing = try round.measure();
+    stage.* = "stats_after";
+    var after = try snapshot(metrics_port, if (workload.refresh() or workload == .race) .queries else .none);
     defer after.deinit();
 
     const first_count = (if (backend) |*p| try p.requests() else upstream.queryCount()) - upstream_before;
     const second_count = if (workload.twoServers()) second.queryCount() - second_before else 0;
     var ack_error: ?[]const u8 = null;
-    const after_ack: ?i64 = if (case.profile == .reconnect or case.profile == .resumed) null else acknowledge(peers[0..count], metrics_port, retainedStreams(after.value)) catch |err| blk: {
+    const after_ack: ?i64 = if (case.profile == .reconnect or case.profile == .resumed) null else acknowledge(peers, metrics_port, retainedStreams(after.value)) catch |err| blk: {
         ack_error = @errorName(err);
         break :blk null;
     };
     var failures: [4]?[]const u8 = @splat(null);
     var failure: ?[]const u8 = null;
-    var warmup_failed = false;
     var submitted: usize = 0;
     var completed: usize = 0;
     var http_errors: usize = 0;
     var servfail: usize = 0;
-    for (peers[0..count], 0..) |*peer, i| {
+    for (peers, 0..) |*peer, i| {
         if (peer.failure) |err| {
             failures[i] = @errorName(err);
             failure = @errorName(err);
-            warmup_failed = warmup_failed or !peer.measured;
         }
         submitted += peer.submitted_count;
         http_errors += peer.http_errors;
@@ -369,12 +349,22 @@ fn measure(report: *bench.Report, case: Scenario, id: usize, sample: usize, quer
         std.mem.copyForwards(u64, latencies[completed..][0..n], peer.latencies[0..n]);
         std.mem.copyForwards(bool, rejections[completed..][0..n], peer.rejections[0..n]);
         completed += n;
-        peer.driver.deinit();
     }
-    initialized = 0;
+    var phase: []const u8 = if (round.enabled) "measured" else "warmup";
+    const close_quic = case.suite == .pressure and (protocol == .doq or protocol == .doh3);
+    if (close_quic) for (peers, 0..) |*peer, i| {
+        if (peer.failure != null) continue;
+        peer.closeForRecovery() catch |err| {
+            failures[i] = @errorName(err);
+            if (failure == null) {
+                failure = @errorName(err);
+                phase = "close";
+            }
+        };
+    };
+    round.deinit();
     const successes = partitionLatencies(latencies[0..completed], rejections[0..completed]);
     const rejected = completed - successes;
-    var phase: []const u8 = if (warmup_failed) "warmup" else "measured";
     if (failure == null and ack_error != null) {
         failure = ack_error;
         phase = "ack";
@@ -384,11 +374,11 @@ fn measure(report: *bench.Report, case: Scenario, id: usize, sample: usize, quer
         failure = @errorName(err);
         phase = "validation";
     };
-    var closed = try snapshot(metrics_port, true);
+    stage.* = "stats_closed";
+    const wait_close = close_quic and failure == null;
+    var closed = try snapshot(metrics_port, if (wait_close) .connections else .queries);
     defer closed.deinit();
-    const listener = closed.value.object.get("listeners").?.object.get("bench").?.object;
-    var drained = listener.get("inflight").?.integer == 0;
-    for (closed.value.object.get("upstreams").?.object.values()) |server| drained = drained and server.object.get("inflight").?.integer == 0;
+    const drained = isDrained(closed.value, wait_close);
     var recovery: ?bool = null;
     var recovery_error: ?[]const u8 = null;
     if (case.suite == .pressure) {
@@ -402,8 +392,10 @@ fn measure(report: *bench.Report, case: Scenario, id: usize, sample: usize, quer
         failure = if (!drained) "InflightNotDrained" else "RecoveryFailed";
         phase = "recovery";
     }
+    stage.* = "shutdown";
     try process.stopGracefully(&child);
-    try record(report, id, sample, latencies[0..successes], latencies[successes..completed], elapsed, .{
+    stage.* = "report";
+    try record(report, id, sample, latencies[0..successes], latencies[successes..completed], timing.elapsed, .{
         .status = if (failure == null) "complete" else "failed",
         .phase = phase,
         .failure = failure,
@@ -412,7 +404,7 @@ fn measure(report: *bench.Report, case: Scenario, id: usize, sample: usize, quer
         .submitted = submitted,
         .http_errors = http_errors,
         .servfail = servfail,
-        .driver_cpu_ns = cpu_after.totalNs() -| cpu_before.totalNs(),
+        .driver_cpu_ns = timing.cpu_ns,
         .upstream_queries = first_count + second_count,
         .secondary_queries = second_count,
         .before = before.value,
@@ -446,6 +438,7 @@ fn record(report: *bench.Report, id: usize, sample: usize, success: []u64, rejec
         .rejection_p99_ns = percentile(rejected, 99),
     });
 }
+
 fn partitionLatencies(latencies: []u64, rejections: []bool) usize {
     var successes: usize = 0;
     var tail = latencies.len;
@@ -476,50 +469,13 @@ pub fn run(report: *bench.Report, cases: []const Scenario) !void {
             protocol = case.protocol;
         }
         for (0..report.samples) |sample| {
-            const execute: *const fn (*bench.Report, Scenario, usize, usize, usize) anyerror!void = if (case.profile == .direct) direct else measure;
-            execute(report, case, id, sample, case.queries_per_client) catch |err| {
+            var stage: []const u8 = "fixture";
+            measure(report, case, id, sample, &stage) catch |err| {
                 try bench.progress("[{t}] {t} {t} W={d} clients={d} sample {d} failed ({t})\n", .{ case.suite, case.protocol, case.workload, case.workers, case.clients, sample + 1, err });
-                try report.append(.{ .id = id, .sample = sample, .details = .{ .status = "failed", .phase = "fixture", .failure = @errorName(err) } });
+                try report.append(.{ .id = id, .sample = sample, .details = .{ .status = "failed", .phase = stage, .failure = @errorName(err) } });
             };
         }
     }
-}
-
-fn direct(report: *bench.Report, case: Scenario, id: usize, sample: usize, queries: usize) !void {
-    const a = std.testing.allocator;
-    var server = fixtures.CountingUdpServer{ .allocator = std.heap.c_allocator };
-    try server.init(0, .{ .fixed_a = .{ .ip = .{ 192, 0, 2, 1 } } });
-    defer server.deinit();
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const traffic = try proxy.Traffic.prepare(arena.allocator(), .forward, queries);
-    const latencies = try a.alloc(u64, queries);
-    defer a.free(latencies);
-    const rejections = try a.alloc(bool, queries);
-    defer a.free(rejections);
-    var ready: std.Io.Event = .unset;
-    var start: std.Io.Event = .unset;
-    var done: std.Io.Event = .unset;
-    var ready_count: std.atomic.Value(usize) = .init(0);
-    var done_count: std.atomic.Value(usize) = .init(0);
-    var worker = Worker{ .driver = try client.connect(.udp, server.port), .port = server.port, .protocol = .udp, .reconnect = false, .warm = traffic.warm, .sequence = traffic.timed, .latencies = latencies, .rejections = rejections, .allow_rejections = false, .discover = false, .ready = &ready, .start = &start, .done = &done, .ready_count = &ready_count, .done_count = &done_count, .count = 1, .window = case.inflight_per_client };
-    defer worker.driver.deinit();
-    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
-    defer {
-        start.set(std.testing.io);
-        thread.join();
-    }
-    ready.waitUncancelable(std.testing.io);
-    const count = server.queryCount();
-    const cpu_before = try cpu.readProcessCpu(std.testing.io);
-    const begin = runtime.time.monotonicNs();
-    start.set(std.testing.io);
-    done.waitUncancelable(std.testing.io);
-    const elapsed = runtime.time.monotonicNs() - begin;
-    const cpu_after = try cpu.readProcessCpu(std.testing.io);
-    if (worker.failure) |err| return err;
-    try std.testing.expectEqual(queries, server.queryCount() - count);
-    try record(report, id, sample, latencies, &.{}, elapsed, .{ .status = "complete", .submitted = queries, .upstream_queries = queries, .driver_cpu_ns = cpu_after.totalNs() -| cpu_before.totalNs() });
 }
 
 test "benchmark: latency groups preserve empty populations" {

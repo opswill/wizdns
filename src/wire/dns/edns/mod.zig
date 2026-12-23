@@ -3,7 +3,6 @@ pub const types = @import("types.zig");
 pub const parser = @import("parser.zig");
 pub const builder = @import("builder.zig");
 
-// 重新导出常用类型和函数
 pub const EdnsOpt = types.EdnsOpt;
 pub const EdnsOption = types.EdnsOption;
 pub const EcsOption = types.EcsOption;

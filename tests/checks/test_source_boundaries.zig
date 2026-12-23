@@ -11,7 +11,7 @@ const Rule = struct {
 };
 
 test "local build tooling does not depend on GitHub workflow configuration" {
-    try forEachFile("build_support", true, struct {
+    try forEachFile("build_support", struct {
         fn check(path: []const u8, content: []const u8) !void {
             if (!std.mem.endsWith(u8, path, ".zig")) return;
             if (std.mem.indexOf(u8, content, "GITHUB_") != null or std.mem.indexOf(u8, content, ".github/") != null) {
@@ -69,11 +69,10 @@ test "src dependency direction stays within declared layers" {
 }
 
 test "src tree contains no production-side test hooks" {
-    try forEachFile("src", true, struct {
+    try forEachFile("src", struct {
         fn check(path: []const u8, content: []const u8) !void {
             if (!isSourceOrHeader(path)) return;
-            const first_line = firstLine(content);
-            if (!std.mem.startsWith(u8, first_line, "//")) {
+            if (!std.mem.startsWith(u8, content, "//")) {
                 return fail("{s}: src 文件缺少文件功能注释", .{path});
             }
 
@@ -100,7 +99,7 @@ test "src tree contains no production-side test hooks" {
     const old_dirs = [_][]const u8{ "src/global", "src/protocol", "src/listeners", "src/upstreams" };
     for (old_dirs) |dir| {
         if (dirExists(dir)) {
-            try forEachFile(dir, true, struct {
+            try forEachFile(dir, struct {
                 fn check(path: []const u8, _: []const u8) !void {
                     if (std.mem.endsWith(u8, path, ".zig")) {
                         return fail("{s}: 旧源码目录不应继续保留 Zig 文件", .{path});
@@ -122,17 +121,17 @@ test "test tree uses current suites and avoids stale entrypoints" {
         if (!dirExists(dir)) return fail("{s}: 缺少测试目录", .{dir});
     }
 
-    try forEachFile("tests", true, struct {
+    try forEachFile("tests", struct {
         fn check(path: []const u8, content: []const u8) !void {
             if (!std.mem.endsWith(u8, path, ".zig")) return;
-            if (!std.mem.startsWith(u8, firstLine(content), "//")) {
+            if (!std.mem.startsWith(u8, content, "//")) {
                 return fail("{s}: 测试文件缺少文件功能注释", .{path});
             }
         }
     }.check);
 
     for ([_][]const u8{ "tests/build", "tests/checks", "tests/cases/suites", "tests/network" }) |root| {
-        try forEachFileWithContext(root, true, struct {
+        try forEachFileWithContext(root, struct {
             fn check(path: []const u8, content: []const u8, scan_root: []const u8) !void {
                 if (!std.mem.endsWith(u8, path, ".zig")) return;
                 if (std.mem.indexOf(u8, path, "/fixtures/") != null) return;
@@ -146,7 +145,7 @@ test "test tree uses current suites and avoids stale entrypoints" {
             }
         }.check, root);
     }
-    try forEachFile("tests/modules", true, struct {
+    try forEachFile("tests/modules", struct {
         fn check(path: []const u8, content: []const u8) !void {
             if (!std.mem.endsWith(u8, path, ".zig")) return;
             const entry = std.mem.startsWith(u8, std.Io.Dir.path.basename(path), "test_");
@@ -154,29 +153,21 @@ test "test tree uses current suites and avoids stale entrypoints" {
         }
     }.check);
 
-    try rejectTestCasesInSupportDir("tests/internals");
-    try rejectTestCasesInSupportDir("tests/support");
-    try rejectTestCasesInSupportDir("tests/cases/support");
-    try rejectTestCasesInSupportDir("tests/network/support");
-
-    try rejectDirectSrcImports("tests/build", true);
-    try rejectDirectSrcImports("tests/modules", true);
-    try rejectDirectSrcImports("tests/support", true);
-    try rejectDirectSrcImports("tests/cases", true);
-    try rejectDirectSrcImports("tests/network", true);
-
-    try rejectStaleTestEntrypoints("build.zig", false);
-    try rejectStaleTestEntrypoints("build_support", true);
-    try rejectStaleTestEntrypoints("tests", true);
+    for ([_][]const u8{ "tests/internals", "tests/support", "tests/cases/support", "tests/network/support" }) |root|
+        try rejectTestCasesInSupportDir(root);
+    for ([_][]const u8{ "tests/build", "tests/modules", "tests/support", "tests/cases", "tests/network" }) |root|
+        try rejectDirectSrcImports(root);
+    for ([_][]const u8{ "build.zig", "build_support", "tests" }) |root|
+        try rejectStaleTestEntrypoints(root);
 }
 
 test "test platform operations stay in the shared platform support layer" {
     for ([_][]const u8{ "tests/modules", "tests/cases", "tests/network", "tests/support" }) |root| {
-        try forEachFile(root, true, struct {
+        try forEachFile(root, struct {
             fn check(path: []const u8, content: []const u8) !void {
                 if (!std.mem.endsWith(u8, path, ".zig")) return;
                 if (std.mem.startsWith(u8, path, "tests/support/platform/")) return;
-                if (try containsStdPlatformApi(content) or try containsNativeDeclaration(content)) {
+                if (try containsPlatformApi(content, .tests)) {
                     return fail("{s}: reuse src platform compat or tests/support/platform for native operations", .{path});
                 }
             }
@@ -184,37 +175,19 @@ test "test platform operations stay in the shared platform support layer" {
     }
 }
 
-fn containsNativeDeclaration(content: []const u8) !bool {
-    const source = try std.testing.allocator.dupeSentinel(u8, content, 0);
-    defer std.testing.allocator.free(source);
-    var tokens = std.zig.Tokenizer.init(source);
-    while (true) {
-        const token = tokens.next();
-        switch (token.tag) {
-            .eof => return false,
-            .keyword_extern => return true,
-            .builtin => {
-                const name = source[token.loc.start..token.loc.end];
-                if (std.mem.eql(u8, name, "@cImport") or std.mem.eql(u8, name, "@extern")) return true;
-            },
-            else => {},
-        }
-    }
-}
-
 test "test native declaration detector ignores comments and string fixtures" {
-    try std.testing.expect(try containsNativeDeclaration("extern \"c\" fn fork() c_int;"));
-    try std.testing.expect(try containsNativeDeclaration("const c = @cImport({});"));
-    try std.testing.expect(try containsNativeDeclaration("const symbol = @extern(*u8, .{});"));
-    try std.testing.expect(!try containsNativeDeclaration("// extern declarations\nconst text = \"extern\";"));
+    try std.testing.expect(try containsPlatformApi("extern \"c\" fn fork() c_int;", .tests));
+    try std.testing.expect(try containsPlatformApi("const c = @cImport({});", .tests));
+    try std.testing.expect(try containsPlatformApi("const symbol = @extern(*u8, .{});", .tests));
+    try std.testing.expect(!try containsPlatformApi("// extern declarations\nconst text = \"extern\";", .tests));
 }
 
 fn rejectDirectPlatformApisOutsidePlatform() !void {
-    try forEachFile("src", true, struct {
+    try forEachFile("src", struct {
         fn check(path: []const u8, content: []const u8) !void {
             if (!std.mem.endsWith(u8, path, ".zig")) return;
             if (std.mem.startsWith(u8, path, "src/platform/")) return;
-            if (try containsStdPlatformApi(content)) {
+            if (try containsPlatformApi(content, .src)) {
                 return fail("{s}: 非 platform 层直接使用了 std.posix/std.os/std.c", .{path});
             }
         }
@@ -222,13 +195,13 @@ fn rejectDirectPlatformApisOutsidePlatform() !void {
 }
 
 fn rejectForbiddenRelativeImports(rule: Rule) !void {
-    try forEachFileWithContext(rule.root, true, struct {
+    try forEachFileWithContext(rule.root, struct {
         fn check(path: []const u8, content: []const u8, active_rule: Rule) !void {
             if (!std.mem.endsWith(u8, path, ".zig")) return;
             var imports = try ImportIterator.init(content);
             defer imports.deinit();
             while (imports.next()) |import_path| {
-                if (!std.mem.startsWith(u8, import_path, "../")) continue;
+                if (std.mem.find(u8, import_path, "../") == null) continue;
                 const resolved = try resolveRelativeImport(std.testing.allocator, path, import_path);
                 defer std.testing.allocator.free(resolved);
                 for (active_rule.forbidden) |dir| {
@@ -242,7 +215,7 @@ fn rejectForbiddenRelativeImports(rule: Rule) !void {
 }
 
 fn rejectOutboundDnsClientImports(root: []const u8) !void {
-    try forEachFile(root, true, struct {
+    try forEachFile(root, struct {
         fn check(path: []const u8, content: []const u8) !void {
             if (!std.mem.endsWith(u8, path, ".zig")) return;
             if (std.mem.find(u8, content, "outbound/dns_client") != null or
@@ -255,7 +228,7 @@ fn rejectOutboundDnsClientImports(root: []const u8) !void {
 }
 
 fn rejectBlockingUpstreamQueryOutsideUpstream() !void {
-    try forEachFile("src", true, struct {
+    try forEachFile("src", struct {
         fn check(path: []const u8, content: []const u8) !void {
             if (!std.mem.endsWith(u8, path, ".zig")) return;
             if (std.mem.startsWith(u8, path, "src/upstream/")) return;
@@ -266,9 +239,8 @@ fn rejectBlockingUpstreamQueryOutsideUpstream() !void {
     }.check);
 }
 
-fn rejectDirectSrcImports(root: []const u8, recursive: bool) !void {
-    if (!dirExists(root)) return;
-    try forEachFile(root, recursive, struct {
+fn rejectDirectSrcImports(root: []const u8) !void {
+    try forEachFile(root, struct {
         fn check(path: []const u8, content: []const u8) !void {
             if (!std.mem.endsWith(u8, path, ".zig")) return;
             var imports = try ImportIterator.init(content);
@@ -283,8 +255,7 @@ fn rejectDirectSrcImports(root: []const u8, recursive: bool) !void {
 }
 
 fn rejectTestCasesInSupportDir(root: []const u8) !void {
-    if (!dirExists(root)) return;
-    try forEachFile(root, true, struct {
+    try forEachFile(root, struct {
         fn check(path: []const u8, _: []const u8) !void {
             const name = std.Io.Dir.path.basename(path);
             if (std.mem.startsWith(u8, name, "test_") and std.mem.endsWith(u8, name, ".zig")) {
@@ -294,9 +265,8 @@ fn rejectTestCasesInSupportDir(root: []const u8) !void {
     }.check);
 }
 
-fn rejectStaleTestEntrypoints(root: []const u8, recursive: bool) !void {
-    if (!pathExists(root)) return;
-    try forEachFile(root, recursive, struct {
+fn rejectStaleTestEntrypoints(root: []const u8) !void {
+    try forEachFile(root, struct {
         fn check(path: []const u8, content: []const u8) !void {
             if (std.mem.eql(u8, path, "tests/checks/test_source_boundaries.zig")) return;
             if (!hasCheckableExtension(path)) return;
@@ -322,15 +292,15 @@ fn rejectStaleTestEntrypoints(root: []const u8, recursive: bool) !void {
     }.check);
 }
 
-fn forEachFile(root: []const u8, recursive: bool, comptime callback: fn ([]const u8, []const u8) anyerror!void) !void {
-    return forEachFileWithContext(root, recursive, struct {
+fn forEachFile(root: []const u8, comptime callback: fn ([]const u8, []const u8) anyerror!void) !void {
+    return forEachFileWithContext(root, struct {
         fn run(path: []const u8, content: []const u8, _: void) !void {
             return callback(path, content);
         }
     }.run, {});
 }
 
-fn forEachFileWithContext(root: []const u8, recursive: bool, comptime callback: anytype, context: anytype) !void {
+fn forEachFileWithContext(root: []const u8, comptime callback: anytype, context: anytype) !void {
     const cwd = std.Io.Dir.cwd();
     var dir = cwd.openDir(std.testing.io, root, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return,
@@ -339,23 +309,13 @@ fn forEachFileWithContext(root: []const u8, recursive: bool, comptime callback: 
     };
     defer dir.close(std.testing.io);
 
-    if (recursive) {
-        var walker = try dir.walk(std.testing.allocator);
-        defer walker.deinit();
-        while (try walker.next(std.testing.io)) |entry| {
-            if (entry.kind != .file) continue;
-            const path = try std.testing.allocator.print("{s}/{s}", .{ root, entry.path });
-            defer std.testing.allocator.free(path);
-            try readFileAndCallWithContext(path, callback, context);
-        }
-    } else {
-        var iter = dir.iterate();
-        while (try iter.next(std.testing.io)) |entry| {
-            if (entry.kind != .file) continue;
-            const path = try std.testing.allocator.print("{s}/{s}", .{ root, entry.name });
-            defer std.testing.allocator.free(path);
-            try readFileAndCallWithContext(path, callback, context);
-        }
+    var walker = try dir.walk(std.testing.allocator);
+    defer walker.deinit();
+    while (try walker.next(std.testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        const path = try std.testing.allocator.print("{s}/{s}", .{ root, entry.path });
+        defer std.testing.allocator.free(path);
+        try readFileAndCallWithContext(path, callback, context);
     }
 }
 
@@ -403,12 +363,8 @@ fn hasCheckableExtension(path: []const u8) bool {
         std.mem.endsWith(u8, path, ".md");
 }
 
-fn firstLine(content: []const u8) []const u8 {
-    const end = std.mem.findScalar(u8, content, '\n') orelse content.len;
-    return std.mem.trimEnd(u8, content[0..end], "\r");
-}
-
 fn containsTestBlock(content: []const u8) !bool {
+    if (std.mem.find(u8, content, "test") == null) return false;
     var parsed = try ZigTokens.init(content);
     defer parsed.deinit();
     for (parsed.tokens.items) |token| if (token.tag == .keyword_test) return true;
@@ -424,7 +380,6 @@ fn containsProductionTestHook(content: []const u8) !bool {
             const name = parsed.text(i);
             if (std.mem.find(u8, name, "ForTest") != null or
                 std.mem.find(u8, name, "forTest") != null or
-                std.mem.find(u8, name, "onlyForTest") != null or
                 std.mem.find(u8, name, "test_mode") != null)
             {
                 return true;
@@ -435,13 +390,7 @@ fn containsProductionTestHook(content: []const u8) !bool {
                 return true;
             }
         }
-        if (token.tag == .builtin and std.mem.eql(u8, parsed.text(i), "@import") and
-            i + 3 < tokens.len and tokens[i + 1].tag == .l_paren and
-            tokens[i + 2].tag == .string_literal and std.mem.eql(u8, parsed.text(i + 2), "\"testing.zig\"") and
-            tokens[i + 3].tag == .r_paren)
-        {
-            return true;
-        }
+        if (parsed.importEnd(i) != null and std.mem.eql(u8, parsed.text(i + 2), "\"testing.zig\"")) return true;
         if (token.tag == .keyword_pub and i + 2 < tokens.len and
             tokens[i + 1].tag == .keyword_const and tokens[i + 2].tag == .identifier and
             std.mem.find(u8, parsed.text(i + 2), "testing") != null)
@@ -479,13 +428,25 @@ const ZigTokens = struct {
         return self.source[token.loc.start..token.loc.end];
     }
 
+    fn callEnd(self: ZigTokens, index: usize) ?usize {
+        const tokens = self.tokens.items;
+        if (index >= tokens.len) return null;
+        const close = if (tokens[index].tag == .comma) index + 1 else index;
+        if (close >= tokens.len or tokens[close].tag != .r_paren) return null;
+        return close + 1;
+    }
+
+    fn importEnd(self: ZigTokens, index: usize) ?usize {
+        const tokens = self.tokens.items;
+        if (index + 3 >= tokens.len or tokens[index].tag != .builtin or !std.mem.eql(u8, self.text(index), "@import") or
+            tokens[index + 1].tag != .l_paren or tokens[index + 2].tag != .string_literal) return null;
+        return self.callEnd(index + 3);
+    }
+
     fn stdRootEnd(self: ZigTokens, index: usize, aliases: *const std.StringHashMap(void)) ?usize {
         if (self.tokens.items[index].tag == .identifier and aliases.contains(self.text(index))) return index + 1;
-        if (index + 3 < self.tokens.items.len and self.tokens.items[index].tag == .builtin and
-            std.mem.eql(u8, self.text(index), "@import") and self.tokens.items[index + 1].tag == .l_paren and
-            std.mem.eql(u8, self.text(index + 2), "\"std\"") and self.tokens.items[index + 3].tag == .r_paren)
-            return index + 4;
-        return null;
+        const end = self.importEnd(index) orelse return null;
+        return if (std.mem.eql(u8, self.text(index + 2), "\"std\"")) end else null;
     }
 };
 
@@ -495,7 +456,7 @@ fn isPlatformNamespace(name: []const u8) bool {
         std.mem.eql(u8, name, "\"posix\"") or std.mem.eql(u8, name, "\"os\"") or std.mem.eql(u8, name, "\"c\"");
 }
 
-fn containsStdPlatformApi(content: []const u8) !bool {
+fn containsPlatformApi(content: []const u8, scope: enum { src, tests }) !bool {
     var parsed = try ZigTokens.init(content);
     defer parsed.deinit();
     var aliases = std.StringHashMap(void).init(std.testing.allocator);
@@ -516,6 +477,11 @@ fn containsStdPlatformApi(content: []const u8) !bool {
         }
     }
     for (tokens, 0..) |token, index| {
+        if (scope == .tests) {
+            if (token.tag == .keyword_extern) return true;
+            if (token.tag == .builtin and (std.mem.eql(u8, parsed.text(index), "@cImport") or
+                std.mem.eql(u8, parsed.text(index), "@extern"))) return true;
+        }
         if (parsed.stdRootEnd(index, &aliases)) |end| {
             if (end + 1 < tokens.len and tokens[end].tag == .period and isPlatformNamespace(parsed.text(end + 1))) return true;
         }
@@ -525,7 +491,7 @@ fn containsStdPlatformApi(content: []const u8) !bool {
             const end = parsed.stdRootEnd(index + 2, &aliases) orelse continue;
             if (end + 2 < tokens.len and tokens[end].tag == .comma and
                 tokens[end + 1].tag == .string_literal and isPlatformNamespace(parsed.text(end + 1)) and
-                tokens[end + 2].tag == .r_paren) return true;
+                parsed.callEnd(end + 2) != null) return true;
         }
     }
     return false;
@@ -544,13 +510,10 @@ const ImportIterator = struct {
     }
 
     fn next(self: *ImportIterator) ?[]const u8 {
-        const tokens = self.parsed.tokens.items;
-        while (self.index + 3 < tokens.len) {
+        while (self.index < self.parsed.tokens.items.len) {
             const index = self.index;
             self.index += 1;
-            if (tokens[index].tag != .builtin or !std.mem.eql(u8, self.parsed.text(index), "@import") or
-                tokens[index + 1].tag != .l_paren or tokens[index + 2].tag != .string_literal or
-                tokens[index + 3].tag != .r_paren) continue;
+            self.index = self.parsed.importEnd(index) orelse continue;
             const literal = self.parsed.text(index + 2);
             return literal[1 .. literal.len - 1];
         }
@@ -566,20 +529,23 @@ test "platform API boundary recognizes imports aliases and token spacing without
         "const x = y; const y = @import(\"std\"); const native = x.posix;",
         "const native = @field(@import(\"std\"), \"os\");",
         "const native = std.@\"posix\";",
-    }) |source| try std.testing.expect(try containsStdPlatformApi(source));
+        "const standard = @import(\"std\",); const native = @field(standard, \"os\",);",
+    }) |source| try std.testing.expect(try containsPlatformApi(source, .src));
     for ([_][]const u8{
         "// std.posix.socket\nconst text = \"std.os.windows\";",
         "const name = mystd.posix; const value = std.crypto;",
         "const fixture = \\\\std.c;",
-    }) |source| try std.testing.expect(!try containsStdPlatformApi(source));
+    }) |source| try std.testing.expect(!try containsPlatformApi(source, .src));
 }
 
 test "import and test block boundaries ignore literal fixtures and comments" {
     try std.testing.expect(!try containsTestBlock("// test \"comment\" {}\nconst fixture = \"test {}\";"));
     try std.testing.expect(try containsTestBlock("test\n\"split\" {}"));
-    var imports = try ImportIterator.init("// @import(\"../src/fake.zig\")\nconst fixture = \"@import(\\\"../src/fake.zig\\\")\"; const real = @import ( \"../src/real.zig\" );");
+    try std.testing.expect(try containsProductionTestHook("const t = @import(\"testing.zig\",);"));
+    var imports = try ImportIterator.init("// @import(\"../src/fake.zig\")\nconst fixture = \"@import(\\\"../src/fake.zig\\\")\"; const real = @import ( \"../src/real.zig\" ); const extra = @import(\"extra.zig\",);");
     defer imports.deinit();
-    try std.testing.expectEqualStrings("../src/real.zig", imports.next().?);
+    try std.testing.expectEqualStrings("../src/real.zig", imports.next() orelse return error.MissingImport);
+    try std.testing.expectEqualStrings("extra.zig", imports.next() orelse return error.MissingImport);
     try std.testing.expect(imports.next() == null);
 }
 

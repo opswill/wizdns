@@ -8,8 +8,6 @@ const config = wizdns.config;
 test "config.loader diagnostics: invalid JSON line/column must be stable" {
     const allocator = std.testing.allocator;
 
-    // 中文说明：loader 内部使用 std.json.Scanner + Diagnostics。
-    // 这里直接复刻同一解析流程，断言行/列定位稳定（不依赖 debug print 输出）。
     const bad = @embedFile("../../fixtures/config/invalid_missing_comma.json");
 
     var diagnostics = std.json.Scanner.Diagnostics{};
@@ -20,24 +18,20 @@ test "config.loader diagnostics: invalid JSON line/column must be stable" {
     _ = std.json.parseFromTokenSource(std.json.Value, allocator, &scanner, .{}) catch |err| {
         try std.testing.expectEqual(error.SyntaxError, err);
 
-        // fixture 内容：第 3 行开头缺少逗号，错误通常定位在 "b" 的引号处。
-        // line/column 为 1-based。
+        // The missing comma is reported with one-based line and column numbers.
         try std.testing.expectEqual(@as(u32, 3), diagnostics.getLine());
         try std.testing.expectEqual(@as(u32, 3), diagnostics.getColumn());
         return;
     };
 
-    // 如果没有报错，说明 fixture 不再是非法 JSON。
     try std.testing.expect(false);
 }
 
 test "config.loader: invalid JSON still returns SyntaxError" {
     const allocator = std.testing.allocator;
 
-    // 中文说明：同时保证 loader.load 错误类型稳定。
     const bad = @embedFile("../../fixtures/config/invalid_missing_comma.json");
 
-    // 走 loader 的文件读取路径（保持与生产一致）。
     const tmpdir = @import("../../support/core/tmpdir.zig");
     var t = tmpdir.Tmp.init();
     defer t.deinit();
@@ -48,4 +42,51 @@ test "config.loader: invalid JSON still returns SyntaxError" {
     defer allocator.free(path);
 
     try std.testing.expectError(error.SyntaxError, config.loader.load(std.testing.io, allocator, path));
+}
+
+test "config.loader: preserve rule list errors and validate match before actions" {
+    const tmpdir = @import("../../support/core/tmpdir.zig");
+    var t = tmpdir.Tmp.init();
+    defer t.deinit();
+    const path = try t.pathAlloc(std.testing.allocator, "config.json");
+    defer std.testing.allocator.free(path);
+
+    const cases = [_]struct { field: []const u8, expected: anyerror }{
+        .{ .field = "\"request\":false", .expected = error.InvalidRequestType },
+        .{ .field = "\"response\":false", .expected = error.InvalidResponseType },
+        .{ .field = "\"request\":[false]", .expected = error.InvalidRequestType },
+        .{ .field = "\"response\":[false]", .expected = error.InvalidResponseEntryType },
+        .{ .field = "\"request\":[{}]", .expected = error.MissingMatch },
+        .{ .field = "\"response\":[{\"match\":{\"rcode\":[\"NOERROR\"]}}]", .expected = error.MissingActions },
+    };
+    for (cases) |case| {
+        var buf: [128]u8 = undefined;
+        const json = try std.mem.print(&buf, "{{\"rules\":[{{\"name\":\"r\",{s}}}]}}", .{case.field});
+        try tmpdir.writeFile(t.dir(), "config.json", json);
+        try std.testing.expectError(case.expected, config.loader.load(std.testing.io, std.testing.allocator, path));
+    }
+}
+
+test "config.loader: remote options preserve field errors and integer limits" {
+    const tmpdir = @import("../../support/core/tmpdir.zig");
+    var t = tmpdir.Tmp.init();
+    defer t.deinit();
+    const path = try t.pathAlloc(std.testing.allocator, "config.json");
+    defer std.testing.allocator.free(path);
+    const cases = [_]struct { field: []const u8, expected: anyerror }{
+        .{ .field = "\"cache_path\":false", .expected = error.InvalidResourceSource },
+        .{ .field = "\"timeout\":1", .expected = error.InvalidResourceSource },
+        .{ .field = "\"retry\":-1", .expected = error.InvalidResourceSource },
+        .{ .field = "\"retry\":4294967296", .expected = error.InvalidResourceSource },
+        .{ .field = "\"update_interval\":1", .expected = error.InvalidUpdateInterval },
+        .{ .field = "\"proxy\":{\"unknown\":true}", .expected = error.UnknownConfigField },
+    };
+    for (cases) |case| {
+        var buf: [256]u8 = undefined;
+        const json = try std.mem.print(&buf,
+            \\{{"resources":[{{"name":"list","type":"remote","format":"hosts","source":{{"url":"https://example.com",{s}}}}}]}}
+        , .{case.field});
+        try tmpdir.writeFile(t.dir(), "config.json", json);
+        try std.testing.expectError(case.expected, config.loader.load(std.testing.io, std.testing.allocator, path));
+    }
 }

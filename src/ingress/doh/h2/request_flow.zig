@@ -1,9 +1,8 @@
 // HTTP/2 DoH request validation and async query submission.
 
 const request_execute = @import("../request/execute.zig");
-const request_limits = @import("../request_limits.zig");
 const response_types = @import("../response/types.zig");
-const nghttp2 = @import("../../../platform/mod.zig").bindings.http2;
+const nghttp2 = platform.bindings.http2;
 const platform = @import("../../../platform/mod.zig");
 const runtime_common = @import("../../../runtime/listener/mod.zig");
 const logger = @import("../../../observability/logger.zig");
@@ -34,7 +33,7 @@ pub fn processRequest(
             return request_id;
         };
         conn.request_count += 1;
-        poller.stats.base.noteRequest();
+        poller.stats.noteRequest();
     } else {
         return error.ConnectionClosed;
     }
@@ -42,14 +41,13 @@ pub fn processRequest(
     if (logger.wouldLog(.debug)) {
         const method = state.method orelse .other;
         const path = state.pathSlice() orelse "";
-        const path_prefix = path[0..@min(path.len, request_limits.LOG_PATH_BYTES)];
         var peer_addr_buf: [dns_resolve.address_text_max_len]u8 = undefined;
         const peer_addr_str = runtime_common.peer_log.formatAddressText(&peer_addr_buf, &ctx.peer_addr);
         logger.debugWithId(
             scope,
             &request_id,
-            "收到请求: protocol=http2 peer={s} stream_id={d} method={s} path_prefix={s} body_len={d}",
-            .{ peer_addr_str, stream_id, method.asSlice(), path_prefix, state.bodySlice().len },
+            "收到请求: protocol=http2 peer={s} stream_id={d} method={s} path_len={d} body_len={d}",
+            .{ peer_addr_str, stream_id, method.asSlice(), path.len, state.bodySlice().len },
         );
     }
 

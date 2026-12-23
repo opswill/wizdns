@@ -122,7 +122,6 @@ test "config.validator: proxy username/password must appear together" {
 
     const lst = minimalListener(53611);
 
-    // 仅 username
     {
         const up = upstreamServerWithProxy("u1", "1.1.1.1", 53, .{
             .address = "127.0.0.1",
@@ -142,7 +141,6 @@ test "config.validator: proxy username/password must appear together" {
         try std.testing.expectError(error.InvalidProxyAuthConfig, config.validator.validate(&cfg, allocator));
     }
 
-    // 仅 password
     {
         const up = upstreamServerWithProxy("u1", "1.1.1.1", 53, .{
             .address = "127.0.0.1",

@@ -1,4 +1,4 @@
-// ingress/metrics_http/listener.zig - Metrics HTTP 管理端口监听器（单线程事件循环 + 进程指标采样）
+// HTTP listener for metrics and status requests.
 
 const std = @import("std");
 const platform = @import("../../platform/mod.zig");
@@ -35,7 +35,6 @@ const Phase = enum {
 
 const Connection = struct {
     allocator: std.mem.Allocator,
-    collector: *metrics_lib.MetricsCollector,
     // Borrowed after adoption; only OwnerLoop closes the registered socket.
     socket_fd: compat_socket.socket_t,
     phase: Phase = .reading,
@@ -46,14 +45,13 @@ const Connection = struct {
     req_len: usize = 0,
     response: std.ArrayList(u8) = .empty,
     response_off: usize = 0,
-    request_count: usize = 0,
+    request_count: u64 = 0,
     closed: bool = false,
 
-    fn init(allocator: std.mem.Allocator, collector: *metrics_lib.MetricsCollector, sock: compat_socket.socket_t) !*Connection {
+    fn init(allocator: std.mem.Allocator, sock: compat_socket.socket_t) !*Connection {
         const self = try allocator.create(Connection);
         self.* = .{
             .allocator = allocator,
-            .collector = collector,
             .socket_fd = sock,
             .deadline_ns = runtime_common.deadline.afterMs(CLIENT_IO_TIMEOUT_MS),
         };
@@ -61,13 +59,8 @@ const Connection = struct {
     }
 
     fn destroy(self: *Connection) void {
-        const allocator = self.allocator;
-        self.deinitResources();
-        allocator.destroy(self);
-    }
-
-    pub fn deinitResources(self: *Connection) void {
         self.response.deinit(self.allocator);
+        self.allocator.destroy(self);
     }
 };
 
@@ -79,10 +72,8 @@ const ServerLoop = struct {
     server_sock: compat_socket.socket_t,
     server_object: owner_loop.ObjectId,
     server_watch: owner_loop.WatchId,
-    server_retired: bool = false,
     stop_object: ?owner_loop.ObjectId = null,
     stop_watch: ?owner_loop.WatchId = null,
-    stop_retired: bool = true,
     active: usize = 0,
     accept_backoff_until_ns: ?u64 = null,
     stats: runtime_common.stream_stats.StreamPollerStats = .{},
@@ -108,7 +99,6 @@ const ServerLoop = struct {
 
         var stop_object: ?owner_loop.ObjectId = null;
         var stop_watch: ?owner_loop.WatchId = null;
-        var stop_retired = true;
         if (compat_signal.stopWakeupFd()) |stop_fd| {
             const obj = try owner.createObject();
             errdefer owner.releaseObject(obj) catch platform.compat.process.terminateFailure();
@@ -117,7 +107,6 @@ const ServerLoop = struct {
             try owner.setInterest(watch, .{ .read = true });
             stop_object = obj;
             stop_watch = watch;
-            stop_retired = false;
         }
 
         return .{
@@ -130,7 +119,6 @@ const ServerLoop = struct {
             .server_watch = server_watch,
             .stop_object = stop_object,
             .stop_watch = stop_watch,
-            .stop_retired = stop_retired,
         };
     }
 
@@ -144,61 +132,49 @@ const ServerLoop = struct {
         _ = diagnostics.report(SCOPE, "metrics_http", 0, self.owner.backend.info());
         defer _ = diagnostics.report(SCOPE, "metrics_http", 0, self.owner.backend.info());
 
-        var stop_started = false;
+        defer self.shutdown() catch |err| {
+            logger.err(SCOPE, "metrics HTTP 停止失败: error={s}", .{@errorName(err)});
+            platform.compat.process.terminateFailure();
+        };
+
         var next_sample_ns = compat_time.monotonicNs() + metrics_process.PROCESS_SAMPLE_INTERVAL_NS;
 
-        while (true) {
+        while (!compat_signal.shouldStop()) {
             const now_ns = compat_time.monotonicNs();
-            if (!stop_started and now_ns >= next_sample_ns) {
+            if (now_ns >= next_sample_ns) {
                 self.collector.process_sampler.recordCpuSample();
                 next_sample_ns = compat_time.monotonicNs() + metrics_process.PROCESS_SAMPLE_INTERVAL_NS;
             }
 
-            if (compat_signal.shouldStop() and !stop_started) {
-                self.beginStop();
-                stop_started = true;
-            }
-
-            if (!stop_started) {
-                if (self.accept_backoff_until_ns) |until_ns| {
-                    if (now_ns >= until_ns) {
-                        self.accept_backoff_until_ns = null;
-                        self.owner.setInterest(self.server_watch, .{ .read = true }) catch |err| return err;
-                    }
+            if (self.accept_backoff_until_ns) |until_ns| {
+                if (now_ns >= until_ns) {
+                    self.accept_backoff_until_ns = null;
+                    try self.owner.setInterest(self.server_watch, .{ .read = true });
                 }
             }
 
-            while (self.owner.nextReady()) |ready| {
-                if (std.meta.eql(ready.id, self.server_object)) {
-                    try self.handleServerReady(ready.id, stop_started);
-                    continue;
-                }
-                if (self.stop_object) |stop_obj| {
-                    if (std.meta.eql(ready.id, stop_obj)) {
-                        try self.handleStopReady(ready.id);
-                        continue;
-                    }
-                }
-                try self.handleClientReady(ready);
-            }
-
-            if (compat_signal.shouldStop() and !stop_started) continue;
-            if (stop_started and self.server_retired and self.stop_retired and self.active == 0) break;
-
-            const timeout_ms = self.computeWaitTimeoutMs(stop_started, next_sample_ns);
+            try self.dispatchReady(false);
+            if (compat_signal.shouldStop()) break;
+            const timeout_ms = self.computeWaitTimeoutMs(next_sample_ns);
             _ = diagnostics.report(SCOPE, "metrics_http", 0, self.owner.backend.info());
-            _ = self.owner.wait(timeout_ms) catch |err| {
-                if (err == error.Interrupted) continue;
-                return err;
-            };
+            _ = try self.owner.wait(timeout_ms);
             _ = diagnostics.report(SCOPE, "metrics_http", 0, self.owner.backend.info());
         }
-
-        runtime_common.stream_stats.logStreamPollerStats(SCOPE, "metrics_http", 0, &self.stats);
     }
 
-    fn computeWaitTimeoutMs(self: *const ServerLoop, stop_started: bool, next_sample_ns: u64) i32 {
-        if (stop_started) return -1;
+    fn dispatchReady(self: *ServerLoop, stopping: bool) !void {
+        while (self.owner.nextReady()) |ready| {
+            if (std.meta.eql(ready.id, self.server_object)) {
+                try self.handleServerReady(ready.id, stopping);
+            } else if (self.stop_object != null and std.meta.eql(ready.id, self.stop_object.?)) {
+                try self.handleStopReady(ready.id);
+            } else {
+                try self.handleClientReady(ready);
+            }
+        }
+    }
+
+    fn computeWaitTimeoutMs(self: *const ServerLoop, next_sample_ns: u64) i32 {
         const now_ns = compat_time.monotonicNs();
         var wait_ns = next_sample_ns -| now_ns;
         if (self.accept_backoff_until_ns) |until_ns| {
@@ -209,18 +185,17 @@ const ServerLoop = struct {
         return timeout_ms;
     }
 
-    fn beginStop(self: *ServerLoop) void {
-        if (!self.server_retired) {
-            self.owner.closeSocket(self.server_watch) catch platform.compat.process.terminateFailure();
-        }
-        if (self.stop_watch) |watch| {
-            if (!self.stop_retired) {
-                self.owner.detachSocket(watch) catch platform.compat.process.terminateFailure();
-            }
-        }
+    fn shutdown(self: *ServerLoop) !void {
+        try self.owner.closeSocket(self.server_watch);
+        if (self.stop_watch) |watch| try self.owner.detachSocket(watch);
         for (self.connections) |maybe| {
-            if (maybe) |conn| self.closeConnection(conn, .stopping, "listener stopping");
+            if (maybe) |conn| self.closeConnection(conn, .stopping);
         }
+        while (self.owner.object_count != 0) {
+            _ = try self.owner.wait(-1);
+            try self.dispatchReady(true);
+        }
+        runtime_common.stream_stats.logStreamPollerStats(SCOPE, "metrics_http", 0, &self.stats);
     }
 
     fn handleServerReady(self: *ServerLoop, id: owner_loop.ObjectId, stop_started: bool) !void {
@@ -237,7 +212,6 @@ const ServerLoop = struct {
         };
         if (retired) {
             try self.owner.releaseObject(self.server_object);
-            self.server_retired = true;
             return;
         }
         if (stop_started) return;
@@ -254,16 +228,14 @@ const ServerLoop = struct {
         };
         if (detached) {
             try self.owner.releaseObject(id);
-            self.stop_retired = true;
         }
     }
 
     fn acceptPending(self: *ServerLoop) !void {
         var peer_storage: compat_socket.sockaddr_storage = std.mem.zeroes(compat_socket.sockaddr_storage);
-        var peer_len: compat_socket.socklen_t = @sizeOf(compat_socket.sockaddr_storage);
 
         while (!compat_signal.shouldStop()) {
-            peer_len = @sizeOf(compat_socket.sockaddr_storage);
+            var peer_len: compat_socket.socklen_t = @sizeOf(compat_socket.sockaddr_storage);
             const client_sock = compat_socket.acceptNonBlockingCloseOnExec(self.server_sock, @ptrCast(&peer_storage), &peer_len) catch |err| {
                 if (err == error.WouldBlock) break;
                 if (err == error.Interrupted) continue;
@@ -271,7 +243,7 @@ const ServerLoop = struct {
                 if (err == error.ProcessFdQuotaExceeded or err == error.SystemFdQuotaExceeded or err == error.SystemResources) {
                     logger.warn(SCOPE, "metrics accept 遇到资源不足，短暂退避: error={s}", .{@errorName(err)});
                     self.accept_backoff_until_ns = compat_time.monotonicNs() + FD_EXHAUSTION_BACKOFF_NS;
-                    self.owner.setInterest(self.server_watch, .{ .read = false }) catch {};
+                    try self.owner.setInterest(self.server_watch, .{ .read = false });
                     break;
                 }
                 return err;
@@ -286,7 +258,7 @@ const ServerLoop = struct {
             compat_socket.close(client_sock);
             return;
         }
-        const conn = Connection.init(self.allocator, self.collector, client_sock) catch {
+        const conn = Connection.init(self.allocator, client_sock) catch {
             compat_socket.close(client_sock);
             return;
         };
@@ -306,8 +278,8 @@ const ServerLoop = struct {
         self.connections[object.slot] = conn;
         self.active += 1;
         self.stats.noteAccepted(self.active);
-        self.owner.setInterest(watch, .{ .read = true }) catch |err| {
-            self.closeConnection(conn, .internal_error, @errorName(err));
+        self.owner.setInterest(watch, .{ .read = true }) catch {
+            self.closeConnection(conn, .internal_error);
             return;
         };
         self.owner.setDeadline(object, conn.deadline_ns) catch platform.compat.process.terminateFailure();
@@ -333,14 +305,14 @@ const ServerLoop = struct {
         }
         if (conn.closed) return;
         if (ready.reasons.timer) {
-            self.closeConnection(conn, .timeout, "连接超时");
+            self.closeConnection(conn, .timeout);
             return;
         }
         if (ready.reasons.work or flags.read or flags.terminal or flags.failed) self.driveReadable(conn);
         if (ready.reasons.work or flags.write or flags.terminal or flags.failed or conn.phase == .writing) self.driveWritable(conn);
         if (!conn.closed) {
-            self.owner.setInterest(conn.watch, .{ .read = conn.phase == .reading, .write = conn.phase == .writing }) catch |err| {
-                self.closeConnection(conn, .internal_error, @errorName(err));
+            self.owner.setInterest(conn.watch, .{ .read = conn.phase == .reading, .write = conn.phase == .writing }) catch {
+                self.closeConnection(conn, .internal_error);
                 return;
             };
             try self.owner.setDeadline(conn.object, conn.deadline_ns);
@@ -352,11 +324,11 @@ const ServerLoop = struct {
             const search_start = conn.req_len -| 3;
             const n = compat_net.recv(conn.socket_fd, conn.req_buf[conn.req_len..], 0) catch |err| {
                 if (err == error.WouldBlock) return;
-                self.closeConnection(conn, driveErrorReason(err), @errorName(err));
+                self.closeConnection(conn, driveErrorReason(err));
                 return;
             };
             if (n == 0) {
-                self.closeConnection(conn, .peer_eof, "对端 EOF");
+                self.closeConnection(conn, .peer_eof);
                 return;
             }
 
@@ -365,7 +337,7 @@ const ServerLoop = struct {
             if (std.mem.find(u8, conn.req_buf[search_start..conn.req_len], "\r\n\r\n") == null) {
                 if (conn.req_len == conn.req_buf.len) {
                     http_response.prepareHeaderTooLarge(conn.allocator, &conn.response, &conn.response_off) catch {
-                        self.closeConnection(conn, .internal_error, "构造 header too large 响应失败");
+                        self.closeConnection(conn, .internal_error);
                         return;
                     };
                     conn.phase = .writing;
@@ -374,9 +346,9 @@ const ServerLoop = struct {
                 continue;
             }
 
-            http_response.prepareResponse(conn.allocator, &conn.response, &conn.response_off, conn.collector, conn.req_buf[0..conn.req_len], SCOPE) catch |err| {
+            http_response.prepareResponse(conn.allocator, &conn.response, &conn.response_off, self.collector, conn.req_buf[0..conn.req_len], SCOPE) catch |err| {
                 logger.err(SCOPE, "构造 metrics HTTP 响应失败: error={s}", .{@errorName(err)});
-                self.closeConnection(conn, .internal_error, "构造响应失败");
+                self.closeConnection(conn, .internal_error);
                 return;
             };
             conn.request_count += 1;
@@ -389,17 +361,17 @@ const ServerLoop = struct {
     fn driveWritable(self: *ServerLoop, conn: *Connection) void {
         while (!conn.closed and conn.phase == .writing) {
             if (conn.response_off >= conn.response.items.len) {
-                self.closeConnection(conn, .completed, "响应完成");
+                self.closeConnection(conn, .completed);
                 return;
             }
 
             const n = compat_net.send(conn.socket_fd, conn.response.items[conn.response_off..], 0) catch |err| {
                 if (err == error.WouldBlock) return;
-                self.closeConnection(conn, driveErrorReason(err), @errorName(err));
+                self.closeConnection(conn, driveErrorReason(err));
                 return;
             };
             if (n == 0) {
-                self.closeConnection(conn, .write_error, "写入响应失败");
+                self.closeConnection(conn, .write_error);
                 return;
             }
             conn.response_off += n;
@@ -407,7 +379,7 @@ const ServerLoop = struct {
         }
     }
 
-    fn closeConnection(self: *ServerLoop, conn: *Connection, reason: stream_connection.StreamCloseReason, _: []const u8) void {
+    fn closeConnection(self: *ServerLoop, conn: *Connection, reason: stream_connection.StreamCloseReason) void {
         if (conn.closed) return;
         conn.closed = true;
         self.stats.noteClose(reason, conn.request_count);
@@ -450,9 +422,11 @@ pub fn runSafeWithStartupLatch(
     allocator: std.mem.Allocator,
 ) void {
     runWithStartupLatch(addr, collector, startup_latch, allocator) catch |err| {
-        logger.err(SCOPE, "Metrics HTTP 管理端口启动失败: error={s}", .{@errorName(err)});
         if (startup_latch.ready_count.load(.acquire) == 0) {
+            logger.err(SCOPE, "Metrics HTTP 管理端口启动失败: error={s}", .{@errorName(err)});
             startup_latch.markFailed();
+        } else {
+            logger.err(SCOPE, "Metrics HTTP 管理端口运行失败: error={s}", .{@errorName(err)});
         }
         compat_signal.requestFailure();
     };

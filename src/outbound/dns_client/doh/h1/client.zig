@@ -179,38 +179,27 @@ pub const Doh1Client = struct {
 
     pub fn takeReadyResult(self: *Self, allocator: std.mem.Allocator) !?ReadyResult {
         const handle = self.ready_requests.pop() orelse return null;
-        const token = handle.token;
-        const result = self.pollAsyncResult(handle, allocator) catch |err| {
-            doh1_request_pool.release(self, handle);
-            return .{ .token = token, .result = .{ .failed = err } };
+        defer doh1_request_pool.release(self, handle);
+        const body = self.takeResponseBody(handle, allocator) catch |err| {
+            return .{ .token = handle.token, .result = .{ .failed = err } };
         };
-        return .{ .token = token, .result = result };
+        return .{ .token = handle.token, .result = .{ .ready = body } };
     }
 
-    fn pollAsyncResult(self: *Self, handle: *AsyncHandle, allocator: std.mem.Allocator) !AsyncPollResult {
-        const done = handle.reaped and (handle.response_complete or handle.failed != null);
-        if (!done) handle.failed = error.InvalidReadyState;
-
-        if (handle.failed) |err| {
-            doh1_request_pool.release(self, handle);
-            return .{ .failed = err };
-        }
+    fn takeResponseBody(self: *Self, handle: *AsyncHandle, allocator: std.mem.Allocator) ![]u8 {
+        if (!handle.reaped) return error.InvalidReadyState;
+        if (handle.failed) |err| return err;
+        if (!handle.response_complete) return error.InvalidReadyState;
         if (handle.status_code != 200) {
             logger.warn(SCOPE, "DoH HTTP/1.1 错误响应: upstream={s} status={d}", .{ self.config.address, handle.status_code });
-            doh1_request_pool.release(self, handle);
-            return .{ .failed = error.HttpError };
+            return error.HttpError;
         }
 
-        const original_dns_id = handle.original_dns_id;
         const response = try doh1_http.materializeDnsBody(allocator, handle);
-        doh1_request_pool.release(self, handle);
-
-        if (response.len < 2) {
-            allocator.free(response);
-            return .{ .failed = error.EmptyResponse };
-        }
-        packet.transaction_id.writeAssumeCapacity(response, original_dns_id);
-        return .{ .ready = response };
+        errdefer allocator.free(response);
+        if (response.len < 2) return error.EmptyResponse;
+        packet.transaction_id.writeAssumeCapacity(response, handle.original_dns_id);
+        return response;
     }
 
     pub fn readyCount(self: *const Self) usize {
@@ -273,6 +262,10 @@ pub const Doh1Client = struct {
         return .{ .fd = fd orelse return null, .interest = interest };
     }
 
+    fn canRead(self: *const Self, session: *const TLSSession, readable: bool, writable: bool) bool {
+        return readable or (writable and self.pending_io_wait == .write) or session.hasPendingPlaintext();
+    }
+
     /// Use the owner's monotonic timestamp for this turn's idle/connection decisions.
     pub fn drive(self: *Self, now_ns: u64, readable: bool, writable: bool) !void {
         while (true) {
@@ -283,7 +276,7 @@ pub const Doh1Client = struct {
                         return;
                     }
                     const session = &(self.tls_session orelse return error.ProtocolHandlerNotInitialized);
-                    if (readable or (writable and self.pending_io_wait == .write) or session.hasPendingPlaintext()) {
+                    if (self.canRead(session, readable, writable)) {
                         var scratch: [1]u8 = undefined;
                         _ = session.read(&scratch) catch |err| switch (err) {
                             error.WouldBlockRead => {
@@ -357,8 +350,8 @@ pub const Doh1Client = struct {
                 self.pending_io_wait = .none;
             }
 
-            if (!readable and !session.hasPendingPlaintext()) {
-                self.pending_io_wait = .read;
+            if (!self.canRead(session, readable, writable)) {
+                if (self.pending_io_wait == .none) self.pending_io_wait = .read;
                 return;
             }
 
@@ -477,8 +470,7 @@ pub const Doh1Client = struct {
 
         while (true) {
             try req.response_data.ensureUnusedCapacity(self.allocator, 4096);
-            const spare = req.response_data.unusedCapacitySlice();
-            const n = session.read(spare[0..@min(spare.len, 4096)]) catch |err| return err;
+            const n = try session.read(req.response_data.unusedCapacitySlice()[0..4096]);
             if (n == 0) {
                 if (req.header_len != 0 and req.body_mode == .close_delimited) {
                     req.body_len = req.response_data.items.len - req.header_len;
@@ -491,7 +483,7 @@ pub const Doh1Client = struct {
 
             req.response_data.items.len += n;
             self.last_used_ns = now_ns;
-            if (try self.tryFinalizeResponse(req)) return;
+            if (try tryFinalizeResponse(req)) return;
             if (req.header_len != 0 and req.body_mode == .close_delimited and req.response_data.items.len - req.header_len > packet.framing.MAX_PAYLOAD_BYTES) {
                 return error.PayloadTooLarge;
             }
@@ -499,8 +491,7 @@ pub const Doh1Client = struct {
         }
     }
 
-    fn tryFinalizeResponse(self: *Self, req: *RequestContext) !bool {
-        _ = self;
+    fn tryFinalizeResponse(req: *RequestContext) !bool {
         if (req.header_len == 0) {
             while (true) {
                 req.header_len = (try http1_wire.findHeaderBlockEnd(req.response_data.items)) orelse return false;

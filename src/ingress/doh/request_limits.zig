@@ -7,4 +7,3 @@ pub const MAX_HEADER_BYTES: usize = 32 * 1024;
 pub const MAX_HEADER_FIELDS: usize = 128;
 pub const INLINE_BODY_BYTES: usize = 512;
 pub const INLINE_GET_DECODE_BYTES: usize = 512;
-pub const LOG_PATH_BYTES: usize = 120;

@@ -36,8 +36,9 @@ pub const DotAsyncDriver = struct {
     tls_session: ?TLSSession = null,
     tls_session_cache: ClientSessionCache = .{},
     phase: Phase = .idle,
-    want_read: bool = false,
-    want_write: bool = false,
+    handshake_interest: async_driver.DriverInterest = .{},
+    write_needs_read: bool = false,
+    read_needs_write: bool = false,
     last_used_ns: u64 = 0,
     response_reader: framed_dns.ResponseReader = .{},
     connection_reuse_total: u64 = 0,
@@ -160,23 +161,16 @@ pub const DotAsyncDriver = struct {
                     interest.write = true;
                 }
             },
-            .handshaking => {
-                interest.read = self.want_read;
-                interest.write = self.want_write;
-            },
+            .handshaking => interest = self.handshake_interest,
             .active => {
-                interest.read = self.want_read;
-                interest.write = self.want_write;
-                var next = self.requests.inflight.head;
-                while (next) |active| : (next = active.pending_link.next) {
-                    if (active.send_off < active.framed_query.len) {
-                        interest.write = true;
-                    }
-                    if (active == self.requests.inflight.head.? and active.send_off >= active.framed_query.len and (active.response == null or active.response_off < active.response.?.len)) {
-                        interest.read = true;
-                    }
+                if (self.requests.inflight.head) |head| {
+                    // Writes advance in order, even when responses arrive out of order.
+                    const tail = self.requests.inflight.tail.?;
+                    const sending = tail.send_off < tail.framed_query.len;
+                    const receiving = head.send_off == head.framed_query.len;
+                    interest.read = self.write_needs_read or (receiving and !self.read_needs_write);
+                    interest.write = self.read_needs_write or (sending and !self.write_needs_read);
                 }
-                return .{ .fd = fd orelse return null, .interest = interest };
             },
             .idle => {},
         }
@@ -258,8 +252,6 @@ pub const DotAsyncDriver = struct {
             self.socket_generation +%= 1;
         }
         self.phase = .connecting;
-        self.want_read = false;
-        self.want_write = true;
     }
 
     fn finishConnect(self: *DotAsyncDriver) !void {
@@ -273,8 +265,7 @@ pub const DotAsyncDriver = struct {
 
         self.tls_session = tls_session;
         self.phase = .handshaking;
-        self.want_read = true;
-        self.want_write = true;
+        self.handshake_interest = .{ .read = true, .write = true };
     }
 
     fn driveIo(self: *DotAsyncDriver, now_ns: u64, readable: bool, writable: bool, terminal: bool) !void {
@@ -306,20 +297,16 @@ pub const DotAsyncDriver = struct {
                     const session = &self.tls_session.?;
                     switch (try dot_session.driveHandshake(session)) {
                         .need_read => {
-                            self.want_read = true;
-                            self.want_write = false;
+                            self.handshake_interest = .{ .read = true };
                             return;
                         },
                         .need_write => {
-                            self.want_read = false;
-                            self.want_write = true;
+                            self.handshake_interest = .{ .write = true };
                             return;
                         },
                         .active => {},
                     }
                     self.phase = .active;
-                    self.want_read = false;
-                    self.want_write = false;
                     self.last_used_ns = now_ns;
                     logger.debug(SCOPE, "DoT TLS 握手完成: upstream={s}:{d}", .{ self.config.address, self.config.port });
                     if (self.requests.inflight.len == 0) {
@@ -331,36 +318,28 @@ pub const DotAsyncDriver = struct {
                     if (self.requests.inflight.len == 0) return;
 
                     const session = &self.tls_session.?;
-                    var write_ctx = WriteContext{ .driver = self, .session = session, .now_ns = now_ns };
-                    const flush_result = try framed_dns.flushInflightWrites(self.requests.inflight.head, &write_ctx, writeTlsBytes);
-                    const write_want_read = flush_result == .blocked_read;
-                    const write_want_write = flush_result == .blocked_write;
-
                     const active = self.requests.inflight.head.?;
-                    if (active.send_off < active.framed_query.len) {
-                        self.want_read = write_want_read;
-                        self.want_write = write_want_write;
-                        return;
+                    if (!self.write_needs_read or readable) {
+                        var write_ctx = WriteContext{ .driver = self, .session = session, .now_ns = now_ns };
+                        const result = try framed_dns.flushInflightWrites(active, &write_ctx, writeTlsBytes);
+                        self.write_needs_read = result == .blocked_read;
                     }
+                    if (active.send_off < active.framed_query.len) return;
 
-                    if (!readable and !self.response_reader.hasBuffered() and !session.hasPendingPlaintext()) {
-                        self.want_read = write_want_read;
-                        self.want_write = write_want_write;
-                        return;
-                    }
+                    const can_read = readable or (self.read_needs_write and writable);
+                    if (!can_read and !self.response_reader.hasBuffered() and !session.hasPendingPlaintext()) return;
 
-                    self.response_reader.readResponse(self.requests.objects.allocator, active, self, readResponseBytes) catch |err| {
-                        if (err == error.WouldBlockRead or err == error.WouldBlockWrite) {
-                            self.want_read = write_want_read or (err == error.WouldBlockRead);
-                            self.want_write = write_want_write or (err == error.WouldBlockWrite);
+                    self.read_needs_write = false;
+                    self.response_reader.readResponse(self.requests.objects.allocator, active, self, readResponseBytes) catch |err| switch (err) {
+                        error.WouldBlockRead => return,
+                        error.WouldBlockWrite => {
+                            self.read_needs_write = true;
                             return;
-                        }
-                        return err;
+                        },
+                        else => return err,
                     };
 
                     self.last_used_ns = now_ns;
-                    self.want_read = write_want_read;
-                    self.want_write = write_want_write;
                     try self.requests.completeResponse();
                     try self.maybeStartNext(now_ns);
                     if (self.phase != .active or self.requests.inflight.len == 0) return;
@@ -396,8 +375,6 @@ pub const DotAsyncDriver = struct {
     fn readResponseBytes(self: *DotAsyncDriver, buffer: []u8) !usize {
         const count = try self.tls_session.?.read(buffer);
         if (count == 0) return error.EndOfStream;
-        self.want_read = false;
-        self.want_write = false;
         return count;
     }
 
@@ -416,7 +393,6 @@ pub const DotAsyncDriver = struct {
                 return;
             },
         };
-        // 发查询前检测对端是否已关闭（TLS close_notify 或异常数据）；关闭后 ensureConnection 立即重连。
         self.closeConnection();
     }
 
@@ -452,8 +428,8 @@ pub const DotAsyncDriver = struct {
         dot_session.close(self.config.socket_retirement, &self.tls_session, &self.socket_fd);
         if (had_connection) self.socket_generation +%= 1;
         self.phase = .idle;
-        self.want_read = false;
-        self.want_write = false;
+        self.read_needs_write = false;
+        self.write_needs_read = false;
     }
 
     fn deinitImpl(ptr: *anyopaque) void {

@@ -1,4 +1,4 @@
-// ingress/tcp/listener.zig - 传统 DNS over TCP 监听器
+// DNS over TCP listener.
 
 const std = @import("std");
 const query_mod = @import("../../query/mod.zig");
@@ -9,7 +9,6 @@ const metrics_lib = @import("../../observability/metrics.zig");
 const logger = @import("../../observability/logger.zig");
 const shared_queue = @import("../../runtime/shared_queue.zig");
 const runtime_common = @import("../../runtime/listener/mod.zig");
-const dns_stream_metrics = @import("../dns_stream/runtime_metrics.zig");
 const dns_stream_query_flow = @import("../dns_stream/query_flow.zig");
 const dns_stream_vtable = @import("../dns_stream/vtable.zig");
 const dns_stream_listener = @import("../dns_stream/length_prefixed.zig");
@@ -27,7 +26,6 @@ const platform = @import("../../platform/mod.zig");
 
 const compat_socket = platform.compat.socket;
 const compat_net = platform.compat.net;
-const compat_time = platform.compat.time;
 const dns_resolve = platform.compat.dns_resolve;
 
 const SCOPE = "listener.tcp";
@@ -53,7 +51,6 @@ const ResultQueue = @import("../../runtime/owner_mailbox.zig").Mailbox(noreturn,
 const MailboxEvent = ResultQueue.Message;
 
 const Connection = struct {
-    io: std.Io,
     allocator: std.mem.Allocator,
     poller: *Poller,
     dispatcher: *query_mod.Dispatcher,
@@ -82,13 +79,13 @@ const Connection = struct {
     response_body_off: usize = 0,
 
     current_request_id: [8]u8 = @splat(0),
-    request_count: usize = 0,
+    request_count: u64 = 0,
     operation: query_operation.Operation = query_operation.Operation.init(),
 
     receiver: ?ResultQueue.Receiver = null,
-    query_refs: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    reaped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    query_refs: std.atomic.Value(usize) = .init(0),
+    closed: std.atomic.Value(bool) = .init(false),
+    reaped: std.atomic.Value(bool) = .init(false),
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -100,7 +97,6 @@ const Connection = struct {
     ) !*Connection {
         const self = try allocator.create(Connection);
         self.* = .{
-            .io = poller.io,
             .allocator = allocator,
             .poller = poller,
             .dispatcher = dispatcher,
@@ -144,7 +140,7 @@ const Connection = struct {
 
 const PollerStats = runtime_common.stream_stats.StreamPollerStats;
 
-const QueryFlow = dns_stream_query_flow.Handler(struct {
+const Flow = dns_stream_query_flow.Handler(struct {
     pub const scope = SCOPE;
     pub const protocol_log = "tcp";
     pub const Poller = TcpPoller;
@@ -152,41 +148,30 @@ const QueryFlow = dns_stream_query_flow.Handler(struct {
     pub const Address = dns_resolve;
     pub const ResultEvent = AsyncResultEvent;
 
-    pub const driveResponse = tcpDriveWritable;
+    pub const driveResponse = writeFrame;
     pub const appendCompletion = appendAsyncCompletion;
-    pub const updatePollRegistration = listenerUpdatePollRegistration;
-    pub const closeConnection = listenerCloseConnection;
-    pub const finalizeClosedConnection = listenerFinalizeClosedConnection;
+    pub const updatePollRegistration = refreshRegistration;
+    pub const closeConnection = closeStream;
+    pub const finalizeClosedConnection = finalizeStream;
 });
 
 const TCP_STREAM_VTABLE = dns_stream_vtable.make(struct {
     pub const Poller = TcpPoller;
     pub const Conn = Connection;
-    pub fn deinitConnection(conn: *Connection) void {
-        stream_connection.destroy(conn);
-    }
 
     pub fn currentState(conn: *Connection) stream_connection.StreamConnectionState {
         return .{
             .socket_fd = conn.socket_fd,
             .peer_addr = conn.peer_addr,
-            .interest = switch (conn.phase) {
-                .reading_len, .reading_body => if (conn.wait_write) .writable() else .readable(),
-                .waiting_query => .none(),
-                .writing => if (conn.wait_write) .writable() else .readable(),
-            },
+            .interest = if (conn.phase == .waiting_query) .none() else if (conn.wait_write) .writable() else .readable(),
             .deadline_ns = conn.deadline_ns,
             .closed = conn.closed.load(.acquire),
         };
     }
 
-    pub fn driveReadable(poller: *TcpPoller, conn: *Connection) void {
-        tcpDriveReadable(poller, conn);
-    }
+    pub const driveReadable = readFrames;
 
-    pub fn driveWritable(poller: *TcpPoller, conn: *Connection) void {
-        tcpDriveWritable(poller, conn);
-    }
+    pub const driveWritable = writeFrame;
 
     pub fn startClose(poller: *TcpPoller, conn: *Connection, reason: stream_connection.StreamCloseReason) void {
         if (!conn.closed.swap(true, .acq_rel)) {
@@ -198,10 +183,6 @@ const TCP_STREAM_VTABLE = dns_stream_vtable.make(struct {
         conn.operation.cancel();
         conn.deadline_ns = null;
         conn.cleanupResponse();
-    }
-
-    pub fn isFullyDrained(conn: *Connection) bool {
-        return conn.closed.load(.acquire) and conn.query_refs.load(.acquire) == 0;
     }
 });
 
@@ -216,16 +197,17 @@ const Poller = dns_stream_poller_state.Poller(struct {
     pub const AsyncEvent = AsyncResultEvent;
     pub const Stats = PollerStats;
 
-    pub const runMain = pollerMain;
-
-    pub fn drainIncomingQueue(queue: *IncomingQueue) void {
-        stream_acceptor.drainAcceptedQueue(queue);
-    }
+    pub const scope = SCOPE;
+    pub const protocol = "TCP";
+    pub const vtable = TCP_STREAM_VTABLE;
+    pub const initIncoming = initIncomingConnection;
+    pub const appendIncoming = appendIncomingConnection;
+    pub const timeoutLabel = timeoutReasonLabel;
+    pub const QueryFlow = Flow;
 });
 const TcpPoller = Poller;
 
-const PollerPool = dns_stream_poller_pool.Pool(Poller, stream_acceptor.AcceptedConnectionJob);
-const MetricsRuntimeCtx = dns_stream_metrics.RuntimeContext(PollerPool);
+const PollerPool = dns_stream_poller_pool.Pool(Poller);
 
 pub fn run(
     addr: dns_resolve.Address,
@@ -235,137 +217,21 @@ pub fn run(
     runtime_core: listener_limits.ListenerRuntime,
     allocator: std.mem.Allocator,
 ) !void {
-    const runtime_budget = runtime_core;
-    var runtime = try stream_runtime.Runtime.init(allocator, .{
-        .poller_count = runtime_budget.workers,
-    }, context.connections);
-    defer runtime.deinit();
-    runtime.configureAdmissionBudget(context.queries, (2 * runtime_budget.capacity));
-    runtime.runtime_metrics.report_query_capacity = context.report_query_capacity;
-    var metrics_runtime_ctx = MetricsRuntimeCtx{
-        .runtime = &runtime,
-    };
-    const runtime_metrics_collector = metrics_registry.metricsCollector();
-    defer if (runtime_metrics_collector) |collector| collector.detachListenerRuntime(listener_name, @ptrCast(&metrics_runtime_ctx));
-
-    const RunInitCtx = struct {
-        allocator: std.mem.Allocator,
-        runtime: *stream_runtime.Runtime,
-        runtime_budget: listener_limits.ListenerRuntime,
-        dispatcher: *query_mod.Dispatcher,
-        listener_name: []const u8,
-        metrics_runtime_ctx: *MetricsRuntimeCtx,
-        metrics_collector: ?*metrics_lib.MetricsCollector,
-
-        pub fn beforeStop(self: @This()) void {
-            if (self.metrics_collector) |collector| {
-                collector.detachListenerRuntime(self.listener_name, @ptrCast(self.metrics_runtime_ctx));
-            }
-            self.metrics_runtime_ctx.poller_pool = null;
-        }
-    };
-
-    try stream_runtime.runPollerPoolRuntime(PollerPool, &runtime, SCOPE, "TCP", addr, listener_name, context.startup_latch, RunInitCtx{
-        .allocator = allocator,
-        .runtime = &runtime,
-        .runtime_budget = runtime_budget,
-        .dispatcher = dispatcher,
-        .listener_name = listener_name,
-        .metrics_runtime_ctx = &metrics_runtime_ctx,
-        .metrics_collector = runtime_metrics_collector,
-    }, struct {
-        fn f(pool: *PollerPool, init_ctx: RunInitCtx) !void {
-            try pool.init(init_ctx.allocator, init_ctx.runtime, init_ctx.runtime_budget, init_ctx.dispatcher, init_ctx.listener_name, {});
-            init_ctx.metrics_runtime_ctx.poller_pool = pool;
-            if (init_ctx.metrics_collector) |collector| {
-                collector.attachListenerRuntime(init_ctx.listener_name, @ptrCast(init_ctx.metrics_runtime_ctx), MetricsRuntimeCtx.snapshot);
-            }
-        }
-    }.f);
+    try PollerPool.run(SCOPE, "TCP", addr, dispatcher, listener_name, context, runtime_core, allocator, {});
 }
 
-fn pollerMain(poller: *Poller) void {
-    stream_runtime.runSharedPollerLoop(
-        poller,
-        SCOPE,
-        "TCP",
-        struct {
-            fn f(loop: *Poller) void {
-                processIncoming(loop);
-                processReadyResults(loop);
-                stream_vtable_runtime.expireVTableDeadlines(Connection, loop, SCOPE, "TCP", TCP_STREAM_VTABLE, @ptrCast(loop), compat_time.monotonicNs(), timeoutReason, timeoutReasonLabel);
-            }
-        }.f,
-        struct {
-            fn f(loop: *Poller) void {
-                if (loop.stopping.load(.seq_cst) and !loop.stop_closed_once) {
-                    loop.results.requestStop(&loop.event_backend.loop) catch platform.compat.process.terminateFailure();
-                    closeAllOpenConnections(loop);
-                    loop.stop_closed_once = true;
-                }
-            }
-        }.f,
-        struct {
-            fn f(loop: *Poller) bool {
-                return loop.stopping.load(.seq_cst) and loop.all_conns.len == 0 and loop.incoming.len() == 0 and loop.results.state().live == 0;
-            }
-        }.f,
-        struct {
-            fn f(loop: *Poller, _: u64) i32 {
-                if (loop.incoming.len() != 0 or loop.results.hasPending()) return 0;
-                return -1;
-            }
-        }.f,
-        struct {
-            fn f(loop: *Poller) void {
-                stream_vtable_runtime.handleAllVTablePollEvents(Connection, loop, SCOPE, "TCP", TCP_STREAM_VTABLE, @ptrCast(loop), driveErrorReason);
-            }
-        }.f,
-        struct {
-            fn f(loop: *Poller) void {
-                closeAllOpenConnections(loop);
-                processReadyResults(loop);
-                runtime_common.stream_stats.logStreamPollerStats(SCOPE, "TCP", loop.poller_id, &loop.stats);
-            }
-        }.f,
-    ) catch platform.compat.process.terminateFailure();
-}
-
-fn processIncoming(poller: *Poller) void {
-    stream_acceptor.processIncomingAccepted(
-        poller,
-        &poller.incoming,
-        &poller.incoming_drain,
-        initIncomingConnection,
-        appendIncomingConnection,
-        stream_connection.destroy,
-    );
-}
-
-fn processReadyResults(poller: *Poller) void {
-    QueryFlow.processReadyResults(poller);
-}
-
-fn tcpDriveReadable(poller: *Poller, conn: *Connection) void {
-    driveReadable(poller, conn);
-}
-
-fn tcpDriveWritable(poller: *Poller, conn: *Connection) void {
-    driveWritable(poller, conn);
-}
-
-fn driveReadable(poller: *Poller, conn: *Connection) void {
+fn readFrames(poller: *Poller, conn: *Connection) void {
     for (0..platform.compat.events.MAX_BATCH_EVENTS) |_| {
-        const submitted = dns_stream_listener.driveLengthPrefixedReadable(Poller, Connection, poller, conn, plainRead, submitQuery, updatePollRegistration, closeConnection);
+        const submitted = dns_stream_listener.driveLengthPrefixedReadable(Poller, Connection, poller, conn, plainRead, Flow.submitQuery, refreshRegistration, closeStream);
         if (!submitted or !runtime_common.stream_poller.hasLiveConnPointer(poller, conn)) return;
-        if (!conn.closed.load(.acquire) and conn.phase == .writing) driveWritable(poller, conn);
+        if (!conn.closed.load(.acquire) and conn.phase == .writing) writeFrame(poller, conn);
         if (!runtime_common.stream_poller.hasLiveConnPointer(poller, conn)) return;
         if (conn.closed.load(.acquire) or conn.phase != .reading_len or !conn.input.hasBuffered()) return;
     }
 }
 
-fn driveWritable(poller: *Poller, conn: *Connection) void {
-    dns_stream_listener.driveLengthPrefixedWritable(Poller, Connection, poller, conn, SCOPE, "tcp", plainWrite, updatePollRegistration, closeConnection);
+fn writeFrame(poller: *Poller, conn: *Connection) void {
+    dns_stream_listener.driveLengthPrefixedWritable(Poller, Connection, poller, conn, SCOPE, "tcp", plainWrite, refreshRegistration, closeStream);
 }
 
 fn plainRead(conn: *Connection, buf: []u8) !usize {
@@ -376,31 +242,19 @@ fn plainWrite(conn: *Connection, buf: []const u8) !usize {
     return compat_net.send(conn.socket_fd, buf, 0);
 }
 
-fn submitQuery(poller: *Poller, conn: *Connection) void {
-    QueryFlow.submitQuery(poller, conn);
-}
-
 fn appendAsyncCompletion(conn: *Connection, generation: u64, completion: upstream_operation.UpstreamCompletion) void {
     conn.poller.enqueueResult(.{ .conn = conn, .generation = generation, .completion = completion });
 }
 
-fn closeConnection(poller: *Poller, conn: *Connection, close_reason: stream_connection.StreamCloseReason, reason: []const u8) void {
+fn closeStream(poller: *Poller, conn: *Connection, close_reason: stream_connection.StreamCloseReason, reason: []const u8) void {
     stream_vtable_runtime.closeVTableConnection(Connection, poller, SCOPE, "TCP", TCP_STREAM_VTABLE, @ptrCast(poller), conn, close_reason, reason);
 }
 
-fn closeAllOpenConnections(poller: *Poller) void {
-    stream_vtable_runtime.closeAllOpenVTableConnections(Connection, poller, SCOPE, "TCP", TCP_STREAM_VTABLE, @ptrCast(poller), .stopping, "listener stopping");
-}
-
-fn finalizeClosedConnection(poller: *Poller, conn: *Connection) void {
+fn finalizeStream(poller: *Poller, conn: *Connection) void {
     stream_vtable_runtime.finalizeVTableConnection(Connection, poller, TCP_STREAM_VTABLE, @ptrCast(poller), conn);
 }
 
-fn appendConnection(poller: *Poller, conn: *Connection) !void {
-    try stream_vtable_runtime.appendVTableConnection(Connection, poller, TCP_STREAM_VTABLE, @ptrCast(poller), conn);
-}
-
-fn updatePollRegistration(poller: *Poller, conn: *Connection) !void {
+fn refreshRegistration(poller: *Poller, conn: *Connection) !void {
     try stream_vtable_runtime.refreshVTablePollRegistration(Connection, poller, TCP_STREAM_VTABLE, @ptrCast(poller), conn);
     if (conn.phase == .reading_len and conn.input.hasBuffered()) try poller.event_backend.requestWork(conn.slot_index.?);
 }
@@ -416,7 +270,7 @@ fn initIncomingConnection(poller: *Poller, job: stream_acceptor.AcceptedConnecti
 }
 
 fn appendIncomingConnection(poller: *Poller, conn: *Connection) !void {
-    appendConnection(poller, conn) catch |err| {
+    stream_vtable_runtime.appendVTableConnection(Connection, poller, TCP_STREAM_VTABLE, poller, conn) catch |err| {
         logger.err(SCOPE, "注册连接失败: protocol=tcp error={s}", .{@errorName(err)});
         return err;
     };
@@ -428,29 +282,6 @@ fn appendIncomingConnection(poller: *Poller, conn: *Connection) !void {
     runtime_common.peer_log.logConnectionOpened(SCOPE, "TCP", conn.peer_addr);
 }
 
-fn listenerUpdatePollRegistration(poller: *Poller, conn: *Connection) !void {
-    try updatePollRegistration(poller, conn);
-}
-
-fn listenerCloseConnection(poller: *Poller, conn: *Connection, close_reason: stream_connection.StreamCloseReason, reason: []const u8) void {
-    closeConnection(poller, conn, close_reason, reason);
-}
-
-fn listenerFinalizeClosedConnection(poller: *Poller, conn: *Connection) void {
-    finalizeClosedConnection(poller, conn);
-}
-
-fn timeoutReason(_: *Connection) stream_connection.StreamCloseReason {
-    return .timeout;
-}
-
 fn timeoutReasonLabel(_: *Connection) []const u8 {
     return "连接超时";
-}
-
-fn driveErrorReason(err: anyerror) stream_connection.StreamCloseReason {
-    return switch (err) {
-        error.EndOfStream => .peer_eof,
-        else => .internal_error,
-    };
 }

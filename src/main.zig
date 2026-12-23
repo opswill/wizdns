@@ -43,18 +43,14 @@ pub fn main(init: std.process.Init) u8 {
 fn run(init: std.process.Init) !void {
     const allocator = init.gpa;
 
-    // 解析命令行参数（跨平台需要 initAllocator；返回的是 NUL 结尾切片）
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
     defer args.deinit();
 
-    // 跳过程序名
     _ = args.skip();
 
-    var config_path: []const u8 = "config.json"; // 默认配置文件
+    var config_path: []const u8 = "config.json";
 
-    // 解析 --config 或 -c 参数
-    while (args.next()) |arg_z| {
-        const arg = std.mem.sliceTo(arg_z, 0);
+    while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             printHelp();
             return;
@@ -64,16 +60,13 @@ fn run(init: std.process.Init) !void {
             return;
         }
         if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-c")) {
-            if (args.next()) |path_z| {
-                config_path = std.mem.sliceTo(path_z, 0);
-            } else {
+            config_path = args.next() orelse {
                 platform.compat.console.print("--config/-c 需要指定配置文件路径\n", .{});
                 return error.MissingConfigPath;
-            }
+            };
             continue;
         }
 
-        // 未知参数不再静默忽略，避免用户拼写错误时误用默认配置。
         platform.compat.console.print("未知参数: {s}\n", .{arg});
         platform.compat.console.print("使用 --help 查看可用参数\n", .{});
         return error.UnknownArgument;

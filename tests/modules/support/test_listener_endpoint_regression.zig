@@ -28,6 +28,7 @@ test "process fixture: fatal startup records cannot be superseded by readiness" 
     defer tmp.deinit();
     for ([_][]const u8{
         "[listener.metrics_http] [ERROR] Metrics HTTP 管理端口启动失败: error=AddressInUse",
+        "[listener.metrics_http] [ERROR] Metrics HTTP 管理端口运行失败: error=AcceptFailed",
         "[app.server] [ERROR] Metrics HTTP 管理端口启动失败: ready=0/1 failed=1 error=ListenerStartupFailed",
         "[listener.manager] [ERROR] 监听器运行失败: protocol=UDP name=local error=AddressInUse",
         "[listener.manager] [ERROR] 监听器启动超时: ready=0/1 timeout_ms=15000",

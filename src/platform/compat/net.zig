@@ -1,6 +1,4 @@
-// 网络 I/O 操作的跨平台抽象层
-// 封装 send、recv、sendto、recvfrom 等操作，以及阻塞等待与 deadline 计算工具。
-// Linux/Windows/macOS 兼容
+// Cross-platform socket I/O and deadline handling.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -26,17 +24,8 @@ else
         pub const PEEK: u32 = std.posix.MSG.PEEK;
     };
 
-// 说明：Windows 没有 POSIX 的 msghdr/iovec。
-// 但 WSASendTo/WSARecvFrom 支持 scatter/gather（WSABUF 数组），因此我们在 compat 层提供一个
-// “足够用”的 msghdr/iovec 子集来补齐 sendmsg/recvmsg。
-//
-// 限制：
-// - 不支持 msg_control（控制消息 / ancillary data）
-// - msg_flags 仅在 recvmsg 时回填 WSARecvFrom 的 flags
-//
-// 这样做的好处：
-// - 上层如果未来需要 sendmsg/recvmsg（例如一次写多个 buffer），Windows 也能直接工作；
-// - 不引入 WSARecvMsg 等扩展函数指针获取流程，降低复杂度。
+// Winsock scatter/gather supports data buffers but no ancillary data here.
+// Receive flags come from WSARecvFrom.
 pub const iovec_const_t = if (builtin.os.tag == .windows)
     struct {
         iov_base: [*]const u8,
@@ -93,16 +82,11 @@ pub fn makeIovec(bytes: []u8) iovec_t {
     return .{ .base = bytes.ptr, .len = bytes.len };
 }
 
-// 说明：listeners/protocol 层需要非阻塞 I/O 语义。
-// 这里把 EAGAIN/EWOULDBLOCK（以及 Windows 的 WSAEWOULDBLOCK）映射为 error.WouldBlock，
-// 便于上层通过 poll 等待后重试，实现“异步 + 非阻塞”。
-
-/// connect 错误码映射复用 socket 层实现，避免重复与不一致。
 pub const checkConnectErrorCode = socket_mod.checkConnectErrorCode;
 
 fn mapPosixErrToIoError(e: anytype) anyerror {
     return switch (e) {
-        // 说明：在多数平台 EWOULDBLOCK == EAGAIN，Zig 的枚举在 Linux 上只暴露 AGAIN。
+        // EWOULDBLOCK and EAGAIN can share a value.
         .AGAIN => error.WouldBlock,
         .INTR => error.Interrupted,
         .PIPE => error.BrokenPipe,
@@ -119,16 +103,13 @@ fn mapWindowsLastErrorToIoError() anyerror {
         // EAGAIN, so normalize it to the retryable no-progress result here.
         .EWOULDBLOCK, .ETIMEDOUT => error.WouldBlock,
         .EINTR => error.Interrupted,
-        .ECONNRESET => error.ConnectionReset,
-        .ECONNABORTED => error.ConnectionReset,
+        .ECONNRESET, .ECONNABORTED => error.ConnectionReset,
         .EMSGSIZE => error.MessageTooLarge,
-        .ESHUTDOWN => error.BrokenPipe,
-        .ENOTCONN => error.BrokenPipe,
+        .ESHUTDOWN, .ENOTCONN => error.BrokenPipe,
         else => error.IoFailed,
     };
 }
 
-/// 发送数据
 pub fn send(sockfd: socket_t, buf: []const u8, flags: u32) !usize {
     if (builtin.os.tag == .windows) {
         const rc = wsa.send(
@@ -148,7 +129,6 @@ pub fn send(sockfd: socket_t, buf: []const u8, flags: u32) !usize {
     }
 }
 
-/// 接收数据
 pub fn recv(sockfd: socket_t, buf: []u8, flags: u32) !usize {
     if (builtin.os.tag == .windows) {
         const rc = wsa.recv(
@@ -168,7 +148,6 @@ pub fn recv(sockfd: socket_t, buf: []u8, flags: u32) !usize {
     }
 }
 
-/// 发送数据到指定地址（UDP）
 pub fn sendto(
     sockfd: socket_t,
     buf: []const u8,
@@ -196,7 +175,6 @@ pub fn sendto(
     }
 }
 
-/// 从指定地址接收数据（UDP）
 pub fn recvfrom(
     sockfd: socket_t,
     buf: []u8,
@@ -224,17 +202,12 @@ pub fn recvfrom(
     }
 }
 
-/// 发送带消息头的数据（高级 I/O）
 pub fn sendmsg(sockfd: socket_t, msg: *const msghdr_const_t, flags: u32) !usize {
     if (builtin.os.tag == .windows) {
-        // Windows 实现说明：
-        // - 使用 WSASendTo 支持多 buffer（WSABUF[]）
-        // - msg_control/msg_controllen 暂不支持（需要时可改为 WSASendMsg）
         if (msg.msg_control != null and msg.msg_controllen != 0) {
             return error.NotSupported;
         }
 
-        // 说明：msg_name 非空时，msg_namelen 必须是有效长度。
         if (msg.msg_name != null and msg.msg_namelen == 0) {
             return error.InvalidArgument;
         }
@@ -244,7 +217,7 @@ pub fn sendmsg(sockfd: socket_t, msg: *const msghdr_const_t, flags: u32) !usize 
         const iovlen_u32 = std.math.cast(u32, msg.msg_iovlen) orelse return error.InvalidArgument;
         if (iovlen_u32 == 0) return 0;
 
-        // 常见 DNS 路径使用很少的 iovec；大数组走临时分配，不在 compat 层制造固定上限。
+        // Keep small DNS vectors on the stack.
         var wsabuf_stack: [64]wsa_mod.WSABUF = undefined;
         const wsabufs = if (msg.msg_iovlen <= wsabuf_stack.len)
             wsabuf_stack[0..msg.msg_iovlen]
@@ -287,17 +260,12 @@ pub fn sendmsg(sockfd: socket_t, msg: *const msghdr_const_t, flags: u32) !usize 
     }
 }
 
-/// 接收带消息头的数据（高级 I/O）
 pub fn recvmsg(sockfd: socket_t, msg: *msghdr_t, flags: u32) !usize {
     if (builtin.os.tag == .windows) {
-        // Windows 实现说明：
-        // - 使用 WSARecvFrom 支持多 buffer（WSABUF[]）
-        // - msg_control/msg_controllen 暂不支持（需要时可改为 WSARecvMsg 扩展）
         if (msg.msg_control != null and msg.msg_controllen != 0) {
             return error.NotSupported;
         }
 
-        // 说明：msg_name 非空时，msg_namelen 必须是有效长度。
         if (msg.msg_name != null and msg.msg_namelen == 0) {
             return error.InvalidArgument;
         }
@@ -394,6 +362,7 @@ pub fn recvmsgFrom(sockfd: socket_t, buf: []u8, flags: u32, src_addr: *sockaddr,
 
 pub const RecvMsgBatchItem = struct {
     buffer: []u8,
+    /// Both address and capacity are required to receive the sender address.
     addr: ?*sockaddr = null,
     addrlen: ?*socklen_t = null,
     len: usize = 0,
@@ -429,7 +398,7 @@ pub fn recvmmsgBatch(sockfd: socket_t, items: []RecvMsgBatchItem, flags: u32) !u
         iovs[i] = makeIovec(item.buffer);
         msgs[i] = .{
             .hdr = .{
-                .name = item.addr,
+                .name = if (item.addrlen != null) item.addr else null,
                 .namelen = if (item.addrlen) |addrlen| addrlen.* else 0,
                 .iov = @ptrCast(&iovs[i]),
                 .iovlen = 1,
@@ -452,60 +421,27 @@ pub fn recvmmsgBatch(sockfd: socket_t, items: []RecvMsgBatchItem, flags: u32) !u
     for (items[0..count], 0..) |*item, i| {
         item.len = msgs[i].len;
         item.truncated = (@as(u32, @bitCast(msgs[i].hdr.flags)) & std.posix.MSG.TRUNC) != 0;
-        if (item.addrlen) |addrlen| addrlen.* = msgs[i].hdr.namelen;
+        if (item.addr != null and item.addrlen != null) item.addrlen.?.* = msgs[i].hdr.namelen;
     }
     return count;
 }
 
 pub fn sendmmsgToBatch(sockfd: socket_t, items: []SendMsgBatchItem, flags: u32) !usize {
-    if (items.len == 0) return 0;
-    if (builtin.os.tag != .linux or items.len == 1) {
-        return sendmmsgFallback(sockfd, items[0..@min(items.len, max_mmsg_batch)], flags);
-    }
-
-    const linux = std.os.linux;
-    const batch_len = @min(items.len, max_mmsg_batch);
-    var iovs: [max_mmsg_batch]iovec_t = undefined;
-    var msgs: [max_mmsg_batch]linux.mmsghdr = undefined;
-
-    for (items[0..batch_len], 0..) |*item, i| {
-        iovs[i] = makeIovec(@constCast(item.buffer));
-        msgs[i] = .{
-            .hdr = .{
-                .name = @constCast(item.addr),
-                .namelen = item.addrlen,
-                .iov = @ptrCast(&iovs[i]),
-                .iovlen = 1,
-                .control = null,
-                .controllen = 0,
-                .flags = 0,
-            },
-            .len = 0,
-        };
-    }
-
-    const rc = linux.sendmmsg(@intCast(sockfd), &msgs, @intCast(batch_len), flags);
-    const e = linux.errno(rc);
-    if (e != .SUCCESS) {
-        if (e == .NOSYS) return sendmmsgFallback(sockfd, items[0..batch_len], flags);
-        return mapPosixErrToIoError(e);
-    }
-
-    const count: usize = @intCast(rc);
-    for (items[0..count], 0..) |*item, i| {
-        item.len = msgs[i].len;
-    }
-    return count;
+    return sendBatch(SendMsgBatchItem, sockfd, items, flags);
 }
 
 pub fn sendmmsgConnectedBatch(sockfd: socket_t, items: []SendMsgConnectedBatchItem, flags: u32) !usize {
+    return sendBatch(SendMsgConnectedBatchItem, sockfd, items, flags);
+}
+
+fn sendBatch(comptime Item: type, sockfd: socket_t, items: []Item, flags: u32) !usize {
     if (items.len == 0) return 0;
+    const batch_len = @min(items.len, max_mmsg_batch);
     if (builtin.os.tag != .linux or items.len == 1) {
-        return sendmmsgConnectedFallback(sockfd, items[0..@min(items.len, max_mmsg_batch)], flags);
+        return sendmmsgFallback(Item, sockfd, items[0..batch_len], flags);
     }
 
     const linux = std.os.linux;
-    const batch_len = @min(items.len, max_mmsg_batch);
     var iovs: [max_mmsg_batch]iovec_t = undefined;
     var msgs: [max_mmsg_batch]linux.mmsghdr = undefined;
 
@@ -513,8 +449,8 @@ pub fn sendmmsgConnectedBatch(sockfd: socket_t, items: []SendMsgConnectedBatchIt
         iovs[i] = makeIovec(@constCast(item.buffer));
         msgs[i] = .{
             .hdr = .{
-                .name = null,
-                .namelen = 0,
+                .name = if (Item == SendMsgBatchItem) @constCast(item.addr) else null,
+                .namelen = if (Item == SendMsgBatchItem) item.addrlen else 0,
                 .iov = @ptrCast(&iovs[i]),
                 .iovlen = 1,
                 .control = null,
@@ -528,7 +464,7 @@ pub fn sendmmsgConnectedBatch(sockfd: socket_t, items: []SendMsgConnectedBatchIt
     const rc = linux.sendmmsg(@intCast(sockfd), &msgs, @intCast(batch_len), flags);
     const e = linux.errno(rc);
     if (e != .SUCCESS) {
-        if (e == .NOSYS) return sendmmsgConnectedFallback(sockfd, items[0..batch_len], flags);
+        if (e == .NOSYS) return sendmmsgFallback(Item, sockfd, items[0..batch_len], flags);
         return mapPosixErrToIoError(e);
     }
 
@@ -546,8 +482,9 @@ fn recvmmsgFallback(sockfd: socket_t, items: []RecvMsgBatchItem, flags: u32) !us
         item.truncated = false;
         var discard_addr: socket_mod.sockaddr_storage = std.mem.zeroes(socket_mod.sockaddr_storage);
         var discard_addrlen: socklen_t = @sizeOf(socket_mod.sockaddr_storage);
-        const addr = item.addr orelse @as(*sockaddr, @ptrCast(&discard_addr));
-        const addrlen = item.addrlen orelse &discard_addrlen;
+        const capture = item.addr != null and item.addrlen != null;
+        const addr: *sockaddr = if (capture) item.addr.? else @ptrCast(&discard_addr);
+        const addrlen = if (capture) item.addrlen.? else &discard_addrlen;
         const result = while (true) {
             break recvmsgFrom(sockfd, item.buffer, flags, addr, addrlen) catch |err| {
                 if (err == error.Interrupted) continue;
@@ -562,30 +499,19 @@ fn recvmmsgFallback(sockfd: socket_t, items: []RecvMsgBatchItem, flags: u32) !us
     return count;
 }
 
-fn sendmmsgFallback(sockfd: socket_t, items: []SendMsgBatchItem, flags: u32) !usize {
-    var count: usize = 0;
-    for (items) |*item| {
+fn sendmmsgFallback(comptime Item: type, sockfd: socket_t, items: []Item, flags: u32) !usize {
+    for (items, 0..) |*item, count| {
         item.len = 0;
-        item.len = sendmsgTo(sockfd, item.buffer, flags, item.addr, item.addrlen) catch |err| {
+        const sent = if (Item == SendMsgBatchItem)
+            sendmsgTo(sockfd, item.buffer, flags, item.addr, item.addrlen)
+        else
+            sendmsgConnected(sockfd, item.buffer, flags);
+        item.len = sent catch |err| {
             if (count != 0) return count;
             return err;
         };
-        count += 1;
     }
-    return count;
-}
-
-fn sendmmsgConnectedFallback(sockfd: socket_t, items: []SendMsgConnectedBatchItem, flags: u32) !usize {
-    var count: usize = 0;
-    for (items) |*item| {
-        item.len = 0;
-        item.len = sendmsgConnected(sockfd, item.buffer, flags) catch |err| {
-            if (count != 0) return count;
-            return err;
-        };
-        count += 1;
-    }
-    return count;
+    return items.len;
 }
 
 /// Builds a message borrowing address, vectors and control data through sendmsg.
@@ -635,17 +561,14 @@ fn makeRecvMsg(src_addr: *sockaddr, addrlen: socklen_t, iov: []iovec_t, control:
     };
 }
 
-/// 将 timeout_ms 转为单调钟 deadline（纳秒）。
-/// timeout_ms == 0 表示不设超时（无限等待），返回 null。
+/// Zero means no deadline.
 pub fn makeDeadlineNs(timeout_ms: u64) ?u64 {
     if (timeout_ms == 0) return null;
     const delta = std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
     return std.math.add(u64, compat_time.monotonicNs(), delta) catch std.math.maxInt(u64);
 }
 
-/// 将 deadline 转换为 poll() 所需的毫秒超时。
-/// - deadline == null → 返回 -1（无限等待）。
-/// - deadline 已过   → 返回 error.Timeout。
+/// A missing deadline waits indefinitely. An expired deadline returns error.Timeout.
 pub fn remainingMs(deadline_ns: ?u64) !i32 {
     if (deadline_ns == null) return -1;
     const now = compat_time.monotonicNs();
@@ -654,42 +577,25 @@ pub fn remainingMs(deadline_ns: ?u64) !i32 {
     return compat_time.pollTimeoutMs(deadline - now);
 }
 
-/// 等待单个 socket 可读/可写（events 为 POLL.IN / POLL.OUT 的组合）。
 pub fn waitSocket(sock: socket_mod.socket_t, events: u32, timeout_ms: i32) !void {
-    // 停机阶段要优先响应 stop wakeup，避免握手/读写/close_notify 继续把各自超时跑满。
+    // Prioritize shutdown over socket readiness.
     if (compat_signal.shouldStop()) return error.Interrupted;
 
-    var socket_only = [_]compat_poll.pollfd{.{
-        .fd = sock,
-        .events = @intCast(events),
-        .revents = 0,
-    }};
     const stop_fd = compat_signal.stopWakeupFd();
-    var with_stop = [_]compat_poll.pollfd{
-        .{
-            .fd = sock,
-            .events = @intCast(events),
-            .revents = 0,
-        },
-        .{
-            .fd = stop_fd orelse compat_poll.INVALID_FD,
-            .events = @intCast(compat_poll.POLL.IN),
-            .revents = 0,
-        },
-    };
-
     const use_stop_fd = stop_fd != null and stop_fd.? != sock;
-    const n_ready = if (use_stop_fd)
-        try compat_poll.poll(&with_stop, timeout_ms)
-    else
-        try compat_poll.poll(&socket_only, timeout_ms);
+    var fds = [_]compat_poll.pollfd{
+        .{ .fd = sock, .events = @intCast(events), .revents = 0 },
+        .{ .fd = stop_fd orelse compat_poll.INVALID_FD, .events = compat_poll.POLL.IN, .revents = 0 },
+    };
+    const count: usize = if (use_stop_fd) 2 else 1;
+    const n_ready = try compat_poll.poll(fds[0..count], timeout_ms);
     if (n_ready == 0) return error.Timeout;
 
-    if (use_stop_fd and (with_stop[1].revents & @as(i16, @intCast(compat_poll.POLL.IN | compat_poll.POLL.HUP | compat_poll.POLL.ERR | compat_poll.POLL.NVAL))) != 0) {
+    if (use_stop_fd and (fds[1].revents & compat_poll.POLL.IN != 0 or compat_poll.hasError(fds[1].revents))) {
         return error.Interrupted;
     }
 
-    const re: u32 = @as(u16, @bitCast(if (use_stop_fd) with_stop[0].revents else socket_only[0].revents));
+    const re: u32 = @as(u16, @bitCast(fds[0].revents));
     if ((re & @as(u32, @intCast(compat_poll.POLL.NVAL))) != 0) return error.BadFileDescriptor;
 
     const ready_mask: u32 = events & (@as(u32, @intCast(compat_poll.POLL.IN)) |
@@ -706,22 +612,18 @@ pub fn waitSocket(sock: socket_mod.socket_t, events: u32, timeout_ms: i32) !void
     return error.IoFailed;
 }
 
-/// 等待 socket 可读。
 pub fn waitReadable(sock: socket_mod.socket_t, timeout_ms: i32) !void {
     return waitSocket(sock, @as(u32, @intCast(compat_poll.POLL.IN)), timeout_ms);
 }
 
-/// 等待 socket 可写。
 pub fn waitWritable(sock: socket_mod.socket_t, timeout_ms: i32) !void {
     return waitSocket(sock, @as(u32, @intCast(compat_poll.POLL.OUT)), timeout_ms);
 }
 
-/// 在 deadline 约束下等待 socket 就绪。
 pub fn waitSocketUntil(sock: socket_mod.socket_t, events: u32, deadline_ns: ?u64) !void {
     return waitSocket(sock, events, try remainingMs(deadline_ns));
 }
 
-/// 非阻塞 connect 完成后通过 SO_ERROR 校验连接结果。
 pub fn checkConnectResult(sockfd: socket_mod.socket_t) !void {
     var so_err: i32 = 0;
     var optlen: socket_mod.socklen_t = @intCast(@sizeOf(i32));
@@ -742,10 +644,7 @@ pub fn connectCompleted(sockfd: socket_mod.socket_t) !bool {
     }};
     if (try compat_poll.poll(&probe, 0) == 0) return false;
 
-    var so_err: i32 = 0;
-    var optlen: socket_mod.socklen_t = @intCast(@sizeOf(i32));
-    try socket_mod.getsockopt(sockfd, socket_mod.SOL.SOCKET, socket_mod.SO.ERROR, std.mem.asBytes(&so_err), &optlen);
-    try checkConnectErrorCode(so_err);
+    try checkConnectResult(sockfd);
 
     var peer: socket_mod.sockaddr_storage = std.mem.zeroes(socket_mod.sockaddr_storage);
     var peer_len: socket_mod.socklen_t = @intCast(@sizeOf(socket_mod.sockaddr_storage));
@@ -753,7 +652,6 @@ pub fn connectCompleted(sockfd: socket_mod.socket_t) !bool {
     return true;
 }
 
-/// 等待非阻塞 connect 完成，并检查结果。
 pub fn waitConnect(sockfd: socket_mod.socket_t, deadline_ns: ?u64) !void {
     waitWritable(sockfd, try remainingMs(deadline_ns)) catch |err| {
         // A failed connect may signal only HUP/ERR; SO_ERROR carries its cause.
@@ -763,7 +661,6 @@ pub fn waitConnect(sockfd: socket_mod.socket_t, deadline_ns: ?u64) !void {
     try checkConnectResult(sockfd);
 }
 
-/// 在 deadline 约束下将整个字节切片发送到非阻塞流 socket。
 pub fn sendAll(fd: socket_mod.socket_t, data: []const u8, deadline_ns: ?u64) !void {
     var off: usize = 0;
     while (off < data.len) {
@@ -780,7 +677,6 @@ pub fn sendAll(fd: socket_mod.socket_t, data: []const u8, deadline_ns: ?u64) !vo
     }
 }
 
-/// 在 deadline 约束下从非阻塞流 socket 精确读满 buf。
 pub fn recvExact(fd: socket_mod.socket_t, buf: []u8, deadline_ns: ?u64) !void {
     var off: usize = 0;
     while (off < buf.len) {

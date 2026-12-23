@@ -1,4 +1,4 @@
-// outbound/dns_client/client.zig - 出站 DNS client factory
+// Outbound DNS client factory.
 
 const std = @import("std");
 const protocol = @import("protocol.zig");
@@ -18,7 +18,7 @@ pub fn createAsyncDriver(
     allocator: std.mem.Allocator,
     config: protocol.ProtocolConfig,
 ) !driver.AsyncDriver {
-    // 低层统一入口也执行协议约束校验，避免内部调用绕过配置校验后在握手阶段触发更晚的错误。
+    // Internal callers may bypass configuration validation.
     try config.validate();
 
     return switch (config.protocol) {

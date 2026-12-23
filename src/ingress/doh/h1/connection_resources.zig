@@ -2,36 +2,11 @@
 
 const std = @import("std");
 const platform = @import("../../../platform/mod.zig");
-const runtime_common = @import("../../../runtime/listener/mod.zig");
-const stream_io = @import("../../../transport/io/stream.zig");
 
 const compat_socket = platform.compat.socket;
 
 pub fn Handler(comptime Ctx: type) type {
     return struct {
-        pub fn init(
-            allocator: std.mem.Allocator,
-            runtime: anytype,
-            dispatcher: anytype,
-            listener_name: []const u8,
-            job: anytype,
-        ) !Ctx.ConnState {
-            var conn_buf = job.conn_buf;
-            errdefer conn_buf.deinit(allocator);
-
-            return .{
-                .allocator = allocator,
-                .runtime = runtime,
-                .tls_session = job.tls_session,
-                .dispatcher = dispatcher,
-                .listener_name = listener_name,
-                .peer_addr = job.peer_addr,
-                .conn_buf = conn_buf,
-                .phase = .reading,
-                .deadline_ns = runtime_common.deadline.afterMs(stream_io.LISTENER_IDLE_TIMEOUT_MS),
-            };
-        }
-
         pub fn closeTransport(conn: anytype, graceful_shutdown: bool) void {
             if (conn.transport_closed.swap(true, .acq_rel)) return;
 

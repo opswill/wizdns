@@ -64,7 +64,7 @@ test "resources.zone_file: parse + normalize + last_owner" {
             try std.testing.expectEqual(@as(u32, 60), zf.records[0].ttl);
             try std.testing.expectEqual(resources.ZoneRecordType.A, zf.records[0].rtype);
 
-            // 第二条省略 owner，应继承上一条的 owner
+            // The omitted owner inherits the preceding name.
             try std.testing.expectEqualStrings(zf.records[0].name, zf.records[1].name);
             try std.testing.expectEqual(@as(u32, 300), zf.records[1].ttl);
             try std.testing.expectEqual(resources.ZoneRecordType.A, zf.records[1].rtype);
@@ -201,6 +201,22 @@ test "resources.zone_file: invalid recognized record fails parsing" {
     ;
 
     try std.testing.expectError(error.InvalidRdata, zone_file.parse(allocator, content));
+    try std.testing.expectError(error.InvalidRdata, zone_file.parse(allocator, "www IN AAAA 192.0.2.1"));
+}
+
+test "resources.zone_file: omitted owner keeps its absolute name across origin changes" {
+    const allocator = std.testing.allocator;
+    var data = try zone_file.parse(allocator,
+        \\$ORIGIN first.example.
+        \\www IN A 192.0.2.1
+        \\$ORIGIN second.example.
+        \\    IN AAAA 2001:db8::1
+    );
+    defer data.deinit();
+    const records = (try zone_file.lookup(&data, "www.first.example", 28, allocator)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(records);
+    try std.testing.expectEqual(1, records.len);
+    try std.testing.expectEqualStrings("www.first.example.", records[0].name);
 }
 
 test "resources.zone_file: unsupported type and trailing RDATA fail parsing" {
@@ -334,7 +350,6 @@ test "resources.zone_file: query already contains origin" {
     var data = try zone_file.parse(allocator, content);
     defer data.deinit();
 
-    // query 中已经带了 origin，不应重复拼接
     try std.testing.expect(try zone_file.match(&data, "www.test.net"));
     try std.testing.expect(try zone_file.match(&data, "www.test.net."));
 }
@@ -388,7 +403,6 @@ test "resources.zone_file: CNAME loop stops (no infinite loop)" {
     const got = (try zone_file.lookup(&data, "a.example.com", 1, allocator)) orelse return error.TestUnexpectedResult;
     defer allocator.free(got);
 
-    // a->b, b->a；visited 检测后应停止，不应 hang。
     try std.testing.expectEqual(@as(usize, 2), got.len);
     try expectHasType(got, .CNAME);
 }

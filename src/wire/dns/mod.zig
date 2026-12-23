@@ -1,4 +1,4 @@
-// wire/dns/mod.zig - DNS 线格式模块入口
+// DNS wire format exports.
 
 const packet_types = @import("packet_types.zig");
 const packet_reader = @import("packet_reader.zig");
@@ -19,10 +19,8 @@ pub const transaction_id = @import("transaction_id.zig");
 pub const query_variant = @import("query_variant.zig");
 pub const cache_packet = @import("cache_packet.zig");
 
-/// DNS 包构建
 pub const builder = @import("packet_builder.zig");
 
-/// DNS 扩展
 pub const edns = @import("edns/mod.zig");
 
 pub const DnsHeader = packet_types.DnsHeader;

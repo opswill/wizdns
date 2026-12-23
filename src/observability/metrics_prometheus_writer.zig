@@ -40,25 +40,8 @@ pub fn writePromLabels(writer: anytype, labels: []const PromLabel) !void {
     }
 }
 
-pub fn writePromMetricPrefix(writer: anytype, metric_name: []const u8, labels: []const PromLabel) !void {
-    try writer.writeAll(metric_name);
-    if (labels.len != 0) {
-        try writer.writeAll("{");
-        try writePromLabels(writer, labels);
-        try writer.writeAll("}");
-    }
-    try writer.writeAll(" ");
-}
-
 pub fn writePromMetric(writer: anytype, metric_name: []const u8, labels: []const PromLabel, comptime value_fmt: []const u8, args: anytype) !void {
-    try writePromMetricPrefix(writer, metric_name, labels);
-    try writer.print(value_fmt, args);
-    try writer.writeAll("\n");
-}
-
-pub fn writePromMetricWithSuffix(writer: anytype, metric_name: []const u8, suffix: []const u8, labels: []const PromLabel, comptime value_fmt: []const u8, args: anytype) !void {
     try writer.writeAll(metric_name);
-    try writer.writeAll(suffix);
     if (labels.len != 0) {
         try writer.writeAll("{");
         try writePromLabels(writer, labels);
@@ -81,40 +64,36 @@ pub fn writePromHistogramBucketPrefix(writer: anytype, metric_name: []const u8, 
     try writer.writeAll("\"} ");
 }
 
-pub fn writeDurationHistogram(writer: anytype, metric_name: []const u8, snapshot: metrics.DurationHistogramSnapshot, extra_labels: []const PromLabel) !void {
+pub fn writeDurationHistogram(writer: anytype, comptime metric_name: []const u8, snapshot: metrics.DurationHistogramSnapshot, extra_labels: []const PromLabel) !void {
     var cumulative: u64 = 0;
     for (snapshot.counts, 0..) |count, idx| {
         cumulative += count;
-        if (metrics.durationBucketUpperBoundMs(idx)) |upper| {
-            var le_buf: [32]u8 = undefined;
-            const le = try std.mem.print(&le_buf, "{d}.{d:0>3}", .{ upper / 1000, upper % 1000 });
-            try writePromHistogramBucketPrefix(writer, metric_name, extra_labels, le);
-            try writer.print("{d}\n", .{cumulative});
-        } else {
-            try writePromHistogramBucketPrefix(writer, metric_name, extra_labels, "+Inf");
-            try writer.print("{d}\n", .{cumulative});
-        }
+        var le_buf: [32]u8 = undefined;
+        const le = if (metrics.durationBucketUpperBoundMs(idx)) |upper|
+            try std.mem.print(&le_buf, "{d}.{d:0>3}", .{ upper / 1000, upper % 1000 })
+        else
+            "+Inf";
+        try writePromHistogramBucketPrefix(writer, metric_name, extra_labels, le);
+        try writer.print("{d}\n", .{cumulative});
     }
 
     const seconds_sum = @as(f64, @floatFromInt(snapshot.sum_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s));
-    try writePromMetricWithSuffix(writer, metric_name, "_sum", extra_labels, "{d:.6}", .{seconds_sum});
-    try writePromMetricWithSuffix(writer, metric_name, "_count", extra_labels, "{d}", .{cumulative});
+    try writePromMetric(writer, metric_name ++ "_sum", extra_labels, "{d:.6}", .{seconds_sum});
+    try writePromMetric(writer, metric_name ++ "_count", extra_labels, "{d}", .{cumulative});
 }
 
-pub fn writeSizeHistogram(writer: anytype, metric_name: []const u8, snapshot: metrics.SizeHistogramSnapshot, extra_labels: []const PromLabel) !void {
+pub fn writeSizeHistogram(writer: anytype, comptime metric_name: []const u8, snapshot: metrics.SizeHistogramSnapshot, extra_labels: []const PromLabel) !void {
     var cumulative: u64 = 0;
     for (snapshot.counts, 0..) |count, idx| {
         cumulative += count;
-        if (metrics.sizeBucketUpperBoundBytes(idx)) |upper| {
-            var le_buf: [32]u8 = undefined;
-            const le = try std.mem.print(&le_buf, "{d}", .{upper});
-            try writePromHistogramBucketPrefix(writer, metric_name, extra_labels, le);
-            try writer.print("{d}\n", .{cumulative});
-        } else {
-            try writePromHistogramBucketPrefix(writer, metric_name, extra_labels, "+Inf");
-            try writer.print("{d}\n", .{cumulative});
-        }
+        var le_buf: [32]u8 = undefined;
+        const le = if (metrics.sizeBucketUpperBoundBytes(idx)) |upper|
+            try std.mem.print(&le_buf, "{d}", .{upper})
+        else
+            "+Inf";
+        try writePromHistogramBucketPrefix(writer, metric_name, extra_labels, le);
+        try writer.print("{d}\n", .{cumulative});
     }
-    try writePromMetricWithSuffix(writer, metric_name, "_sum", extra_labels, "{d}", .{snapshot.sum_bytes});
-    try writePromMetricWithSuffix(writer, metric_name, "_count", extra_labels, "{d}", .{cumulative});
+    try writePromMetric(writer, metric_name ++ "_sum", extra_labels, "{d}", .{snapshot.sum_bytes});
+    try writePromMetric(writer, metric_name ++ "_count", extra_labels, "{d}", .{cumulative});
 }

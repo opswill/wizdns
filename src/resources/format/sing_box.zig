@@ -2,7 +2,7 @@
 const std = @import("std");
 const types = @import("../types.zig");
 const logger = @import("../../observability/logger.zig");
-const platform = @import("../../platform/mod.zig");
+const regex = @import("regex_entries.zig");
 const sing_box_reader = @import("sing_box_reader.zig");
 const srs_matcher = @import("../query/matcher.zig");
 
@@ -49,30 +49,6 @@ const readSuccinctSet = sing_box_reader.readSuccinctSet;
 const readIPSetToRanges = sing_box_reader.readIPSetToRanges;
 const skipIPSet = sing_box_reader.skipIPSet;
 
-fn addRegexEntry(
-    allocator: std.mem.Allocator,
-    regex_list: *std.ArrayList(types.DomainEntry),
-    pattern: []const u8,
-) !void {
-    const pcre2 = @import("../../platform/mod.zig").bindings.regex;
-    const pattern_copy = try allocator.dupe(u8, pattern);
-    errdefer allocator.free(pattern_copy);
-
-    var diagnostic: pcre2.CompileDiagnostic = .{};
-    const regex_code = pcre2.compileDomainCode(pattern_copy, &diagnostic) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        logger.err(SCOPE, "Regex compile failed (code {d}, offset {d}): {s}", .{ diagnostic.code, diagnostic.offset, pattern });
-        return error.InvalidFormat;
-    };
-    errdefer pcre2.pcre2_code_free_8(regex_code);
-
-    try regex_list.append(allocator, .{
-        .domain = pattern_copy,
-        .is_regex = true,
-        .regex_code = regex_code,
-    });
-}
-
 pub fn parse(allocator: std.mem.Allocator, content: []const u8) !types.ResourceData {
     var reader: std.Io.Reader = .fixed(content);
 
@@ -103,7 +79,7 @@ pub fn parse(allocator: std.mem.Allocator, content: []const u8) !types.ResourceD
     var nodes = std.ArrayList(types.SrsRuleNode).empty;
     errdefer {
         for (nodes.items) |*node| {
-            deinitRuleNode(allocator, node);
+            node.deinit(allocator);
         }
         nodes.deinit(allocator);
     }
@@ -144,7 +120,7 @@ pub fn parse(allocator: std.mem.Allocator, content: []const u8) !types.ResourceD
 
     const rules = try nodes.toOwnedSlice(allocator);
     errdefer {
-        for (rules) |*node| deinitRuleNode(allocator, node);
+        for (rules) |*node| node.deinit(allocator);
         allocator.free(rules);
     }
     const rule_children = try children.toOwnedSlice(allocator);
@@ -153,18 +129,6 @@ pub fn parse(allocator: std.mem.Allocator, content: []const u8) !types.ResourceD
 
     return .{
         .sing_box = .{
-            .domain_matchers = &.{},
-            .adguard_matchers = &.{},
-            .adguard_exclude_matchers = &.{},
-            .adguard_important_matchers = &.{},
-            .adguard_important_exclude_matchers = &.{},
-            .keyword_entries = &.{},
-            .regex_entries = &.{},
-            .adguard_exclude_regex_entries = &.{},
-            .adguard_important_regex_entries = &.{},
-            .adguard_important_exclude_regex_entries = &.{},
-            .addr_ranges_v4 = &.{},
-            .addr_ranges_v6 = &.{},
             .rules = rules,
             .rule_children = rule_children,
             .root_rules = roots,
@@ -178,28 +142,6 @@ const SrsParseContext = struct {
     nodes: *std.ArrayList(types.SrsRuleNode),
     children: *std.ArrayList(u32),
 };
-
-fn deinitRuleNode(allocator: std.mem.Allocator, node: *types.SrsRuleNode) void {
-    const pcre2 = platform.bindings.regex;
-
-    for (node.domain_matchers) |*matcher| matcher.deinit(allocator);
-    allocator.free(node.domain_matchers);
-
-    for (node.adguard_matchers) |*matcher| matcher.deinit(allocator);
-    allocator.free(node.adguard_matchers);
-
-    for (node.keyword_entries) |item| allocator.free(item);
-    allocator.free(node.keyword_entries);
-
-    for (node.regex_entries) |entry| {
-        if (entry.regex_code) |code| pcre2.pcre2_code_free_8(code);
-        allocator.free(entry.domain);
-    }
-    allocator.free(node.regex_entries);
-
-    allocator.free(node.addr_ranges_v4);
-    allocator.free(node.addr_ranges_v6);
-}
 
 fn flattenSimpleRules(
     allocator: std.mem.Allocator,
@@ -287,19 +229,10 @@ fn flattenSimpleRules(
         .sing_box = .{
             .domain_matchers = domain_matchers,
             .adguard_matchers = adguard_matchers,
-            .adguard_exclude_matchers = &.{},
-            .adguard_important_matchers = &.{},
-            .adguard_important_exclude_matchers = &.{},
             .keyword_entries = keywords,
             .regex_entries = regex_entries,
-            .adguard_exclude_regex_entries = &.{},
-            .adguard_important_regex_entries = &.{},
-            .adguard_important_exclude_regex_entries = &.{},
             .addr_ranges_v4 = addr_ranges_v4,
             .addr_ranges_v6 = addr_ranges_v6,
-            .rules = &.{},
-            .rule_children = &.{},
-            .root_rules = &.{},
             .allocator = allocator,
         },
     };
@@ -399,13 +332,7 @@ fn readDefaultRule(ctx: *SrsParseContext, reader: *std.Io.Reader) anyerror!u32 {
         keyword_list.deinit(ctx.allocator);
     }
     var regex_list = std.ArrayList(types.DomainEntry).empty;
-    errdefer {
-        for (regex_list.items) |*entry| {
-            if (entry.regex_code) |c| platform.bindings.regex.pcre2_code_free_8(c);
-            ctx.allocator.free(entry.domain);
-        }
-        regex_list.deinit(ctx.allocator);
-    }
+    errdefer regex.deinitList(ctx.allocator, &regex_list);
     var addr_ranges = std.ArrayList(types.AddrRange).empty;
     defer addr_ranges.deinit(ctx.allocator);
 
@@ -443,7 +370,7 @@ fn readDefaultRule(ctx: *SrsParseContext, reader: *std.Io.Reader) anyerror!u32 {
                     ctx.allocator.free(list);
                 }
                 for (list) |item| {
-                    try addRegexEntry(ctx.allocator, &regex_list, item);
+                    try regex.append(SCOPE, "Regex", ctx.allocator, &regex_list, item);
                 }
             },
             ruleItemSourceIPCIDR => {
@@ -558,13 +485,7 @@ fn readDefaultRule(ctx: *SrsParseContext, reader: *std.Io.Reader) anyerror!u32 {
         ctx.allocator.free(keyword_entries);
     }
     const regex_entries = try regex_list.toOwnedSlice(ctx.allocator);
-    errdefer {
-        for (regex_entries) |entry| {
-            if (entry.regex_code) |code| platform.bindings.regex.pcre2_code_free_8(code);
-            ctx.allocator.free(entry.domain);
-        }
-        ctx.allocator.free(regex_entries);
-    }
+    errdefer types.DomainEntry.freeSlice(ctx.allocator, regex_entries);
     const split_addr_ranges = try types.splitAddrRanges(ctx.allocator, addr_ranges.items);
     errdefer ctx.allocator.free(split_addr_ranges.v4);
     errdefer ctx.allocator.free(split_addr_ranges.v6);

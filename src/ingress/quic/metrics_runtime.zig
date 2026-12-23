@@ -53,10 +53,8 @@ fn aggregate(queues: anytype, peak: *std.atomic.Value(usize)) runtime_metrics.Qu
     var value: runtime_metrics.QueueMetrics = .{};
     for (queues) |*queue| {
         const state = queue.queueStats();
-        value.depth += state.depth;
+        value.addActivity(state);
         value.max_len = state.max_len;
-        value.dropped += state.dropped;
-        value.oldest_age_ms = @max(value.oldest_age_ms, state.oldest_age_ms);
     }
     value.peak = runtime_metrics.observePeak(peak, value.depth);
     return value;

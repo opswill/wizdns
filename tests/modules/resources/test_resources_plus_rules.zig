@@ -78,7 +78,6 @@ test "integration: resources + rules (qname.resource) uses context resource_mana
     var t = tmpdir.Tmp.init();
     defer t.deinit();
 
-    // 写入一个最小 domain_list 资源文件。
     try tmpdir.writeFile(t.dir(), "domains.txt", "ads.test\n");
 
     const domains_path = try t.pathAlloc(allocator, "domains.txt");

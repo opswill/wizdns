@@ -8,65 +8,48 @@ pub const DependencySpec = struct {
     verify_files: []const []const u8,
 };
 
-const boringssl_verify = [_][]const u8{
-    "include/openssl/ssl.h",
-    "include/openssl/crypto.h",
-    "lib/libssl.a",
-    "lib/libcrypto.a",
-};
-const nghttp2_verify = [_][]const u8{
-    "lib/libnghttp2.a",
-    "include/nghttp2/nghttp2.h",
-};
-const ngtcp2_verify = [_][]const u8{
-    "lib/libngtcp2.a",
-    "lib/libngtcp2_crypto_boringssl.a",
-    "include/ngtcp2/ngtcp2.h",
-};
-const nghttp3_verify = [_][]const u8{
-    "lib/libnghttp3.a",
-    "include/nghttp3/nghttp3.h",
-};
-const pcre2_verify = [_][]const u8{
-    "lib/libpcre2-8.a",
-    "include/pcre2.h",
-};
-
 pub const dependency_specs = [_]DependencySpec{
     .{
         .name = "pcre2",
         .repo_url = "https://github.com/PCRE2Project/pcre2.git",
         .tag_pattern = "pcre2-*",
         .needs_submodules = false,
-        .verify_files = &pcre2_verify,
+        .verify_files = &.{ "lib/libpcre2-8.a", "include/pcre2.h" },
     },
     .{
         .name = "boringssl",
         .repo_url = "https://boringssl.googlesource.com/boringssl",
         .tag_pattern = "0.*",
         .needs_submodules = false,
-        .verify_files = &boringssl_verify,
+        .verify_files = &.{ "include/openssl/ssl.h", "include/openssl/crypto.h", "lib/libssl.a", "lib/libcrypto.a" },
     },
     .{
         .name = "nghttp2",
         .repo_url = "https://github.com/nghttp2/nghttp2.git",
         .tag_pattern = "v*",
         .needs_submodules = true,
-        .verify_files = &nghttp2_verify,
+        .verify_files = &.{ "lib/libnghttp2.a", "include/nghttp2/nghttp2.h", "include/nghttp2/nghttp2ver.h" },
     },
     .{
         .name = "ngtcp2",
         .repo_url = "https://github.com/ngtcp2/ngtcp2.git",
         .tag_pattern = "v*",
         .needs_submodules = true,
-        .verify_files = &ngtcp2_verify,
+        .verify_files = &.{
+            "lib/libngtcp2.a",
+            "lib/libngtcp2_crypto_boringssl.a",
+            "include/ngtcp2/ngtcp2.h",
+            "include/ngtcp2/ngtcp2_crypto.h",
+            "include/ngtcp2/ngtcp2_crypto_boringssl.h",
+            "include/ngtcp2/version.h",
+        },
     },
     .{
         .name = "nghttp3",
         .repo_url = "https://github.com/ngtcp2/nghttp3.git",
         .tag_pattern = "v*",
         .needs_submodules = true,
-        .verify_files = &nghttp3_verify,
+        .verify_files = &.{ "lib/libnghttp3.a", "include/nghttp3/nghttp3.h", "include/nghttp3/version.h" },
     },
 };
 
@@ -97,6 +80,7 @@ pub fn parse(data: []const u8) !Manifest {
 
 pub fn render(a: std.mem.Allocator, manifest: Manifest, versions: bool) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
     for (dependency_specs, manifest) |spec, entry| {
         try out.writer.print("{s} {s}", .{ spec.name, entry.commit });
         if (versions) if (entry.version) |version| try out.writer.print(" {s}", .{version});

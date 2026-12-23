@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const logger = @import("../../../observability/logger.zig");
-const compat_random = @import("../../../platform/mod.zig").compat.random;
 const quic_runtime = @import("../../../transport/quic/runtime.zig");
 const platform = @import("../../../platform/mod.zig");
 const callback_guards = @import("../../quic/callback_guards.zig");
@@ -37,14 +36,20 @@ pub fn Handlers(comptime Connection: type) type {
             _ = stream_user_data;
             const self = callback_guards.connectionFromUserData(SCOPE, "doh3", Connection, user_data, "http3RecvHeaderCallback") orelse return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
             _ = conn orelse return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
-            const st = self.ensureStreamState(stream_id) catch return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
+            const st = self.ensureStreamState(stream_id) catch |err| {
+                if (err == error.CapacityExceeded) {
+                    self.rejectStreamCapacity(stream_id);
+                    return 0;
+                }
+                return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
+            };
             if (st.responded) return 0;
             adapter.applyHeader(st, name, value) catch |err| {
                 switch (err) {
                     error.TooManyHeaders => self.sendErrorResponse(stream_id, st, 413, "too many headers"),
                     error.HeadersTooLarge => self.sendErrorResponse(stream_id, st, 413, "headers too large"),
                     error.DuplicateHeader => self.sendErrorResponse(stream_id, st, 400, "duplicate request header"),
-                    error.OutOfMemory => return -1,
+                    error.OutOfMemory => return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE,
                 }
                 return 0;
             };
@@ -62,16 +67,22 @@ pub fn Handlers(comptime Connection: type) type {
             _ = stream_user_data;
             const self = callback_guards.connectionFromUserData(SCOPE, "doh3", Connection, user_data, "http3RecvDataCallback") orelse return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
             _ = conn orelse return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
-            const st = self.ensureStreamState(stream_id) catch return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
             const payload = callback_guards.payloadSlice(SCOPE, "doh3", data, datalen, "http3RecvDataCallback", stream_id) orelse return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
             // Consumed DATA restores connection credit even when this stream is rejected.
             _ = ngtcp2.c.ngtcp2_conn_extend_max_stream_offset(self.conn, stream_id, datalen);
             _ = ngtcp2.c.ngtcp2_conn_extend_max_offset(self.conn, datalen);
+            const st = self.ensureStreamState(stream_id) catch |err| {
+                if (err == error.CapacityExceeded) {
+                    self.rejectStreamCapacity(stream_id);
+                    return 0;
+                }
+                return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
+            };
             if (st.responded) return 0;
-            adapter.appendBody(st, payload) catch |err| {
+            st.appendBody(payload) catch |err| {
                 switch (err) {
                     error.BodyTooLarge => self.sendErrorResponse(stream_id, st, 413, "body too large"),
-                    error.OutOfMemory => return -1,
+                    error.OutOfMemory => return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE,
                 }
                 return 0;
             };
@@ -87,7 +98,13 @@ pub fn Handlers(comptime Connection: type) type {
             _ = stream_user_data;
             const self = callback_guards.connectionFromUserData(SCOPE, "doh3", Connection, user_data, "http3EndStreamCallback") orelse return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
             _ = conn orelse return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
-            self.handleRequestEndStream(stream_id) catch return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
+            self.handleRequestEndStream(stream_id) catch |err| {
+                if (err == error.CapacityExceeded) {
+                    self.rejectStreamCapacity(stream_id);
+                    return 0;
+                }
+                return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
+            };
             return 0;
         }
 
@@ -103,21 +120,6 @@ pub fn Handlers(comptime Connection: type) type {
             _ = conn;
             _ = app_error_code;
             self.removeStreamState(stream_id);
-            return 0;
-        }
-
-        pub fn http3AckedStreamDataCallback(
-            conn: ?*nghttp3.Connection,
-            stream_id: i64,
-            datalen: u64,
-            user_data: ?*anyopaque,
-            stream_user_data: ?*anyopaque,
-        ) callconv(.c) c_int {
-            _ = conn;
-            _ = stream_id;
-            _ = datalen;
-            _ = user_data;
-            _ = stream_user_data;
             return 0;
         }
 
@@ -190,8 +192,8 @@ pub fn Handlers(comptime Connection: type) type {
             _ = stream_user_data;
             const self = callback_guards.connectionFromUserData(SCOPE, "doh3", Connection, user_data, "recvStreamDataCallback") orelse return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
             const fin: c_int = if ((flags & ngtcp2.c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0) 1 else 0;
-            const payload_ptr = callback_guards.payloadPtr(SCOPE, "doh3", data, datalen, "recvStreamDataCallback", stream_id) orelse return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
-            const rv = nghttp3.conn_read_stream2(self.h3, stream_id, payload_ptr, datalen, fin, ngtcp2.timestamp());
+            const payload = callback_guards.payloadSlice(SCOPE, "doh3", data, datalen, "recvStreamDataCallback", stream_id) orelse return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
+            const rv = nghttp3.conn_read_stream2(self.h3, stream_id, payload.ptr, payload.len, fin, ngtcp2.timestamp());
             if (rv < 0) {
                 const app_err = nghttp3.err_infer_quic_app_error_code(@intCast(rv));
                 var ccerr: ngtcp2.c.ngtcp2_ccerr = undefined;
@@ -271,13 +273,17 @@ pub fn Handlers(comptime Connection: type) type {
             _ = stream_user_data;
             const self = callback_guards.connectionFromUserData(SCOPE, "doh3", Connection, user_data, "quicStreamResetCallback") orelse return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
             _ = app_error_code;
+            return shutdownRead(self, stream_id, "RESET_STREAM");
+        }
+
+        fn shutdownRead(self: *Connection, stream_id: i64, comptime event: []const u8) c_int {
             const rv = nghttp3.conn_shutdown_stream_read(self.h3, stream_id);
             if (isMissingH3StreamOk(rv)) {
                 self.requestFlush();
                 return 0;
             }
 
-            logger.warn(SCOPE, "QUIC RESET_STREAM 同步失败: protocol=doh3 stream_id={d} error={s}", .{ stream_id, std.mem.span(nghttp3.strerror(rv)) });
+            logger.warn(SCOPE, "QUIC " ++ event ++ " 同步失败: protocol=doh3 stream_id={d} error={s}", .{ stream_id, std.mem.span(nghttp3.strerror(rv)) });
             return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
         }
 
@@ -311,14 +317,7 @@ pub fn Handlers(comptime Connection: type) type {
             _ = app_error_code;
             _ = stream_user_data;
             const self = callback_guards.connectionFromUserData(SCOPE, "doh3", Connection, user_data, "quicStreamStopSendingCallback") orelse return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
-            const rv = nghttp3.conn_shutdown_stream_read(self.h3, stream_id);
-            if (isMissingH3StreamOk(rv)) {
-                self.requestFlush();
-                return 0;
-            }
-
-            logger.warn(SCOPE, "QUIC STOP_SENDING 同步失败: protocol=doh3 stream_id={d} error={s}", .{ stream_id, std.mem.span(nghttp3.strerror(rv)) });
-            return ngtcp2.c.NGTCP2_ERR_CALLBACK_FAILURE;
+            return shutdownRead(self, stream_id, "STOP_SENDING");
         }
 
         pub fn streamCloseCallback(
@@ -387,5 +386,5 @@ pub fn Handlers(comptime Connection: type) type {
 }
 
 pub fn randCallback(dest: [*c]u8, destlen: usize) callconv(.c) void {
-    compat_random.bytes(dest[0..destlen]);
+    platform.compat.random.bytes(dest[0..destlen]);
 }

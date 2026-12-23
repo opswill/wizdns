@@ -7,7 +7,6 @@ const platform = @import("../platform/mod.zig");
 
 const SCOPE = "config.parser";
 
-/// 解析时间范围数组
 pub fn parseTimeRanges(val: std.json.Value, allocator: std.mem.Allocator, path: []const u8) ![]const types.TimeRange {
     const arr = switch (val) {
         .array => |a| a,
@@ -49,35 +48,8 @@ fn parseTimeRange(val: std.json.Value, allocator: std.mem.Allocator, path: []con
     };
     try common.requireOnlyKnownFields(SCOPE, obj, path, .{ "start_time", "end_time", "weekdays", "date_range", "timezone" }, "time_range");
 
-    const start_time = obj.get("start_time") orelse {
-        var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-        common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "start_time", .{}), "start_time 是必填字段", .{});
-        return error.MissingRequiredField;
-    };
-    const start_time_str = switch (start_time) {
-        .string => |s| s,
-        else => {
-            var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-            common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "start_time", .{}), "必须是字符串", .{});
-            return error.InvalidTimeFormat;
-        },
-    };
-    const start_minutes = try parseTimeMinutes(start_time_str, path, "start_time");
-
-    const end_time = obj.get("end_time") orelse {
-        var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-        common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "end_time", .{}), "end_time 是必填字段", .{});
-        return error.MissingRequiredField;
-    };
-    const end_time_str = switch (end_time) {
-        .string => |s| s,
-        else => {
-            var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-            common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "end_time", .{}), "必须是字符串", .{});
-            return error.InvalidTimeFormat;
-        },
-    };
-    const end_minutes = try parseTimeMinutes(end_time_str, path, "end_time");
+    const start_minutes = try parseTimeMinutes(obj, path, "start_time");
+    const end_minutes = try parseTimeMinutes(obj, path, "end_time");
 
     var range: types.TimeRange = .{
         .start_minutes = start_minutes,
@@ -214,10 +186,18 @@ fn parseDateRange(range: *types.TimeRange, val: std.json.Value, path: []const u8
     };
 }
 
-fn parseTimeMinutes(value: []const u8, path: []const u8, comptime field: []const u8) !u16 {
-    return platform.compat.time.parseTimeToMinutes(value) catch {
-        var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-        common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, field, .{}), "时间必须是 00:00-23:59 范围内的 HH:MM", .{});
+fn parseTimeMinutes(obj: std.json.ObjectMap, path: []const u8, comptime field: []const u8) !u16 {
+    var buf: [common.MAX_PATH_BUF]u8 = undefined;
+    const value = obj.get(field) orelse {
+        common.reportLoadError(SCOPE, common.formatPath(&buf, path, field, .{}), field ++ " 是必填字段", .{});
+        return error.MissingRequiredField;
+    };
+    if (value != .string) {
+        common.reportLoadError(SCOPE, common.formatPath(&buf, path, field, .{}), "必须是字符串", .{});
+        return error.InvalidTimeFormat;
+    }
+    return platform.compat.time.parseTimeToMinutes(value.string) catch {
+        common.reportLoadError(SCOPE, common.formatPath(&buf, path, field, .{}), "时间必须是 00:00-23:59 范围内的 HH:MM", .{});
         return error.InvalidTimeFormat;
     };
 }

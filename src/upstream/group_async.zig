@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const async_operation = @import("async_operation.zig");
+const isLocalResourceError = @import("resolver/metrics.zig").isLocalResourceError;
 const Upstream = @import("mod.zig").Upstream;
 const compat_time = @import("../platform/mod.zig").compat.time;
 
@@ -13,8 +14,16 @@ fn isTerminalControlError(err: anyerror) bool {
     return err == error.Canceled or err == error.Interrupted or err == error.Stopping;
 }
 
+fn normalizeControlError(result: async_operation.UpstreamCompletion) async_operation.UpstreamCompletion {
+    return switch (result) {
+        .failed, .rejected => |err| if (isTerminalControlError(err)) .canceled else result,
+        else => result,
+    };
+}
+
 fn exhaustedCompletion(err: anyerror) async_operation.UpstreamCompletion {
     if (isTerminalControlError(err)) return .canceled;
+    if (isLocalResourceError(err)) return .{ .rejected = err };
     return .{ .failed = if (err == error.Timeout) err else error.AllUpstreamsFailed };
 }
 
@@ -51,14 +60,6 @@ pub fn FailoverAsyncContext(comptime GroupType: type) type {
 
         const Self = @This();
 
-        fn nameSlice(self: *const Self) []const u8 {
-            return self.payload[0..self.name_len];
-        }
-
-        fn packetSlice(self: *const Self) []const u8 {
-            return self.payload[self.name_len..];
-        }
-
         fn retain(self: *Self) void {
             _ = self.ref_count.fetchAdd(1, .acq_rel);
         }
@@ -74,9 +75,9 @@ pub fn FailoverAsyncContext(comptime GroupType: type) type {
 
         fn childRequest(self: *Self) async_operation.AsyncSubmitRequest {
             return .{
-                .name = self.nameSlice(),
+                .name = self.payload[0..self.name_len],
                 .qtype = self.qtype,
-                .query_packet = self.packetSlice(),
+                .query_packet = self.payload[self.name_len..],
                 .request_id = self.request_id,
                 .deadline_ns = self.deadline_ns,
                 .generation = self.generation,
@@ -102,7 +103,6 @@ pub fn FailoverAsyncContext(comptime GroupType: type) type {
         }
 
         fn submitNext(self: *Self) !void {
-            if (deadlineExpired(self.deadline_ns)) return error.Timeout;
             while (true) {
                 if (deadlineExpired(self.deadline_ns)) return error.Timeout;
                 self.mutex.lockUncancelable(self.group.io);
@@ -129,7 +129,7 @@ pub fn FailoverAsyncContext(comptime GroupType: type) type {
                 self.retain();
                 const op = server.submitAsync(self.childRequest()) catch |err| {
                     self.release();
-                    if (isTerminalControlError(err)) return err;
+                    if (isTerminalControlError(err) or isLocalResourceError(err)) return err;
                     continue;
                 };
                 self.mutex.lockUncancelable(self.group.io);
@@ -149,15 +149,19 @@ pub fn FailoverAsyncContext(comptime GroupType: type) type {
             }
         }
 
+        fn finishLocked(self: *Self, result: async_operation.UpstreamCompletion) ?async_operation.UpstreamCompletion {
+            self.final_delivered = true;
+            if (self.published) return result;
+            self.pending_final = result;
+            return null;
+        }
+
         fn complete(ctx: *anyopaque, generation: u64, completion_in: async_operation.UpstreamCompletion) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.retain();
             defer self.release();
 
-            var completion = switch (completion_in) {
-                .failed, .rejected => |err| if (isTerminalControlError(err)) async_operation.UpstreamCompletion.canceled else completion_in,
-                else => completion_in,
-            };
+            var completion = normalizeControlError(completion_in);
             var final_completion: ?async_operation.UpstreamCompletion = null;
             var try_next = false;
 
@@ -170,33 +174,15 @@ pub fn FailoverAsyncContext(comptime GroupType: type) type {
             }
             if (self.canceling) {
                 completion.deinit();
-                self.final_delivered = true;
-                if (self.published) {
-                    final_completion = .canceled;
-                } else {
-                    self.pending_final = .canceled;
-                }
+                final_completion = self.finishLocked(.canceled);
             } else switch (completion) {
-                .ok => {
-                    self.final_delivered = true;
-                    if (self.published) {
-                        final_completion = completion;
+                .ok, .canceled => final_completion = self.finishLocked(completion),
+                .failed, .rejected => |err| {
+                    if (isLocalResourceError(err)) {
+                        final_completion = self.finishLocked(.{ .rejected = err });
                     } else {
-                        self.pending_final = completion;
+                        try_next = true;
                     }
-                    completion = .canceled;
-                },
-                .canceled => {
-                    self.final_delivered = true;
-                    if (self.published) {
-                        final_completion = .canceled;
-                    } else {
-                        self.pending_final = .canceled;
-                    }
-                },
-                .failed, .rejected => {
-                    completion.deinit();
-                    try_next = true;
                 },
             }
             self.mutex.unlock(self.group.io);
@@ -207,13 +193,7 @@ pub fn FailoverAsyncContext(comptime GroupType: type) type {
                 } else |err| {
                     self.mutex.lockUncancelable(self.group.io);
                     if (!self.final_delivered) {
-                        self.final_delivered = true;
-                        const resolved = if (self.canceling) async_operation.UpstreamCompletion.canceled else exhaustedCompletion(err);
-                        if (self.published) {
-                            final_completion = resolved;
-                        } else {
-                            self.pending_final = resolved;
-                        }
+                        final_completion = self.finishLocked(if (self.canceling) .canceled else exhaustedCompletion(err));
                     }
                     self.mutex.unlock(self.group.io);
                 }
@@ -355,20 +335,12 @@ pub fn RaceAsyncContext(comptime GroupType: type) type {
         final_sent: bool = false,
         canceling: bool = false,
         published: bool = false,
-        submitting_initial: bool = true,
         pending_final: ?async_operation.UpstreamCompletion = null,
+        local_resource_err: ?anyerror = null,
         finish_group_on_free: bool = true,
 
         const Self = @This();
         const Child = RaceChildContext(GroupType);
-
-        fn nameSlice(self: *const Self) []const u8 {
-            return self.payload[0..self.name_len];
-        }
-
-        fn packetSlice(self: *const Self) []const u8 {
-            return self.payload[self.name_len..];
-        }
 
         fn retain(self: *Self) void {
             _ = self.ref_count.fetchAdd(1, .acq_rel);
@@ -386,9 +358,9 @@ pub fn RaceAsyncContext(comptime GroupType: type) type {
 
         fn childRequest(self: *Self, child: *Child) async_operation.AsyncSubmitRequest {
             return .{
-                .name = self.nameSlice(),
+                .name = self.payload[0..self.name_len],
                 .qtype = self.qtype,
-                .query_packet = self.packetSlice(),
+                .query_packet = self.payload[self.name_len..],
                 .request_id = self.request_id,
                 .deadline_ns = self.deadline_ns,
                 .generation = self.generation,
@@ -419,15 +391,14 @@ pub fn RaceAsyncContext(comptime GroupType: type) type {
 
         /// Snapshots and cancels all active un-canceled children outside `self.mutex`.
         /// Returns the number of newly canceled active children.
-        fn cancelAllActiveChildren(self: *Self, skip_child: ?*Child) usize {
+        fn cancelAllActiveChildren(self: *Self) void {
             var total_canceled: usize = 0;
             var batch: [16]async_operation.CancelData = undefined;
             while (true) {
                 var count: usize = 0;
                 self.mutex.lockUncancelable(self.group.io);
                 for (self.children) |*other| {
-                    if (skip_child != null and other == skip_child.?) continue;
-                    if (!other.active or other.cancel_dispatched) continue;
+                    if (!other.active or other.cancel_dispatched or other.child.cancel_data.cancel_fn == null) continue;
                     other.cancel_dispatched = true;
                     batch[count] = other.child.cancelDataCopy();
                     count += 1;
@@ -443,30 +414,21 @@ pub fn RaceAsyncContext(comptime GroupType: type) type {
             if (total_canceled != 0) {
                 _ = self.group.race_canceled_total.fetchAdd(total_canceled, .monotonic);
             }
-            return total_canceled;
         }
 
         fn submitNext(self: *Self) !bool {
-            if (deadlineExpired(self.deadline_ns)) return error.Timeout;
             while (true) {
                 if (deadlineExpired(self.deadline_ns)) return error.Timeout;
                 self.mutex.lockUncancelable(self.group.io);
-                if (self.canceling or self.final_sent) {
-                    self.mutex.unlock(self.group.io);
-                    return false;
-                }
-                if (self.next_offset >= self.members.len) {
+                if (self.canceling or self.final_sent or self.next_offset >= self.members.len) {
                     self.mutex.unlock(self.group.io);
                     return false;
                 }
                 const member_index = (self.start_index + self.next_offset) % self.members.len;
                 self.next_offset += 1;
                 const child = &self.children[member_index];
-                child.parent = self;
                 child.member_index = member_index;
-                child.child = .noop();
                 child.active = true;
-                child.cancel_dispatched = false;
                 self.active_count += 1;
                 self.mutex.unlock(self.group.io);
 
@@ -490,7 +452,7 @@ pub fn RaceAsyncContext(comptime GroupType: type) type {
                     }
                     self.mutex.unlock(self.group.io);
                     self.release();
-                    if (isTerminalControlError(err)) return err;
+                    if (isTerminalControlError(err) or isLocalResourceError(err)) return err;
                     continue;
                 };
                 _ = self.group.race_submitted_total.fetchAdd(1, .monotonic);
@@ -523,10 +485,7 @@ pub fn RaceAsyncContext(comptime GroupType: type) type {
             self.retain();
             defer self.release();
 
-            var completion = switch (completion_in) {
-                .failed, .rejected => |err| if (isTerminalControlError(err)) async_operation.UpstreamCompletion.canceled else completion_in,
-                else => completion_in,
-            };
+            var completion = normalizeControlError(completion_in);
             var final_completion: ?async_operation.UpstreamCompletion = null;
             var cancel_others = false;
             var try_next = false;
@@ -543,51 +502,42 @@ pub fn RaceAsyncContext(comptime GroupType: type) type {
 
             if (self.final_sent) {
                 completion.deinit();
-                should_release_op_ref = self.active_count == 0 and !self.submitting_initial;
-            } else if (self.canceling) {
+                should_release_op_ref = self.active_count == 0 and self.published;
+            } else if (self.canceling or completion == .canceled) {
                 completion.deinit();
-                if (self.active_count == 0 and !self.submitting_initial) {
+                cancel_others = !self.canceling;
+                self.canceling = true;
+                if (self.active_count == 0 and self.published) {
                     self.final_sent = true;
-                    if (self.published) {
-                        final_completion = .canceled;
-                    } else {
-                        self.pending_final = .canceled;
-                    }
+                    final_completion = .canceled;
                     should_release_op_ref = true;
                 }
+            } else if (completion == .ok) {
+                self.final_sent = true;
+                _ = self.group.race_winner_total.fetchAdd(1, .monotonic);
+                _ = self.group.race_winner_index_sum.fetchAdd(child.member_index, .monotonic);
+                _ = self.group.race_member_count_sum.fetchAdd(self.members.len, .monotonic);
+                if (self.published) {
+                    final_completion = completion;
+                } else {
+                    self.pending_final = completion;
+                }
+                cancel_others = true;
+                should_release_op_ref = self.active_count == 0 and self.published;
             } else switch (completion) {
-                .ok => {
-                    self.final_sent = true;
-                    _ = self.group.race_winner_total.fetchAdd(1, .monotonic);
-                    _ = self.group.race_winner_index_sum.fetchAdd(child.member_index, .monotonic);
-                    _ = self.group.race_member_count_sum.fetchAdd(self.members.len, .monotonic);
-                    if (self.published) {
-                        final_completion = completion;
-                    } else {
-                        self.pending_final = completion;
-                    }
-                    completion = .canceled;
-                    cancel_others = true;
-                    should_release_op_ref = self.active_count == 0 and !self.submitting_initial;
-                },
-                .canceled => {
-                    completion.deinit();
-                    self.canceling = true;
-                    cancel_others = true;
-                    if (self.active_count == 0 and !self.submitting_initial) {
-                        self.final_sent = true;
-                        if (self.published) {
-                            final_completion = .canceled;
-                        } else {
-                            self.pending_final = .canceled;
+                .failed, .rejected => |err| {
+                    if (isLocalResourceError(err)) {
+                        if (self.local_resource_err == null) self.local_resource_err = err;
+                        if (self.active_count == 0 and self.published) {
+                            self.final_sent = true;
+                            final_completion = .{ .rejected = self.local_resource_err.? };
+                            should_release_op_ref = true;
                         }
-                        should_release_op_ref = true;
+                    } else {
+                        try_next = true;
                     }
                 },
-                .failed, .rejected => {
-                    completion.deinit();
-                    try_next = true;
-                },
+                else => unreachable,
             }
             self.mutex.unlock(self.group.io);
 
@@ -599,32 +549,26 @@ pub fn RaceAsyncContext(comptime GroupType: type) type {
                 };
                 if (!submitted) {
                     self.mutex.lockUncancelable(self.group.io);
-                    if (!self.final_sent and self.active_count == 0 and !self.submitting_initial) {
+                    if (!self.final_sent and self.active_count == 0 and self.published) {
                         self.final_sent = true;
                         const resolved: async_operation.UpstreamCompletion = if (self.canceling)
                             .canceled
                         else if (submit_err) |err|
                             exhaustedCompletion(err)
+                        else if (self.local_resource_err) |err|
+                            .{ .rejected = err }
                         else
                             .{ .failed = error.AllUpstreamsFailed };
-                        if (self.published) {
-                            final_completion = resolved;
-                        } else {
-                            self.pending_final = resolved;
-                        }
+                        final_completion = resolved;
                         should_release_op_ref = true;
                     }
                     self.mutex.unlock(self.group.io);
                 }
             }
 
-            if (cancel_others) {
-                self.removeFromGroup();
-                _ = self.cancelAllActiveChildren(child);
-            }
-
+            if (cancel_others or final_completion != null) self.removeFromGroup();
+            if (cancel_others) self.cancelAllActiveChildren();
             if (final_completion) |final| {
-                self.removeFromGroup();
                 self.completion_fn(self.completion_ctx, generation, final);
             }
 
@@ -657,7 +601,7 @@ fn RaceCancel(comptime GroupType: type) type {
             ctx.canceling = true;
             ctx.mutex.unlock(self.group.io);
 
-            _ = ctx.cancelAllActiveChildren(null);
+            ctx.cancelAllActiveChildren();
         }
     };
 }
@@ -735,7 +679,6 @@ pub fn submitRaceAsync(comptime GroupType: type, group: *GroupType, req: async_o
     var release_op_ref = false;
     ctx.mutex.lockUncancelable(group.io);
     ctx.published = true;
-    ctx.submitting_initial = false;
     if (ctx.pending_final) |pending| {
         final_completion = pending;
         ctx.pending_final = null;
@@ -748,6 +691,8 @@ pub fn submitRaceAsync(comptime GroupType: type, group: *GroupType, req: async_o
                 .canceled
             else if (submit_err) |err|
                 exhaustedCompletion(err)
+            else if (ctx.local_resource_err) |err|
+                .{ .rejected = err }
             else
                 .{ .failed = error.AllUpstreamsFailed };
         }

@@ -105,50 +105,37 @@ fn finishStreamResult(
     defer c.finishPendingJob();
 
     st.processing = false;
-    // If QUIC/H3 already closed this stream while the query was in flight, release StreamState immediately.
     if (st.close_pending) {
         c.removeStreamState(stream_id);
         return;
     }
 
-    // dropStream / sendErrorResponse may synchronously invoke http3StreamCloseCallback -> deinit(st);
-    // never touch st after calling them.
-    if (!c.closed and !st.responded) {
-        switch (outcome) {
-            .ok => {
-                if (response_body.slice().len != 0) {
-                    const rv = response_submit.setAndSubmitDnsResponseBody(c.h3, stream_id, st, response_body) catch {
-                        logger.warnWithId(SCOPE, &request_id, "响应分配 content-length 失败: protocol=doh3 stream_id={d} action=close_stream", .{stream_id});
-                        c.dropStream(stream_id, st);
-                        return;
-                    };
-                    if (rv != 0) {
-                        logger.warnWithId(SCOPE, &request_id, "响应提交失败: protocol=doh3 stream_id={d} action=close_stream error={s}", .{ stream_id, std.mem.span(nghttp3.strerror(rv)) });
-                        c.dropStream(stream_id, st);
-                        return;
-                    }
-                    st.responded = true;
-                    c.requestFlush();
-                } else {
-                    const response = response_types.emptyUpstream();
-                    logger.warnWithId(SCOPE, &request_id, "上游返回空响应: protocol=doh3 stream_id={d} action=return_502", .{stream_id});
-                    c.sendErrorResponse(stream_id, st, response.status, response.bodySlice());
-                    return;
-                }
-            },
-            .drop => {
-                c.dropStream(stream_id, st);
-                return;
-            },
-            .upstream_failure => {
-                const response = response_types.upstreamFailure();
+    if (c.closed or st.responded) return;
+    switch (outcome) {
+        .drop => c.dropStream(stream_id, st),
+        .upstream_failure => {
+            const response = response_types.upstreamFailure();
+            c.sendErrorResponse(stream_id, st, response.status, response.bodySlice());
+        },
+        .ok => {
+            if (response_body.slice().len == 0) {
+                const response = response_types.emptyUpstream();
+                logger.warnWithId(SCOPE, &request_id, "上游返回空响应: protocol=doh3 stream_id={d} action=return_502", .{stream_id});
                 c.sendErrorResponse(stream_id, st, response.status, response.bodySlice());
                 return;
-            },
-        }
-    }
-
-    if (st.close_pending and !st.processing) {
-        c.removeStreamState(stream_id);
+            }
+            const rv = response_submit.setAndSubmitDnsResponseBody(c.h3, stream_id, st, response_body) catch {
+                logger.warnWithId(SCOPE, &request_id, "响应分配 content-length 失败: protocol=doh3 stream_id={d} action=close_stream", .{stream_id});
+                c.dropStream(stream_id, st);
+                return;
+            };
+            if (rv != 0) {
+                logger.warnWithId(SCOPE, &request_id, "响应提交失败: protocol=doh3 stream_id={d} action=close_stream error={s}", .{ stream_id, std.mem.span(nghttp3.strerror(rv)) });
+                c.dropStream(stream_id, st);
+                return;
+            }
+            st.responded = true;
+            c.requestFlush();
+        },
     }
 }

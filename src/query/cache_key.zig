@@ -49,10 +49,12 @@ pub fn response(
     transport: TransportProfile,
 ) ![]const u8 {
     const variant = try dns.query_variant.encode(query_packet, transport, &variant_scratch);
-    const rule_id: u32 = if (matched_rule_index) |idx|
-        std.math.cast(u32, idx + 1) orelse return error.RuleIndexOverflow
-    else
-        0;
+    // Zero denotes the default route. Check the index before adding one.
+    var rule_id: u32 = 0;
+    if (matched_rule_index) |idx| {
+        if (idx >= std.math.maxInt(u32)) return error.RuleIndexOverflow;
+        rule_id = @intCast(idx + 1);
+    }
     return cache.key.encodeResponse(.{
         .qname = qname,
         .qtype = qtype,

@@ -14,8 +14,6 @@ fn upstreamServer(name: []const u8, address: []const u8, port: u16) config.types
 }
 
 fn inlineAddrListResource(name: []const u8) config.types.ResourceConfig {
-    // 中文说明：validator 只关心 resource 的“名字是否存在”。
-    // 但 resources 本身也有基础校验：inline 数据不能为空，因此这里放一条最小数据。
     return .{
         .name = name,
         .type = .@"inline",

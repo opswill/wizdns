@@ -1,6 +1,4 @@
-// I/O 多路复用的跨平台抽象层
-// 封装 poll/select（Unix）和 WSAPoll（Windows）
-// Linux/Windows/macOS 兼容
+// POSIX poll and Windows WSAPoll compatibility.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -15,7 +13,6 @@ pub const INVALID_FD = if (builtin.os.tag == .windows)
 else
     @as(std.posix.fd_t, -1);
 
-// pollfd 结构体
 pub const pollfd = if (builtin.os.tag == .windows)
     wsa.pollfd
 else
@@ -23,7 +20,6 @@ else
 pub const Events = @FieldType(pollfd, "events");
 pub const Revents = @FieldType(pollfd, "revents");
 
-// poll 事件常量
 pub const POLL = if (builtin.os.tag == .windows)
     struct {
         pub const IN = wsa.POLL.IN;
@@ -57,17 +53,12 @@ pub const PollError = error{
     Unexpected,
 };
 
-/// poll - I/O 多路复用
-/// fds: pollfd 数组
-/// timeout: 超时时间（毫秒），-1 表示永久等待
-/// 返回：就绪的文件描述符数量
+/// Timeout is in milliseconds. A negative value waits indefinitely.
 pub fn poll(fds: []pollfd, timeout: i32) PollError!usize {
     if (builtin.os.tag == .windows) {
-        // WSAPoll 不接受 INVALID_SOCKET；而上层 poller 会用 INVALID_FD 作为空槽位。
-        // 这里先过滤空槽位，再把 revents 回填到原数组，兼容 POSIX 下 fd=-1 被忽略的语义。
+        // WSAPoll rejects INVALID_SOCKET. Compact the input and map events back to their slots.
         var invalid_count: usize = 0;
-        for (fds, 0..) |*pfd, idx| {
-            _ = idx;
+        for (fds) |*pfd| {
             pfd.revents = 0;
             if (pfd.fd == INVALID_FD) invalid_count += 1;
         }
@@ -83,7 +74,7 @@ pub fn poll(fds: []pollfd, timeout: i32) PollError!usize {
 
         var valid_buf: [64]pollfd = undefined;
         var index_buf: [64]usize = undefined;
-        if (fds.len <= valid_buf.len) {
+        if (fds.len - invalid_count <= valid_buf.len) {
             const valid = filterWindowsPollFds(fds, valid_buf[0..], index_buf[0..]);
             return pollWindowsFiltered(fds, valid.fds, valid.indices, timeout);
         }
@@ -163,8 +154,7 @@ fn pollWindowsValid(fds: []pollfd, timeout: i32) !usize {
     return countWindowsRevents(fds);
 }
 
-/// Non-blocking invalid-descriptor probe for a Windows poll batch.
-/// Returns the ready count when any slot is invalid, otherwise null.
+/// Return immediately for any ready slot, including an invalid descriptor.
 fn probeWindowsInvalid(fds: []pollfd) !?usize {
     const rc = wsa.WSAPoll(fds.ptr, @intCast(fds.len), 0);
     if (rc == wsa.SOCKET_ERROR) {

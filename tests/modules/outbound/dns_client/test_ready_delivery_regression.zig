@@ -72,8 +72,8 @@ test "ready delivery: protocol publication is infallible while body copy failure
             };
             break :blk switch (entry[1]) {
                 .doh2 => dns.doh2_stream_state.Handler(Types),
-                .doh3 => dns.doh3_stream_state.Handler(Types),
-                .doq => dns.doq_stream_state.Handler(Types),
+                .doh3 => dns.quic_stream_state.Handler(.doh3, Types),
+                .doq => dns.quic_stream_state.Handler(.doq, Types),
                 else => unreachable,
             };
         };

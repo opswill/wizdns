@@ -150,3 +150,27 @@ test "integration.server: bootstrap selection skips proxied servers" {
     try std.testing.expectEqual(@as(?usize, 1), ti.app.upstream_factory.findDirectServerIndexByName(&cfg, "bootstrap-direct"));
     try std.testing.expectEqual(@as(?usize, null), ti.app.upstream_factory.findDirectServerIndexByName(&cfg, "proxied-first"));
 }
+
+test "metrics allocation failure rolls back upstream registration" {
+    const wizdns = @import("wizdns");
+    const allocator = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(allocator, .{});
+    const collector = try wizdns.observability.metrics.MetricsCollector.init(std.testing.io, failing.allocator(), &.{}, &.{}, &.{});
+    defer collector.deinit();
+    failing.fail_index = failing.alloc_index;
+
+    var map = std.StringHashMap(wizdns.upstream.Upstream).init(allocator);
+    defer map.deinit();
+    var stop: ti.runtime.stop_source.Source = .{};
+    defer stop.deinit();
+    const factory = ti.app.upstream_factory;
+    const local = try factory.initServerUpstream(std.testing.io, allocator, "local", "udp", "127.0.0.1", 53, null, null, null, 1, null, &stop);
+    const group = try allocator.create(wizdns.upstream.Group);
+    const members = [_]wizdns.upstream.Upstream{ .{ .server = local }, .{ .server = local } };
+    group.* = try wizdns.upstream.Group.init(std.testing.io, "group", allocator, &members, .round_robin);
+    try std.testing.expectError(error.OutOfMemory, factory.registerOwned(&map, .{ .group = group }, collector));
+    try std.testing.expectEqual(0, map.count());
+
+    try std.testing.expectError(error.OutOfMemory, factory.registerOwned(&map, .{ .server = local }, collector));
+    try std.testing.expectEqual(0, map.count());
+}

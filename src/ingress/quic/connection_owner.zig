@@ -2,6 +2,7 @@
 const std = @import("std");
 const platform = @import("../../platform/mod.zig");
 const mailbox = @import("../../runtime/owner_mailbox.zig");
+const ResultQueue = @import("result_mailbox.zig").Mailbox;
 const Runtime = @import("../../runtime/listener/datagram_runtime.zig").Runtime;
 const loop = @import("../../runtime/listener/datagram_loop.zig");
 const expiry = @import("../../runtime/listener/datagram_expiry.zig");
@@ -18,6 +19,40 @@ pub const Packet = struct {
 };
 pub const Packets = mailbox.Mailbox(*Packet, noreturn, noreturn, void);
 pub const Pool = @import("../../runtime/listener/datagram_pool.zig").SingleConsumerFreeListPool(Packet, "next");
+
+pub const ListenerStats = struct {
+    accepted: u64 = 0,
+    live_peak: usize = 0,
+    requests_total: u64 = 0,
+};
+
+pub fn ResultContext(comptime State: type) type {
+    return struct {
+        quic_memory: *@import("../../runtime/native_memory.zig").Memory,
+        stream_storage: *@import("../../runtime/listener/quic_streams.zig").Storage(State),
+        runtime: *Runtime,
+        results: *ResultQueue,
+        wakeup: *Loop,
+    };
+}
+
+pub fn LoopContext(comptime Connection: type, comptime State: type) type {
+    return struct {
+        sender: *@import("send_queue.zig").Queue.Endpoint,
+        retry_secret: [32]u8,
+        runtime: *Runtime,
+        local_addr: platform.compat.dns_resolve.Address,
+        ssl_ctx: *platform.bindings.ssl.SSL_CTX,
+        dispatcher: *@import("../../query/mod.zig").Dispatcher,
+        listener_name: []const u8,
+        allocator: std.mem.Allocator,
+        retirements: *@import("../../runtime/listener/datagram_retirement.zig").Queue(Connection),
+        dirty_conns: *@import("../../runtime/intrusive_list.zig").List(Connection, "dirty_link"),
+        result_ctx: *ResultContext(State),
+        results: *ResultQueue,
+        stats: *ListenerStats,
+    };
+}
 
 pub fn Owner(comptime Params: type) type {
     return struct {

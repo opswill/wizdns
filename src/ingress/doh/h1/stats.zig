@@ -1,100 +1,42 @@
-// HTTP/1 close reasons and poller counters.
+// HTTP/1.1 poller counters and logging.
 
-pub const CloseReason = enum {
-    completed,
-    peer_eof,
-    peer_hup,
-    poll_error,
-    idle_timeout,
-    request_timeout,
-    queue_full,
-    bad_request,
-    read_error,
-    write_error,
-    drop,
-    internal_error,
-    stopping,
-};
+const stream_stats = @import("../../../runtime/listener/stream_stats.zig");
+const logger = @import("../../../observability/logger.zig");
 
-pub const ConnCloseDetail = struct {
-    requests_started: usize,
-    keep_alive: bool,
-    reading: bool,
-    buffered_len: usize,
-};
+const SCOPE = "listener.doh.http1";
 
 pub const PollerStats = struct {
-    accepted: usize = 0,
-    live_peak: usize = 0,
-    closed: usize = 0,
-    requests_total: usize = 0,
-    requests_keep_alive: usize = 0,
-    requests_no_keep_alive: usize = 0,
-    completed: usize = 0,
-    peer_eof: usize = 0,
-    peer_hup: usize = 0,
-    poll_error: usize = 0,
-    idle_timeout: usize = 0,
-    request_timeout: usize = 0,
-    queue_full: usize = 0,
-    bad_request: usize = 0,
-    read_error: usize = 0,
-    write_error: usize = 0,
-    dropped: usize = 0,
-    internal_error: usize = 0,
-    close_zero_requests: usize = 0,
-    close_one_request: usize = 0,
-    close_multi_requests: usize = 0,
-    close_requests_total: usize = 0,
-    completed_non_keepalive: usize = 0,
-    peer_eof_idle: usize = 0,
-    peer_eof_busy: usize = 0,
-
-    pub fn noteClose(self: *PollerStats, reason: CloseReason) void {
-        self.closed += 1;
-        switch (reason) {
-            .completed => self.completed += 1,
-            .peer_eof => self.peer_eof += 1,
-            .peer_hup => self.peer_hup += 1,
-            .poll_error => self.poll_error += 1,
-            .idle_timeout => self.idle_timeout += 1,
-            .request_timeout => self.request_timeout += 1,
-            .queue_full => self.queue_full += 1,
-            .bad_request => self.bad_request += 1,
-            .read_error => self.read_error += 1,
-            .write_error => self.write_error += 1,
-            .drop => self.dropped += 1,
-            .internal_error => self.internal_error += 1,
-            .stopping => {},
-        }
-    }
+    base: stream_stats.StreamPollerStats = .{},
+    requests_keep_alive: u64 = 0,
 
     pub fn noteRequest(self: *PollerStats, keep_alive: bool) void {
-        self.requests_total += 1;
-        if (keep_alive) {
-            self.requests_keep_alive += 1;
-        } else {
-            self.requests_no_keep_alive += 1;
-        }
-    }
-
-    pub fn noteConnCloseDetail(self: *PollerStats, detail: ConnCloseDetail, reason: CloseReason) void {
-        self.close_requests_total += detail.requests_started;
-        switch (detail.requests_started) {
-            0 => self.close_zero_requests += 1,
-            1 => self.close_one_request += 1,
-            else => self.close_multi_requests += 1,
-        }
-
-        if (reason == .completed and !detail.keep_alive) {
-            self.completed_non_keepalive += 1;
-        }
-        if (reason == .peer_eof) {
-            if (detail.reading and detail.buffered_len == 0) {
-                self.peer_eof_idle += 1;
-            } else {
-                self.peer_eof_busy += 1;
-            }
-        }
+        self.base.noteRequest();
+        if (keep_alive) self.requests_keep_alive += 1;
     }
 };
+
+pub fn logPollerStats(poller: anytype) void {
+    const stats = &poller.stats.base;
+    const closed = stats.closed;
+    const requests_total = stats.requests_total;
+    const avg_reqs_per_closed_conn_x100 = stream_stats.ratioX100(stats.close_requests_total, closed);
+    const keep_alive_ratio_x100 = stream_stats.ratioX100(poller.stats.requests_keep_alive, requests_total);
+    logger.info(
+        SCOPE,
+        "HTTP/1.1 poller 统计: poller={d} accepted_total={d} live_peak={d} closed={d} query_queue_full={d} requests_total={d} keepalive={d}% avg_req_per_conn={d}.{d:0>2} close_multi={d} close_one={d} close_zero={d}",
+        .{
+            poller.poller_id,
+            stats.accepted,
+            stats.live_peak,
+            closed,
+            stats.queue_full,
+            requests_total,
+            keep_alive_ratio_x100,
+            avg_reqs_per_closed_conn_x100 / 100,
+            avg_reqs_per_closed_conn_x100 % 100,
+            stats.close_multi_requests,
+            stats.close_one_request,
+            stats.close_zero_requests,
+        },
+    );
+}

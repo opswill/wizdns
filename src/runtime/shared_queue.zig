@@ -112,7 +112,7 @@ pub fn Queue(comptime Item: type) type {
                 .peak = self.peak,
                 .dropped = self.dropped,
                 .max_len = self.storage.slots.len,
-                .oldest_age_ms = if (self.head == none) 0 else @intCast(@min((time.monotonicNs() -| self.storage.slots[self.head].enqueued_ns) / std.time.ns_per_ms, std.math.maxInt(u32))),
+                .oldest_age_ms = if (self.head == none) 0 else metrics.queueAgeMs(self.storage.slots[self.head].enqueued_ns),
             };
         }
 

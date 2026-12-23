@@ -32,8 +32,8 @@ pub const Trace = struct {
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, std.mem.trim(u8, bytes, "\x1e\n"), .{});
         defer parsed.deinit();
         const name = parsed.value.object.get("name") orelse return;
-        const sent = std.mem.eql(u8, name.string, "transport:packet_sent");
-        if (!sent and !std.mem.eql(u8, name.string, "transport:packet_received")) return;
+        const sent = std.mem.eql(u8, name.string, "quic:packet_sent") or std.mem.eql(u8, name.string, "transport:packet_sent");
+        if (!sent and !std.mem.eql(u8, name.string, "quic:packet_received") and !std.mem.eql(u8, name.string, "transport:packet_received")) return;
         const data = parsed.value.object.get("data").?.object;
         const frames = data.get("frames") orelse return;
         if (sent) {
@@ -65,7 +65,11 @@ pub const Trace = struct {
         for (frames.array.items) |frame| {
             const fields = frame.object;
             if (!std.mem.eql(u8, fields.get("frame_type").?.string, "stream")) continue;
-            if (fields.get("stream_id").?.integer != self.stream_id or fields.get("offset").?.integer != 0 or fields.get("length").?.integer != 8) continue;
+            const length = if (fields.get("raw")) |raw|
+                raw.object.get("length").?.integer
+            else
+                fields.get("length").?.integer;
+            if (fields.get("stream_id").?.integer != self.stream_id or fields.get("offset").?.integer != 0 or length != 8) continue;
             if (self.first_packet == null) self.first_packet = packet else if (packet != self.first_packet and packet != self.last_packet) self.repeated_frames += 1;
             self.last_packet = packet;
             break;

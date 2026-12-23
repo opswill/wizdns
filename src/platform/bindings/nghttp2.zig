@@ -55,6 +55,7 @@ pub const nghttp2_nv = c.nghttp2_nv;
 pub const nghttp2_data_source = c.nghttp2_data_source;
 pub const nghttp2_data_provider2 = c.nghttp2_data_provider2;
 pub const nghttp2_data_source_read_callback2 = c.nghttp2_data_source_read_callback2;
+pub const nghttp2_rand_callback = c.nghttp2_rand_callback;
 
 pub const nghttp2_on_frame_recv_callback = ?*const fn (
     session: ?*nghttp2_session,
@@ -137,6 +138,13 @@ pub fn nghttp2_session_callbacks_set_on_begin_headers_callback(
     on_begin_headers_callback: nghttp2_on_begin_headers_callback,
 ) void {
     c.nghttp2_session_callbacks_set_on_begin_headers_callback(cbs, @ptrCast(on_begin_headers_callback));
+}
+
+pub fn nghttp2_session_callbacks_set_rand_callback(
+    cbs: ?*nghttp2_session_callbacks,
+    rand_callback: nghttp2_rand_callback,
+) void {
+    c.nghttp2_session_callbacks_set_rand_callback(cbs, rand_callback);
 }
 
 // Session functions

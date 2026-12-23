@@ -35,6 +35,9 @@ jobs:
         id: release
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DISPATCH_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish == true }}
           RELEASE_TARGETS: >-
             [
               {"target":"linux-x86_64-gnu","triple":"x86_64-linux-gnu"},
@@ -82,6 +85,19 @@ jobs:
               echo "Release tag '$ref_tag' does not match build.zig.zon .version '$manifest_version' (expected '$tag')" >&2
               exit 1
             }
+          elif [[ "$DISPATCH_PUBLISH" == true ]]; then
+            [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]] || {
+              echo "Manual release publish must run from default branch '$DEFAULT_BRANCH' (got '$GITHUB_REF')" >&2
+              exit 1
+            }
+            existing_ref=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")
+            if [[ -n "$existing_ref" ]]; then
+              existing_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq '.sha')
+              [[ "$existing_sha" == "$GITHUB_SHA" ]] || {
+                echo "Release tag '$tag' already exists at '$existing_sha', not '$GITHUB_SHA'" >&2
+                exit 1
+              }
+            fi
           fi
           printf 'zig_version=%s\n' "$zig_version" >> "$GITHUB_OUTPUT"
           printf 'version=%s\n' "$manifest_version" >> "$GITHUB_OUTPUT"
@@ -110,6 +126,8 @@ jobs:
       WIZDNS_DEPS_JOBS: 4
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ needs.prepare.outputs.zig_version }}
@@ -119,7 +137,7 @@ jobs:
         run: |
           sdk=$(xcrun --sdk macosx --show-sdk-path)
           [[ -d "$sdk" ]] || { echo "Invalid macOS SDK path: $sdk" >&2; exit 1; }
-          printf 'MACOS_SDK=%s\nMACOSX_DEPLOYMENT_TARGET=15.0\nWIZDNS_DEPS_JOBS=3\n' "$sdk" >> "$GITHUB_ENV"
+          printf 'MACOS_SDK=%s\nMACOSX_DEPLOYMENT_TARGET=13.0\nWIZDNS_DEPS_JOBS=3\n' "$sdk" >> "$GITHUB_ENV"
       - uses: ./.github/actions/setup-c-tools
         with:
           nasm: ${{ matrix.triple == 'x86_64-windows-gnu' || matrix.triple == 'x86-windows-gnu' }}

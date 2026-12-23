@@ -143,6 +143,7 @@ pub fn Http3Connection(comptime Client: type) type {
             callbacks.reset_stream = http3ResetStreamCallback;
             callbacks.end_stream = http3EndStreamCallback;
             callbacks.acked_stream_data = http3AckedStreamDataCallback;
+            callbacks.rand = http3RandCallback;
 
             var settings: nghttp3.ConnectionSettings = undefined;
             nghttp3.settings_default(&settings);
@@ -499,6 +500,10 @@ pub fn Http3Connection(comptime Client: type) type {
                 doh3_response.endStream(ctx);
             }
             return 0;
+        }
+
+        fn http3RandCallback(dest: [*c]u8, destlen: usize) callconv(.c) void {
+            platform.compat.random.bytes(dest[0..destlen]);
         }
     };
 }

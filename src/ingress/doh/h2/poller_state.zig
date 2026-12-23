@@ -51,6 +51,7 @@ pub fn Poller(comptime Ctx: type) type {
 
             var callbacks: ?*nghttp2.nghttp2_session_callbacks = null;
             if (nghttp2.nghttp2_session_callbacks_new(&callbacks) != 0) return error.Http2CallbackInitFailed;
+            nghttp2.nghttp2_session_callbacks_set_rand_callback(callbacks, randCallback);
             Ctx.installCallbacks(callbacks);
 
             self.* = .{
@@ -77,6 +78,10 @@ pub fn Poller(comptime Ctx: type) type {
             self.results.deinit();
             if (self.callbacks) |callbacks| nghttp2.nghttp2_session_callbacks_del(callbacks);
             self.callbacks = null;
+        }
+
+        fn randCallback(dest: [*c]u8, destlen: usize) callconv(.c) void {
+            platform.compat.random.bytes(dest[0..destlen]);
         }
     };
 }

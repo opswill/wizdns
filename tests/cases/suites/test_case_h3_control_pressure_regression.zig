@@ -77,6 +77,8 @@ fn run(workers: usize, comptime force_poll: bool, attack: Attack) !void {
     } else {
         payload[0] = if (attack == .encoder) 2 else 3;
         @memset(payload[1..], if (attack == .encoder) @as(u8, 0x20) else 0x40);
+        // nghttp3 >= 1.20 bounds repeated decoder cancellations; finish with an invalid 0-increment instruction.
+        if (attack == .decoder) payload[payload.len - 1] = 0x00;
         try peer.submitControl(stream, payload[0 .. payload.len - 1]);
         const deadline = runtime.time.monotonicNs() + 5 * std.time.ns_per_s;
         while (stream.acknowledged_bytes != payload.len - 1) try peer.drive(deadline);

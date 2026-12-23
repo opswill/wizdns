@@ -169,6 +169,7 @@ pub fn Handler(comptime Client: type, comptime Callbacks: type) type {
             nghttp2.nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, Callbacks.onStreamCloseCallback);
             nghttp2.nghttp2_session_callbacks_set_on_header_callback(callbacks, Callbacks.onHeaderCallback);
             nghttp2.nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, Callbacks.onFrameRecvCallback);
+            nghttp2.nghttp2_session_callbacks_set_rand_callback(callbacks, randCallback);
 
             var options: ?*nghttp2.nghttp2_option = null;
             const options_result = nghttp2.nghttp2_option_new(&options);
@@ -196,6 +197,10 @@ pub fn Handler(comptime Client: type, comptime Callbacks: type) type {
 
             client.callbacks = callbacks;
             client.session = session;
+        }
+
+        fn randCallback(dest: [*c]u8, destlen: usize) callconv(.c) void {
+            platform.compat.random.bytes(dest[0..destlen]);
         }
     };
 }

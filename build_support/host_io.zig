@@ -73,6 +73,15 @@ pub const Context = struct {
             switch (entry.kind) {
                 .file => try cwd.copyFile(src, cwd, dst, self.io, .{}),
                 .directory => try self.copyTree(src, dst),
+                .sym_link => {
+                    var target_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                    const target_len = try dir.readLink(self.io, entry.name, &target_buf);
+                    const is_dir = if (dir.statFile(self.io, entry.name, .{ .follow_symlinks = true })) |stat|
+                        stat.kind == .directory
+                    else |_|
+                        false;
+                    try cwd.symLink(self.io, target_buf[0..target_len], dst, .{ .is_directory = is_dir });
+                },
                 else => return error.UnsupportedCopyEntry,
             }
         }

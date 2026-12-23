@@ -387,3 +387,28 @@ test "dependency command: oversized stderr fails while stdout remains open" {
     };
     try std.testing.expectError(error.StreamTooLong, ctx.run(&.{ paths.cmake_fixture, "--oversized-stderr" }));
 }
+
+test "dependency copyTree: preserves symlinks inside source trees" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var f = try support.Fixture.init();
+    defer f.deinit();
+    try f.write("src/sub/file.txt", "hello");
+    const src_dir = try f.path("src");
+    const dst_dir = try f.path("dst");
+    try std.Io.Dir.cwd().symLink(std.testing.io, "sub/file.txt", try f.path("src/link.txt"), .{});
+    try std.Io.Dir.cwd().symLink(std.testing.io, "missing.txt", try f.path("src/dangling.txt"), .{});
+
+    const ctx: @import("build_tools").host_io.Context = .{
+        .allocator = f.arena.allocator(),
+        .io = std.testing.io,
+        .env = &f.env,
+    };
+    try ctx.copyTree(src_dir, dst_dir);
+
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len1 = try std.Io.Dir.cwd().readLink(std.testing.io, try f.path("dst/link.txt"), &buf);
+    try std.testing.expectEqualStrings("sub/file.txt", buf[0..len1]);
+    const len2 = try std.Io.Dir.cwd().readLink(std.testing.io, try f.path("dst/dangling.txt"), &buf);
+    try std.testing.expectEqualStrings("missing.txt", buf[0..len2]);
+    try std.testing.expectEqualStrings("hello", try f.read("dst/link.txt"));
+}

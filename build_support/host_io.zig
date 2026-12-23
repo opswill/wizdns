@@ -37,7 +37,12 @@ pub const Context = struct {
     }
 
     pub fn run(self: Context, argv: []const []const u8) !void {
-        const result = try spawnCollect(self.allocator, self.io, self.env, argv, .inherit, 16 * 1024 * 1024);
+        const result = try runCollect(self.allocator, self.io, .{
+            .argv = argv,
+            .env = self.env,
+            .stdin = .inherit,
+            .stdout_limit = 16 * 1024 * 1024,
+        });
         if (result.term == .exited and result.term.exited == 0) return;
         std.debug.print("Command failed ({any}): {s}\n", .{ result.term, argv[0] });
         if (result.stderr.len != 0) printTail("stderr", result.stderr);
@@ -46,7 +51,12 @@ pub const Context = struct {
     }
 
     pub fn capture(self: Context, argv: []const []const u8) ![]const u8 {
-        const result = try spawnCollect(self.allocator, self.io, self.env, argv, .ignore, 64 * 1024 * 1024);
+        const result = try runCollect(self.allocator, self.io, .{
+            .argv = argv,
+            .env = self.env,
+            .stdin = .ignore,
+            .stdout_limit = 64 * 1024 * 1024,
+        });
         if (result.term != .exited or result.term.exited != 0) return error.CommandFailed;
         return std.mem.trim(u8, result.stdout, " \t\r\n");
     }
@@ -69,18 +79,25 @@ pub const Context = struct {
     }
 };
 
-fn spawnCollect(
+pub const CollectOptions = struct {
+    argv: []const []const u8,
+    cwd: std.process.Child.Cwd = .inherit,
+    env: *const std.process.Environ.Map,
+    stdin: std.process.SpawnOptions.StdIo = .ignore,
+    stdout_limit: usize = 16 * 1024 * 1024,
+    stderr_limit: usize = 16 * 1024 * 1024,
+};
+
+pub fn runCollect(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env: *std.process.Environ.Map,
-    argv: []const []const u8,
-    stdin: std.process.SpawnOptions.StdIo,
-    stdout_limit: usize,
+    options: CollectOptions,
 ) !std.process.RunResult {
     var child = try std.process.spawn(io, .{
-        .argv = argv,
-        .environ_map = env,
-        .stdin = stdin,
+        .argv = options.argv,
+        .cwd = options.cwd,
+        .environ_map = options.env,
+        .stdin = options.stdin,
         .stdout = .pipe,
         .stderr = .pipe,
     });
@@ -90,12 +107,24 @@ fn spawnCollect(
     var storage: std.Io.File.MultiReader.Buffer(2) = undefined;
     var output: std.Io.File.MultiReader = undefined;
     output.init(allocator, io, storage.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer output.deinit();
+    defer {
+        if (builtin.os.tag == .windows) {
+            // Zig 0.17.1 Windows batchCancel waits for an APC before calling NtCancelIoFileEx;
+            // cancel pending pipe reads first so early exit cannot deadlock while a peer pipe stays open.
+            for ([_]?std.Io.File{ child.stdout, child.stderr }) |maybe_file| {
+                if (maybe_file) |file| {
+                    var iosb: std.os.windows.IO_STATUS_BLOCK = undefined;
+                    _ = std.os.windows.ntdll.NtCancelIoFile(file.handle, &iosb);
+                }
+            }
+        }
+        output.deinit();
+    }
     try output.checkAnyError();
     while (output.fill(8192, .none)) |_| {
         try output.checkAnyError();
-        if (output.reader(0).bufferedLen() > stdout_limit or
-            output.reader(1).bufferedLen() > 16 * 1024 * 1024) return error.StreamTooLong;
+        if (output.reader(0).bufferedLen() > options.stdout_limit or
+            output.reader(1).bufferedLen() > options.stderr_limit) return error.StreamTooLong;
     } else |err| switch (err) {
         error.EndOfStream => {},
         else => return err,

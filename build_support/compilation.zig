@@ -23,12 +23,14 @@ pub fn linkModeName(config: BuildConfig, target: std.Target) []const u8 {
 
 const TranslatedBinding = enum {
     pcre2,
+    nghttp2,
     nghttp3,
     ngtcp2,
 };
 
 const TranslatedBindingModules = struct {
     pcre2: *std.Build.Module,
+    nghttp2: *std.Build.Module,
     nghttp3: *std.Build.Module,
     ngtcp2: *std.Build.Module,
 };
@@ -192,6 +194,7 @@ pub const Compiler = struct {
         const cached = self.bindings.getPtr(optimize);
         if (cached.* == null) cached.* = .{
             .pcre2 = self.createTranslatedBindingModule(optimize, .pcre2),
+            .nghttp2 = self.createTranslatedBindingModule(optimize, .nghttp2),
             .nghttp3 = self.createTranslatedBindingModule(optimize, .nghttp3),
             .ngtcp2 = self.createTranslatedBindingModule(optimize, .ngtcp2),
         };
@@ -215,6 +218,7 @@ pub const Compiler = struct {
         const translate_c = self.b.addTranslateC(.{
             .root_source_file = self.b.path(switch (binding) {
                 .pcre2 => "src/platform/bindings/translate_c/pcre2.h",
+                .nghttp2 => "src/platform/bindings/translate_c/nghttp2.h",
                 .nghttp3 => "src/platform/bindings/translate_c/nghttp3.h",
                 .ngtcp2 => "src/platform/bindings/translate_c/ngtcp2.h",
             }),
@@ -261,6 +265,7 @@ pub const Compiler = struct {
 
         const bindings = self.getTranslatedBindings(optimize);
         module.addImport("c_pcre2", bindings.pcre2);
+        module.addImport("c_nghttp2", bindings.nghttp2);
         module.addImport("c_nghttp3", bindings.nghttp3);
         module.addImport("c_ngtcp2", bindings.ngtcp2);
         if (self.getWindowsEventBindings(optimize)) |win_events| {

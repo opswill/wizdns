@@ -82,7 +82,17 @@ int API(_push)(PQ *pq, ENTRY *entry) {
   return 0;
 }
 
-ENTRY *API(_top)(QUAL PQ *pq) { return pq->root; }
+void API(_sift_up)(PQ *pq, ENTRY *entry) {
+  assert(pq->length && entry_at(pq, entry->index) == entry);
+  bubble_up(pq, entry);
+}
+
+void API(_sift_down)(PQ *pq, ENTRY *entry) {
+  assert(pq->length && entry_at(pq, entry->index) == entry);
+  bubble_down(pq, entry);
+}
+
+ENTRY *API(_top)(const PQ *pq) { return pq->root; }
 
 void API(_remove)(PQ *pq, ENTRY *entry) {
   ENTRY *last;
@@ -107,8 +117,8 @@ void API(_remove)(PQ *pq, ENTRY *entry) {
 void API(_pop)(PQ *pq) {
   if (pq->root) API(_remove)(pq, pq->root);
 }
-int API(_empty)(QUAL PQ *pq) { return pq->length == 0; }
-size_t API(_size)(QUAL PQ *pq) { return pq->length; }
+int API(_empty)(const PQ *pq) { return pq->length == 0; }
+size_t API(_size)(const PQ *pq) { return pq->length; }
 
 #if HAS_CLEAR
 void API(_clear)(PQ *pq) {

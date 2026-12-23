@@ -164,17 +164,17 @@ fn preparePriorityQueue(ctx: Context, source: []const u8, name: []const u8) !voi
     const begin = std.mem.indexOf(u8, header, "/* Implementation of priority queue */") orelse return error.InvalidProtocolQueue;
     const end = std.mem.lastIndexOf(u8, header, "#endif") orelse return error.InvalidProtocolQueue;
     const is_h2 = std.mem.eql(u8, name, "nghttp2");
-    const has_clear = std.mem.eql(u8, name, "nghttp3");
+    const has_clear = is_h2 or std.mem.eql(u8, name, "nghttp3");
     const qual = if (is_h2) "" else "const";
-    const less = if (is_h2) "nghttp2_less" else try ctx.print("{s}_pq_less", .{name});
+    const less = try ctx.print("{s}_pq_less", .{name});
     const template =
         \\/* Stable entries own their positions; clear/free never walk the entries. */
+        \\#define @UPPER@_PQ_BAD_INDEX SIZE_MAX
         \\typedef struct @P@_pq_entry {
         \\  size_t index;
         \\  struct @P@_pq_entry *parent, *left, *right;
         \\} @P@_pq_entry;
-        \\@BAD@
-        \\@COMPARE@
+        \\typedef int (*@LESS@)(const @P@_pq_entry *, const @P@_pq_entry *);
         \\typedef struct @P@_pq {
         \\  @P@_pq_entry *root;
         \\  size_t length;
@@ -183,16 +183,17 @@ fn preparePriorityQueue(ctx: Context, source: []const u8, name: []const u8) !voi
         \\void @P@_pq_init(@P@_pq *, @LESS@, @QUAL@ @P@_mem *);
         \\void @P@_pq_free(@P@_pq *);
         \\int @P@_pq_push(@P@_pq *, @P@_pq_entry *);
-        \\@P@_pq_entry *@P@_pq_top(@QUAL@ @P@_pq *);
+        \\void @P@_pq_sift_up(@P@_pq *, @P@_pq_entry *);
+        \\void @P@_pq_sift_down(@P@_pq *, @P@_pq_entry *);
+        \\@P@_pq_entry *@P@_pq_top(const @P@_pq *);
         \\void @P@_pq_pop(@P@_pq *);
         \\void @P@_pq_remove(@P@_pq *, @P@_pq_entry *);
-        \\int @P@_pq_empty(@QUAL@ @P@_pq *);
-        \\size_t @P@_pq_size(@QUAL@ @P@_pq *);
+        \\int @P@_pq_empty(const @P@_pq *);
+        \\size_t @P@_pq_size(const @P@_pq *);
         \\@CLEAR@
         \\
     ;
-    var body = try std.mem.replaceOwned(u8, ctx.allocator, template, "@BAD@", if (is_h2) "" else try ctx.print("#define {s}_PQ_BAD_INDEX SIZE_MAX", .{try std.ascii.allocUpperString(ctx.allocator, name)}));
-    body = try std.mem.replaceOwned(u8, ctx.allocator, body, "@COMPARE@", if (is_h2) "" else "typedef int (*@LESS@)(const @P@_pq_entry *, const @P@_pq_entry *);");
+    var body = try std.mem.replaceOwned(u8, ctx.allocator, template, "@UPPER@", try std.ascii.allocUpperString(ctx.allocator, name));
     body = try std.mem.replaceOwned(u8, ctx.allocator, body, "@CLEAR@", if (has_clear) "void @P@_pq_clear(@P@_pq *);" else "");
     body = try std.mem.replaceOwned(u8, ctx.allocator, body, "@LESS@", less);
     body = try std.mem.replaceOwned(u8, ctx.allocator, body, "@QUAL@", qual);
@@ -227,8 +228,11 @@ fn prepareHttp3Chunk(ctx: Context, source: []const u8) !void {
     const end = std.mem.indexOfPos(u8, original, begin, "nghttp3_buf *nghttp3_stream_get_chunk(") orelse return error.InvalidProtocolChunk;
     const function = original[begin..end];
     const allocate = std.mem.indexOf(u8, function, "  if (n == NGHTTP3_STREAM_MIN_CHUNK_SIZE) {") orelse return error.InvalidProtocolChunk;
-    const reserve = std.mem.indexOfPos(u8, function, allocate, "  if (nghttp3_ringbuf_full(chunks)) {") orelse return error.InvalidProtocolChunk;
-    const publish = std.mem.indexOfPos(u8, function, reserve, "  chunk = nghttp3_ringbuf_push_back(chunks);") orelse return error.InvalidProtocolChunk;
+    const reserve = std.mem.indexOf(u8, function, "  if (nghttp3_ringbuf_full(chunks)) {") orelse return error.InvalidProtocolChunk;
+    const publish = std.mem.indexOf(u8, function, "  chunk = nghttp3_ringbuf_push_back(chunks);") orelse return error.InvalidProtocolChunk;
+    // Upstream nghttp3 >= 1.20 already reserves ownership metadata before chunk allocation.
+    if (reserve < allocate and allocate < publish) return;
+    if (!(allocate < reserve and reserve < publish)) return error.InvalidProtocolChunk;
     // Reserve ownership metadata before allocating the chunk it must release.
     try ctx.write(path, try ctx.print("{s}{s}{s}{s}{s}{s}", .{
         original[0..begin],          function[0..allocate], function[reserve..publish],

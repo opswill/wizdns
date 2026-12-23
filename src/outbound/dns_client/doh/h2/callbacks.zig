@@ -142,10 +142,10 @@ pub fn Handler(comptime Client: type, comptime StreamContext: type) type {
         pub fn dataSourceReadCallback(
             session: ?*nghttp2.nghttp2_session,
             stream_id: i32,
-            buf: [*]u8,
+            buf: [*c]u8,
             length: usize,
-            data_flags: [*]u32,
-            source: [*]nghttp2.nghttp2_data_source,
+            data_flags: [*c]u32,
+            source: [*c]nghttp2.nghttp2_data_source,
             user_data: ?*anyopaque,
         ) callconv(.c) nghttp2.nghttp2_ssize {
             _ = session;

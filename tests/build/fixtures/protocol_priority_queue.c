@@ -8,14 +8,13 @@
 #define MEM Memory
 #ifdef TEST_H2
 #define QUAL
-#define HAS_CLEAR 0
-typedef int (*Less)(const void *, const void *);
+#define HAS_CLEAR 1
 #else
 #define QUAL const
 #define HAS_CLEAR 1
+#endif
 typedef struct Entry Entry;
 typedef int (*Less)(const Entry *, const Entry *);
-#endif
 #define LESS Less
 typedef struct Entry {
   size_t index;
@@ -31,11 +30,7 @@ static uint64_t rng = 123456789;
 static uint64_t random_value(void) {
   rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng;
 }
-#ifdef TEST_H2
-static int less(const void *a, const void *b) {
-#else
 static int less(const Entry *a, const Entry *b) {
-#endif
   const Item *lhs = (const Item *)a, *rhs = (const Item *)b;
   return ((lhs->key - rhs->key) & (UINT64_C(1) << 63)) != 0;
 }
@@ -77,6 +72,24 @@ int main(void) {
       item->entry.parent = item->entry.left = item->entry.right = (Entry *)(uintptr_t)1;
       assert(Queue_push(&pq, &item->entry) == 0);
       item->active = 1;
+    }
+    verify(&pq);
+  }
+  while (!Queue_empty(&pq)) { ((Item *)Queue_top(&pq))->active = 0; Queue_pop(&pq); verify(&pq); }
+  for (size_t i = 0; i < COUNT; ++i) {
+    items[i].key = i * 4;
+    items[i].active = 1;
+    assert(!Queue_push(&pq, &items[i].entry));
+  }
+  verify(&pq);
+  for (size_t n = 0; n < 2000; ++n) {
+    Item *item = &items[random_value() % COUNT];
+    if (n & 1) {
+      item->key += 1 + (random_value() % 1024);
+      Queue_sift_down(&pq, &item->entry);
+    } else {
+      item->key -= 1 + (random_value() % 1024);
+      Queue_sift_up(&pq, &item->entry);
     }
     verify(&pq);
   }

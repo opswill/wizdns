@@ -101,8 +101,8 @@ pub fn conn_set_stream_user_data(conn: *Connection, stream_id: i64, stream_user_
     return c.ngtcp2_conn_set_stream_user_data(conn, stream_id, stream_user_data);
 }
 
-pub fn conn_get_stream_user_data(conn: *Connection, stream_id: i64) ?*anyopaque {
-    return c.ngtcp2_conn_get_stream_user_data(conn, stream_id);
+pub fn conn_get_stream_user_data(conn: *const Connection, stream_id: i64) ?*anyopaque {
+    return c.ngtcp2_conn_get_stream_user_data2(conn, stream_id);
 }
 
 pub fn conn_shutdown_stream_write(conn: *Connection, flags: u32, stream_id: i64, app_error_code: u64) c_int {
@@ -117,12 +117,12 @@ pub fn conn_update_pkt_tx_time(conn: *Connection, ts: u64) void {
     c.ngtcp2_conn_update_pkt_tx_time(conn, ts);
 }
 
-pub fn conn_get_streams_bidi_left(conn: *Connection) u64 {
-    return c.ngtcp2_conn_get_streams_bidi_left(conn);
+pub fn conn_get_streams_bidi_left(conn: *const Connection) u64 {
+    return c.ngtcp2_conn_get_streams_bidi_left2(conn);
 }
 
-pub fn conn_get_handshake_completed(conn: *Connection) bool {
-    return c.ngtcp2_conn_get_handshake_completed(conn) != 0;
+pub fn conn_get_handshake_completed(conn: *const Connection) bool {
+    return c.ngtcp2_conn_get_handshake_completed2(conn) != 0;
 }
 
 // Get timestamp in nanoseconds

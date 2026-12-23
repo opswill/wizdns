@@ -58,7 +58,7 @@ docker run -d \
 
 ## 从源码安装
 
-准备 Zig 0.17.1、Git、CMake 和 Ninja。Windows x86_64 依赖还需要 NASM；原生 macOS 需要 Xcode Command Line Tools。在仓库根目录执行：
+准备 Zig 0.17.1、Git、CMake 和 Ninja。Windows x86/x86_64 依赖还需要 NASM；原生 macOS 需要 Xcode Command Line Tools。在仓库根目录执行：
 
 ```sh
 zig build deps-fetch
@@ -74,7 +74,7 @@ zig build --release=fast -Dcpu=baseline
 
 已有依赖锁时，用 `zig build deps-fetch -Ddeps-lock=/path/to/resolved` 重现相同依赖。Release 附带的 `DEPENDENCIES` 文件也可作锁文件。工具链、SDK 和目标参数仍应匹配。
 
-完整参数、本机测试、交叉编译和 SDK 用法见[构建与测试](/cn/development/build.md)。配置监听、上游和规则见[配置参考](/cn/configuration/overview.md)。
+完整参数、交叉编译和 SDK 用法见[构建与打包](/cn/development/build.md)，测试方法见[测试体系](/cn/development/testing.md)。配置监听、上游和规则见[配置参考](/cn/configuration/overview.md)。
 
 ## 更新与排错
 

@@ -92,7 +92,7 @@ The metrics port currently covers:
 
 ---
 
-Upstream `lane_queue_wait` measures successful enqueue to the owner starting driver submission. Requests canceled before driver submission produce no queue-wait sample. `lane_completion_latency` measures driver submission to protocol completion and excludes listener consumption. Detailed counters and histograms publish at owner-turn boundaries and shutdown; budgets, circuits and selection state update immediately. EWMA retains submillisecond precision and is still displayed in milliseconds. Local admission rejection contributes to budget/pressure statistics rather than remote failures.
+Upstream `lane_queue_wait` measures successful enqueue to the owner starting driver submission. Requests canceled before driver submission produce no queue-wait sample. `lane_completion_latency` measures driver submission to protocol completion and excludes listener consumption. Detailed counters and histograms publish at owner-turn boundaries and shutdown; budgets, circuits and selection state update immediately. EWMA retains submillisecond precision, reported in milliseconds in `/stats` (`latency_ewma_ms`) and in seconds in `/metrics` (`wizdns_upstream_latency_ewma_seconds`). Local admission rejection contributes to budget/pressure statistics rather than remote failures.
 
 Fixed pools expose actual driver capacity, without expansion suggestions or idle-runtime teardown counts.
 

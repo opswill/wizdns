@@ -41,9 +41,9 @@
 |---|---|
 | **多协议接入与转发** | 同时支持 `UDP`、`TCP`、`DoT`、`DoH`（HTTP/1.1、HTTP/2、HTTP/3）和 `DoQ` 监听与上游转发，支持通过 SOCKS5 代理访问上游与远程资源。 |
 | **规则与资源引擎** | 按域名、客户端地址、查询类型、EDNS、时间段、响应内容等条件匹配，支持转发、拒绝、自定义回复、报文改写与标记接力；内置 `hosts`、域名/IP 列表、`sing-box` SRS、AdGuard 与 RFC 1035 Zone File 资源格式。 |
-| **多策略上游组** | 支持故障切换（`failover`）、并发竞速（`race`）与权重负载分配（`load_balance`），自动屏蔽异常节点并探测恢复。 |
+| **多策略上游组** | 支持故障切换（`failover`）、并发竞速（`race`）、轮询（`round_robin`）、随机（`random`）、域名哈希（`qname_hash`）、最小并发（`least_inflight`）与自适应评分（`adaptive_score`），自动屏蔽异常节点并探测恢复。 |
 | **双层 DNS 缓存** | 提供规则前 `packet` 缓存与路由后 `response` 缓存，支持乐观缓存（serve-stale）与后台刷新。 |
-| **观测与运维友好** | 内置结构化日志与自动轮转、Prometheus `/metrics` 指标、`/healthz` 与 `/readyz` 探针，以及带中英文提示的 [config.schema.json](config.schema.json)。 |
+| **观测与运维友好** | 内置结构化日志与自动轮转、Prometheus `/metrics`、JSON `/stats` 与 `/health` 探针，以及带中英文提示的 [config.schema.json](config.schema.json)。 |
 
 ---
 
@@ -51,7 +51,7 @@
 
 ### 1. 下载发布包
 
-前往 [GitHub Releases](https://github.com/opswill/wizdns/releases) 下载对应系统和 CPU 架构的归档并解压（支持 Linux、macOS 和 Windows）。
+前往 [GitHub Releases](https://github.com/opswill/wizdns/releases) 下载对应系统和 CPU 架构的归档并解压（支持 Linux、macOS、FreeBSD 和 Windows）。
 
 ### 2. 准备配置文件
 
@@ -133,7 +133,7 @@ docker run -d --name wizdns \
 ### 环境要求
 
 - **Zig**：[0.17.1+](https://ziglang.org/download/)
-- **C 依赖构建工具**（构建 BoringSSL、nghttp2、ngtcp2、nghttp3）：Git、CMake、Ninja（Windows x86_64 另需 NASM，macOS 需 Xcode Command Line Tools）
+- **C 依赖构建工具**（构建 BoringSSL、PCRE2、nghttp2、ngtcp2、nghttp3）：Git、CMake、Ninja（Windows x86/x86_64 另需 NASM，macOS 需 Xcode Command Line Tools）
 
 ### 构建与测试
 
@@ -167,7 +167,7 @@ zig build format -Dfmt-check=true          # 检查源码格式
 zig build clean                            # 清理 zig-out/ 与 .zig-cache/
 ```
 
-完整的跨平台编译选项、macOS SDK 管理与测试说明请见 [构建与测试](docs/cn/development/build.md)。
+完整的跨平台编译选项与 macOS SDK 管理请见 [构建与打包](docs/cn/development/build.md)，测试说明请见 [测试体系](docs/cn/development/testing.md)。
 
 </details>
 

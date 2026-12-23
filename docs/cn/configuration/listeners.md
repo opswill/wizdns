@@ -157,10 +157,10 @@
 ##### 6）并发限制与过载
 
 - `query_concurrency` 是一个配置 listener 的共享查询硬上限，包含全部 worker 和启用的传输；混合 DoH 的 H1/H2/H3 合计使用同一预算。缓存命中、规则直接回复和转发都计入，continue 保留同一名额，后台 refresh 使用独立预算。
-- 连接存储使用独立的共享名额，初始上限同为 Q；排队、TLS 握手和空闲复用连接均占用，直到连接最终销毁。混合 DoH 的 TCP 与 H3 共用该连接预算；查询完成不释放连接名额。流式入口与 H1/H2 交接队列共用槽池，不再按 W 平均切片。
+- 连接存储使用独立的共享名额，初始上限同为 Q；排队、TLS 握手和空闲复用连接均占用，直到连接最终销毁。混合 DoH 的 TCP 与 H3 共用该连接预算；查询完成不释放连接名额。流式入口与 H1/H2 交接队列共用槽池，不按 W 平均切片。
 - H2 的接收中、等待查询和等待发送的 stream 共用 listener 级有界存储；慢速上传或响应背压可能在活动查询未满 Q 时耗尽存储并关闭相关连接。通过 `wizdns_listener_runtime_h2_stream_capacity`、`wizdns_listener_runtime_h2_stream_used` 和 `wizdns_listener_runtime_h2_stream_rejected_total` 区分这类存储压力。
 - DoQ/H3 的请求 stream 从打开、接收、查询到等待发送/ACK、关闭回收，共用 listener 级有界存储，不按连接分别分配 Q。该存储耗尽会关闭触发压力的连接，其他连接仍可推进；通过 `wizdns_listener_runtime_quic_stream_capacity`、`wizdns_listener_runtime_quic_stream_used` 和 `wizdns_listener_runtime_quic_stream_rejected_total` 观察，查询 Q 仍独立计数。
-- DoQ/H3 的 ngtcp2 原生分配另有 listener 共享字节上限：20 MiB 加每个稳定 stream 槽 128 KiB（槽数为 2Q），不按 worker 或连接复制，也不预分配这笔内存。即使查询 Q 未满，控制包、握手或重传也可能耗尽该额度并使相关连接创建失败或关闭；`quic_native_*` 指标区分此类压力。该额度不包含 TLS、H3 或整个进程内存。
+- DoQ/H3 的 `ngtcp2` / `nghttp3` 原生分配另有 listener 共享字节上限：20 MiB 加每个稳定 stream 槽 128 KiB（槽数为 2Q），不按 worker 或连接复制，也不预分配这笔内存。即使查询 Q 未满，控制包、握手或重传也可能耗尽该额度并使相关连接创建失败或关闭；`quic_native_*` 指标区分此类压力。该额度不包含 TLS 或整个进程内存。
 - QUIC 乱序 stream ID 的历史区间也共用 listener 级有界存储。请求完成后，未填平空洞的区间继续占用；填平空洞或连接销毁才释放，耗尽会关闭触发压力的连接。它与活动请求槽、查询 Q 分别计数，通过 `wizdns_listener_runtime_quic_id_range_capacity`、`wizdns_listener_runtime_quic_id_range_used`、`wizdns_listener_runtime_quic_id_range_rejected_total` 观察。
 - `worker_count` 控制流式 listener 的处理并行度。TCP/DoT 与 DoH stream 均使用 W 个 poller 另加 1 个 accept 线程（DoH stream 在同一组 W 个 poller 线程内原地完成 TLS ALPN 路由与 HTTP/1.1 / HTTP/2 连接驱动，未启用的 HTTP 版本不分配对应协议状态）。省略 `worker_count` 时，DoH 流式默认 W=4（共 5 线程），混合 DoH 中的 H3 仍独立默认 W=2（3 线程）；显式设置 `worker_count` 时同时覆盖流式与 H3。
 - UDP 默认 `worker_count = 1`，收发与查询共用一条线程。配置 `W > 1` 时：在支持内核 UDP `SO_REUSEPORT` 四元组哈希负载均衡的平台（Linux、FreeBSD）上，每个 worker 绑定独立 `SO_REUSEPORT` socket 并内联处理（共 W 条线程、零跨线程移交）；在 macOS/Windows 等平台上则按 datagram 轮询分给 W 个查询 owner（共 W+1 条线程）。排队查询计入共享 Q，响应从原接收 socket 发出。

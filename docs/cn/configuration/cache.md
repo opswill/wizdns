@@ -57,14 +57,14 @@ WizDNS 提供两种可独立启用的 DNS 报文缓存，区别在于是否执�
 |---|---:|---|
 | `max_entries` | 不限制 | 最大缓存条目数；与 `max_size` 至少配置一个 |
 | `max_size` | 不限制 | 缓存条目占用上限，单位 MB；不等于进程总内存上限 |
-| `max_entry_size` | packet: `4096`；response: `65535` | 单个 DNS 报文上限，单位字节 |
+| `max_entry_size` | packet: `4096`；response: `65535` | 单个 DNS 报文上限，单位字节，范围 `12` 到 `65535` |
 | `min_ttl` | `0` | 正响应有效 TTL 下限；`0` 表示不延长，负响应始终不延长 |
 | `max_ttl` | `86400` | 有效 TTL 上限；`0` 表示不限制 |
 | `negative_max_ttl` | `300` | RFC 2308 负缓存上限；实际缓存时间为 SOA TTL、SOA.MINIMUM、该值和完整负响应中普通 RR TTL 的最小值 |
 | `stale_ttl` | `null` | 过期后仍可返回旧响应的时间窗口（秒）；`null` 表示关闭 |
 | `prefetch_threshold` | `null` | 剩余有效时间比例低于该值时后台刷新，范围 `0.0` 到 `1.0` |
 | `stale_reply_ttl` | `30` | 返回过期缓存时使用的 TTL（秒） |
-| `refresh_timeout_ms` | `100` | 过期缓存与预取的后台刷新超时（毫秒） |
+| `refresh_timeout_ms` | `100` | 过期缓存与预取的后台刷新超时（毫秒，`>= 1`） |
 
 TTL 相关字段以秒为单位。`min_ttl` 大于上游 TTL 时会延长正响应的缓存时间，可能推迟 DNS 变更生效；不需要这一行为时保留默认值 `0`。
 

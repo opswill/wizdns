@@ -169,14 +169,7 @@ pub const TLSContext = struct {
         tls_config: TLSConfig,
         is_server: bool,
     ) !TLSContext {
-        _ = ssl.OPENSSL_init_ssl(0, null);
-
-        const method = if (is_server)
-            ssl.TLS_server_method()
-        else
-            ssl.TLS_client_method();
-
-        const ctx = ssl.SSL_CTX_new(method) orelse return error.SSLContextCreationFailed;
+        const ctx = ssl.SSL_CTX_new(ssl.TLS_method()) orelse return error.SSLContextCreationFailed;
         errdefer ssl.SSL_CTX_free(ctx);
         // Enable partial writes and moving write buffers for non-blocking I/O retries.
         _ = ssl.SSL_CTX_set_mode(ctx, ssl.SSL_MODE_ENABLE_PARTIAL_WRITE | ssl.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
@@ -275,15 +268,13 @@ pub fn configureContextSecurity(
     }
 
     if (tls_config.key_file) |key_file| {
+        if (tls_config.cert_file == null) return error.SSLLoadCertFailed;
         const key_file_z = try dupeSafeCPath(allocator, key_file);
         defer allocator.free(key_file_z);
 
+        // BoringSSL checks key/certificate consistency when the private key is configured after the certificate.
         if (ssl.SSL_CTX_use_PrivateKey_file(ctx, key_file_z, ssl.SSL_FILETYPE_PEM) != 1) {
             return error.SSLLoadKeyFailed;
-        }
-
-        if (ssl.SSL_CTX_check_private_key(ctx) != 1) {
-            return error.SSLKeyMismatch;
         }
     }
 }
@@ -448,11 +439,6 @@ pub const TLSSession = struct {
         if (ssl.SSL_set_session(session, cached) != 1) {
             return error.SSLSetSessionFailed;
         }
-    }
-
-    pub fn copySessionForReuse(self: *TLSSession) ?*ssl.SSL_SESSION {
-        const session = self.ssl orelse return null;
-        return ssl.SSL_get1_session(session);
     }
 
     pub fn getSelectedAlpn(self: *TLSSession) []const u8 {

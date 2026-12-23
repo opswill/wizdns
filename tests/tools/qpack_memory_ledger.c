@@ -43,7 +43,7 @@ static void feedback(nghttp3_qpack_encoder *encoder, uint64_t id, int cancel) {
   assert(nghttp3_qpack_encoder_read_decoder(encoder,bytes,len)==(nghttp3_ssize)len);
 }
 static void create(nghttp3_qpack_encoder **encoder, const nghttp3_mem *mem, size_t hard, size_t peer) {
-  assert(nghttp3_qpack_encoder_new(encoder,hard,mem)==0);
+  assert(nghttp3_qpack_encoder_new2(encoder,hard,1,mem)==0);
   nghttp3_qpack_encoder_set_max_dtable_capacity(*encoder,peer);
   nghttp3_qpack_encoder_set_max_blocked_streams(*encoder,100);
 }
@@ -115,7 +115,7 @@ static void allocation_failures(void) {
     const nghttp3_mem mem={&memory,native_allocate,native_release,native_zero,native_resize};
     nghttp3_qpack_encoder *encoder=NULL;
     Buffers b={0};
-    int rv=nghttp3_qpack_encoder_new(&encoder,4096,&mem);
+    int rv=nghttp3_qpack_encoder_new2(&encoder,4096,1,&mem);
     if (!rv) {
       nghttp3_qpack_encoder_set_max_dtable_capacity(encoder,4096);
       nghttp3_qpack_encoder_set_max_blocked_streams(encoder,100);

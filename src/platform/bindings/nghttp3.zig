@@ -101,7 +101,13 @@ pub fn conn_submit_response(
 }
 
 pub fn conn_close_stream(conn: *Connection, stream_id: i64, app_error_code: u64) c_int {
-    return c.nghttp3_conn_close_stream(conn, stream_id, app_error_code);
+    return c.nghttp3_conn_close_stream2(
+        conn,
+        c.NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET | c.NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET,
+        stream_id,
+        app_error_code,
+        app_error_code,
+    );
 }
 
 pub fn conn_shutdown_stream_read(conn: *Connection, stream_id: i64) c_int {

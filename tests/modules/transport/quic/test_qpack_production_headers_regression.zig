@@ -36,7 +36,7 @@ test "native QPACK production headers keep request and success paths allocation-
         const api = memory.api();
         {
             var encoder: ?*h3.c.nghttp3_qpack_encoder = null;
-            try std.testing.expectEqual(0, h3.c.nghttp3_qpack_encoder_new(&encoder, 4096, &api));
+            try std.testing.expectEqual(0, h3.c.nghttp3_qpack_encoder_new2(&encoder, 4096, 1, &api));
             defer h3.c.nghttp3_qpack_encoder_del(encoder);
             h3.c.nghttp3_qpack_encoder_set_max_dtable_capacity(encoder, 4096);
             h3.c.nghttp3_qpack_encoder_set_max_blocked_streams(encoder, 100);

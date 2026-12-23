@@ -2,7 +2,7 @@
 
 本页提供常见使用场景的完整配置模板，可直接复制使用。
 
-将所需模板保存为 `config.json`，再用 `wizdns -c config.json` 启动。需要证书、本地资源文件或 SOCKS5 代理的模板，请先按自己的环境修改对应路径和地址。
+将所需模板保存为 `config.json`，再用 `wizdns -c config.json` 启动。需要证书或本地资源文件的模板，请先按自己的环境修改对应路径。
 
 仓库根目录的 `config.json` 也提供了 UDP 监听与单上游配置；Linux systemd 托管部署注意事项见[安装](/cn/install.md)。
 

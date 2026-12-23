@@ -1,10 +1,10 @@
 # 架构与开发规范
 
-本页整理自项目架构约定（`AGENTS.md`），说明 WizDNS 的模块分层、依赖边界、核心设计原则、代码规范与扩展落点。
+本页说明 WizDNS 的模块分层、依赖边界、核心设计原则、代码规范与扩展落点。
 
 ## 1. 源码分层与目录职责
 
-WizDNS 使用 Zig（最低版本见 `build.zig.zon`，当前 `0.17.1`）编写，面向 Linux、macOS 和 Windows。`src/` 按真实职责划分为 14 个目录：
+WizDNS 使用 Zig（最低版本见 `build.zig.zon`，当前 `0.17.1`）编写，面向 Linux、macOS、FreeBSD 和 Windows。`src/` 按真实职责划分为 14 个目录：
 
 | 目录 (`src/`) | 职责与边界 |
 | --- | --- |
@@ -48,17 +48,26 @@ flowchart LR
   query --> observability
   upstream --> outbound
   upstream --> runtime
+  upstream --> observability
   outbound --> wire
   outbound --> transport
   outbound --> runtime
+  outbound --> platform
+  outbound --> observability
+  resources --> transport
+  resources --> platform
+  resources --> runtime
+  resources --> observability
   transport --> platform
   runtime --> platform
 ```
 
 - **禁止反向依赖**：
-  - `platform` / `runtime` / `wire` 禁止依赖 `ingress` / `query` / `rules` / `resources` / `upstream` / `outbound`（`platform` 亦禁止依赖 `app`）。
+  - 所有非 `app` 模块禁止反向依赖 `app`；`platform` 禁止依赖全部上层模块。
+  - `wire` 禁止依赖 `ingress` / `query` / `rules` / `resources` / `upstream` / `outbound` / `cache` / `config` / `observability`；`runtime` 禁止依赖 `ingress` / `query` / `rules` / `resources` / `upstream` / `outbound`。
+  - `config` 禁止依赖 `ingress` / `query` / `rules` / `resources` / `upstream` / `outbound` / `cache` / `observability` / `transport`；`transport` 禁止依赖 `ingress` / `query` / `rules` / `resources` / `upstream` / `outbound` / `cache` / `config`；`observability` 禁止依赖 `ingress` / `query` / `rules` / `resources` / `upstream` / `outbound` / `transport`。
   - `outbound` 禁止依赖 `ingress` / `query`；`upstream` 禁止依赖 `ingress`。
-  - `rules` 禁止依赖 `ingress` / `upstream` / `outbound`；`resources` 禁止依赖 `ingress` / `query` / `upstream`。
+  - `rules` 禁止依赖 `ingress` / `upstream` / `outbound`；`resources` 禁止依赖 `ingress` / `query` / `upstream` / `cache` / `config` / `rules` / `outbound`。
 - **跨平台隔离**：仅 `src/platform/**` 可直接调用 `std.posix`、`std.os`、`std.c`、平台 syscall 或 Win32 API；上层业务需通过 `src/platform/compat/` 访问系统能力。
 
 ## 3. 编码、命名与文件规范

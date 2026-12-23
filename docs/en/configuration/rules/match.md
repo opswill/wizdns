@@ -116,10 +116,10 @@ Check individual EDNS options:
 
 | Field | Type | Description |
 |---|---|---|
-| `mark` | `boolean \| null` | Whether any continue mark exists |
-| `ecs` | `boolean \| null` | Whether ECS (EDNS Client Subnet) exists |
-| `cookie` | `boolean \| null` | Whether DNS Cookie exists |
-| `padding` | `boolean \| null` | Whether EDNS Padding exists |
+| `mark` | `boolean` | Whether any continue mark exists |
+| `ecs` | `boolean` | Whether ECS (EDNS Client Subnet) exists |
+| `cookie` | `boolean` | Whether DNS Cookie exists |
+| `padding` | `boolean` | Whether EDNS Padding exists |
 
 <!-- tabs:end -->
 
@@ -246,10 +246,10 @@ Checks whether response sections, EDNS or its suboptions are present.
 
 | Field | Type | Description |
 |---|---|---|
-| `answer` | `boolean \| null` | Answer section present (record count > 0) |
-| `authority` | `boolean \| null` | Authority section present (record count > 0) |
-| `additional` | `boolean \| null` | Additional section present (record count > 0) |
-| `edns` | `boolean \| object \| null` | EDNS present, or presence of `ecs/cookie/padding` subfields |
+| `answer` | `boolean` | Answer section present (record count > 0) |
+| `authority` | `boolean` | Authority section present (record count > 0) |
+| `additional` | `boolean` | Additional section present (record count > 0) |
+| `edns` | `boolean \| object` | EDNS present, or presence of `ecs/cookie/padding` subfields |
 
 ---
 

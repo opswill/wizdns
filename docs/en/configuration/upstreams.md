@@ -150,7 +150,7 @@ Proxy and returned relay hostnames are resolved by `bootstrap_upstream`. Prefer 
 
 Upstream runtimes are prepared during service startup; initialization failure aborts startup and rolls back. Fixed driver/owner pools remain until shutdown. Idle connections may still close on protocol deadlines and reconnect on their existing owner. Local budget rejection does not penalize remote health or open the circuit.
 
-DoQ/H3 ngtcp2 allocations share one server allowance across all drivers and DoH auto candidates: 20 MiB plus 128 KiB per stable protocol object (2U objects in production). It is not preallocated and does not enlarge query U. Control packets or outstanding protocol borrows may exhaust it before U is full, failing the query or connection as a local resource failure without penalizing remote health or replaying requests. `wizdns_upstream_quic_native_*` reports this allowance; TLS, H3 and response backing retain their separate ownership.
+DoQ/H3 `ngtcp2` / `nghttp3` native allocations share one server allowance across all drivers and DoH auto candidates: 20 MiB plus 128 KiB per stable protocol object (2U objects in production). It is not preallocated and does not enlarge query U. Control packets or outstanding protocol borrows may exhaust it before U is full, failing the query or connection as a local resource failure without penalizing remote health or replaying requests. `wizdns_upstream_quic_native_*` reports this allowance; TLS and response backing retain their separate ownership.
 
 **Protocol differences**
 

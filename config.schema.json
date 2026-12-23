@@ -486,7 +486,7 @@
               "type": "null"
             }
           ],
-          "description": "监听器处理并行度。省略时按协议取默认值：UDP 默认 1，TCP/DoT/DoQ/DoH3 默认 2，DoH 流式（HTTP/1.1、HTTP/2）默认 4；混合 DoH（同时启用流式与 H3）省略时流式取 4、H3 取 2，显式指定时同时覆盖两者。DoH 流式的 router poller 封顶为 min(W, 2)。UDP 为 W 个查询 owner，DoQ/DoH3 为 W 个连接 owner；W=1 与 socket 收发共用线程，W>1 增加一个 socket 线程。同一 QUIC 连接固定由一个 owner 处理，增加 W 不扩大 query_concurrency。\n\nEnglish: Listener parallelism defaults by transport when omitted: 1 for UDP, 2 for TCP/DoT/DoQ/DoH3, and 4 for DoH stream (HTTP/1.1, HTTP/2). For mixed DoH (stream + H3), stream defaults to 4 and H3 defaults to 2 when omitted, while an explicit value overrides both. DoH stream caps router pollers at min(W, 2). UDP uses W query owners and DoQ/DoH3 use W connection owners. At W=1 they share the socket thread; W>1 adds one socket thread. A QUIC connection keeps one owner, and increasing W does not increase query_concurrency."
+          "description": "监听器处理并行度。省略时按协议取默认值：UDP 默认 1，TCP/DoT/DoQ/DoH3 默认 2，DoH 流式（HTTP/1.1、HTTP/2）默认 4；混合 DoH（同时启用流式与 H3）省略时流式取 4、H3 取 2，显式指定时同时覆盖两者。UDP 为 W 个查询 owner，DoQ/DoH3 为 W 个连接 owner；W=1 与 socket 收发共用线程，W>1 增加一个 socket 线程。同一 QUIC 连接固定由一个 owner 处理，增加 W 不扩大 query_concurrency。\n\nEnglish: Listener parallelism defaults by transport when omitted: 1 for UDP, 2 for TCP/DoT/DoQ/DoH3, and 4 for DoH stream (HTTP/1.1, HTTP/2). For mixed DoH (stream + H3), stream defaults to 4 and H3 defaults to 2 when omitted, while an explicit value overrides both. UDP uses W query owners and DoQ/DoH3 use W connection owners. At W=1 they share the socket thread; W>1 adds one socket thread. A QUIC connection keeps one owner, and increasing W does not increase query_concurrency."
         },
         "query_concurrency": {
           "anyOf": [

@@ -42,13 +42,12 @@ pub const outbound = struct {
         pub const doh3_response = @import("src/outbound/dns_client/doh/h3/response.zig");
         pub const doh3_stream = @import("src/outbound/dns_client/doh/h3/stream.zig");
         pub const doh3_stream_flow = @import("src/outbound/dns_client/doh/h3/stream_flow.zig");
-        pub const doh3_stream_state = @import("src/outbound/dns_client/doh/h3/stream_state.zig");
         pub const doq_driver = @import("src/outbound/dns_client/doq/async_driver.zig");
         pub const doq_client = @import("src/outbound/dns_client/doq/client.zig");
         pub const doq_write_queue = @import("src/outbound/dns_client/doq/write_queue.zig");
         pub const doq_stream = @import("src/outbound/dns_client/doq/stream.zig");
         pub const doq_stream_flow = @import("src/outbound/dns_client/doq/stream_flow.zig");
-        pub const doq_stream_state = @import("src/outbound/dns_client/doq/stream_state.zig");
+        pub const quic_stream_state = @import("src/outbound/dns_client/quic/stream_state.zig");
     };
 };
 
@@ -64,7 +63,6 @@ pub const ingress = struct {
     };
 
     pub const doh = struct {
-        pub const listener = @import("src/ingress/doh/listener.zig");
         pub const request_limits = @import("src/ingress/doh/request_limits.zig");
         pub const request_types = @import("src/ingress/doh/request/types.zig");
         pub const request_validate = @import("src/ingress/doh/request/validate.zig");
@@ -80,7 +78,7 @@ pub const ingress = struct {
         pub const h1_queue_cleanup = @import("src/ingress/doh/h1/queue_cleanup.zig");
         pub const h1_poller_work = @import("src/ingress/doh/h1/poller_work.zig");
         pub const h1_connection_flow = @import("src/ingress/doh/h1/connection_flow.zig");
-        pub const h1_response_writer = @import("src/ingress/doh/h1/response_writer.zig");
+        pub const h1_stats = @import("src/ingress/doh/h1/stats.zig");
         pub const h1_response_flow = @import("src/ingress/doh/h1/response_flow.zig");
         pub const h1_response = @import("src/ingress/doh/h1/response.zig");
         pub const h1_pending_request = @import("src/ingress/doh/h1/pending_request.zig");
@@ -99,7 +97,6 @@ pub const ingress = struct {
         pub const h2_response_submit = @import("src/ingress/doh/h2/response_submit.zig");
         pub const h2_stream_state = @import("src/ingress/doh/h2/stream_state.zig");
         pub const h3_callbacks = @import("src/ingress/doh/h3/callbacks.zig");
-        pub const h3_connection = @import("src/ingress/doh/h3/connection.zig");
         pub const h3_response = @import("src/ingress/doh/h3/response_submit.zig");
         pub const h3_stream_state = @import("src/ingress/doh/h3/stream_state.zig");
     };
@@ -164,12 +161,9 @@ pub const runtime = struct {
         pub const datagram_loop = @import("src/runtime/listener/datagram_loop.zig");
         pub const datagram_pool = @import("src/runtime/listener/datagram_pool.zig");
         pub const datagram_runtime = @import("src/runtime/listener/datagram_runtime.zig");
+        pub const lifecycle = @import("src/runtime/listener/lifecycle.zig");
         pub const datagram_socket = @import("src/runtime/listener/datagram_socket.zig");
     };
-};
-
-pub const wire = struct {
-    pub const dns_response_records = @import("src/wire/dns/response_records.zig");
 };
 
 pub const transport = struct {
@@ -190,6 +184,7 @@ pub const transport = struct {
 };
 
 pub const platform = struct {
+    pub const events_kqueue = @import("src/platform/compat/events_kqueue.zig");
     pub const events_poll = @import("src/platform/compat/events_poll.zig");
     pub const events_select = @import("src/platform/compat/events_select.zig");
 

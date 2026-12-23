@@ -1,10 +1,9 @@
-// upstream/resolver/response.zig - resolver response ownership and query helper utilities
+// Validates upstream DNS responses and transfers ownership of accepted bodies.
 
 const ResponseBody = @import("../../runtime/response_body.zig").ResponseBody;
 const logger = @import("../../observability/logger.zig");
 const async_driver = @import("../../outbound/dns_client/async_driver.zig");
 const response_validation = @import("../../wire/dns/response_validation.zig");
-const compat_time = @import("../../platform/mod.zig").compat.time;
 
 const SCOPE = "upstream.resolver";
 
@@ -38,19 +37,4 @@ pub fn completeQueryResponse(
     } else response_validation.validateResponseMatchesExpectation(body, expectation) catch return error.InvalidUpstreamResponse;
     logger.debugWithId(SCOPE, request_id, "上游查询成功: upstream={s} response_len={d}", .{ upstream_name, body.len });
     return .{ .body = ResponseBody.moveFrom(&owned.body), .effective_rcode = effective_rcode };
-}
-
-pub fn deadlineToPollMs(now_ns: u64, deadline_ns: ?u64) i32 {
-    if (deadline_ns) |deadline| {
-        if (deadline <= now_ns) return 0;
-        return compat_time.pollTimeoutMs(deadline - now_ns);
-    }
-    return -1;
-}
-
-pub fn encodeRequestId(request_id: []const u8) [8]u8 {
-    var request_id_arr: [8]u8 = @splat(0);
-    const copy_len = @min(request_id.len, request_id_arr.len);
-    @memcpy(request_id_arr[0..copy_len], request_id[0..copy_len]);
-    return request_id_arr;
 }

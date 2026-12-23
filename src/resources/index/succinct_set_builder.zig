@@ -2,14 +2,43 @@
 const std = @import("std");
 const srs_matcher = @import("../query/matcher.zig");
 
-/// Reverses domain bytes to match the runtime query reversal order.
-pub fn reverseDomain(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    const out = try allocator.alloc(u8, input.len);
-    for (input, 0..) |b, i| {
-        out[input.len - 1 - i] = b;
+pub const Keys = struct {
+    allocator: std.mem.Allocator,
+    list: std.ArrayList([]u8) = .empty,
+
+    pub fn deinit(self: *Keys) void {
+        for (self.list.items) |key| self.allocator.free(key);
+        self.list.deinit(self.allocator);
     }
-    return out;
-}
+
+    pub fn appendReversed(self: *Keys, raw: []const u8) !void {
+        const key = try self.allocator.alloc(u8, raw.len);
+        errdefer self.allocator.free(key);
+        for (raw, 0..) |ch, i| key[raw.len - 1 - i] = ch;
+        try self.list.append(self.allocator, key);
+    }
+
+    pub fn build(self: *Keys, output_allocator: std.mem.Allocator) !srs_matcher.SuccinctSet {
+        const keys = self.list.items;
+        std.sort.pdq([]u8, keys, {}, struct {
+            fn lessThan(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+
+        var unique: usize = 0;
+        for (keys) |key| {
+            if (unique > 0 and std.mem.eql(u8, key, keys[unique - 1])) {
+                self.allocator.free(key);
+                continue;
+            }
+            keys[unique] = key;
+            unique += 1;
+        }
+        self.list.items.len = unique;
+        return buildFromSortedKeys(self.allocator, output_allocator, self.list.items);
+    }
+};
 
 const QueueEntry = struct {
     s: usize,
@@ -26,16 +55,7 @@ fn setBit(list: *std.ArrayList(u64), index: usize, value: bool, allocator: std.m
     }
 }
 
-/// Builds a succinct set from sorted keys using a single allocator.
-pub fn buildFromSortedKeys(
-    allocator: std.mem.Allocator,
-    keys: []const []const u8,
-) !srs_matcher.SuccinctSet {
-    return buildFromSortedKeysWithAlloc(allocator, allocator, keys);
-}
-
-/// Builds a succinct set using `temp_allocator` for BFS scratch and `output_allocator` for final ownership.
-pub fn buildFromSortedKeysWithAlloc(
+fn buildFromSortedKeys(
     temp_allocator: std.mem.Allocator,
     output_allocator: std.mem.Allocator,
     keys: []const []const u8,

@@ -203,3 +203,14 @@ test "QUIC owner: partial completion batches remain local runnable work" {
 test "QUIC owner: shutdown discards a blocked terminal packet before retiring its connection" {
     try run(.terminal);
 }
+
+test "QUIC owner: cumulative counters exceed the 32-bit range" {
+    var stats: mechanism.ListenerStats = .{
+        .accepted = std.math.maxInt(u32),
+        .requests_total = std.math.maxInt(u32),
+    };
+    stats.accepted += 1;
+    stats.requests_total += 1;
+    try std.testing.expectEqual(1 << 32, stats.accepted);
+    try std.testing.expectEqual(1 << 32, stats.requests_total);
+}

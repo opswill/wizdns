@@ -54,7 +54,7 @@ pub fn encode(
         opt_found = true;
 
         try writer.writeByte(1);
-        const ttl = std.mem.readInt(u32, dns_packet[rr.ttl_offset..][0..4], .big);
+        const ttl = rr.ttl;
         try writer.writeByte(@intCast((ttl >> 16) & 0xff));
         try writer.writeByte(@intCast((ttl >> 24) & 0xff));
         try writer.writeInt(u16, @intCast(ttl & 0xffff), .big);

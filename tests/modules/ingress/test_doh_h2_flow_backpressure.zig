@@ -196,7 +196,7 @@ test "H2 shared storage exhaustion fails through nghttp2 callbacks and preserves
     var pending: std.ArrayList(u8) = .empty;
     defer pending.deinit(std.testing.allocator);
     try send.fillPendingSendFromNghttp2(std.testing.allocator, &pending, client);
-    try std.testing.expectEqual(@as(isize, h2.NGHTTP2_ERR_CALLBACK_FAILURE), h2.nghttp2_session_mem_recv2(server, pending.items.ptr, pending.items.len));
+    try std.testing.expectEqual(@as(isize, @intCast(pending.items.len)), h2.nghttp2_session_mem_recv2(server, pending.items.ptr, pending.items.len));
     try std.testing.expectEqual(2, requests);
     try std.testing.expectEqual(3, storage.snapshot().used);
     try std.testing.expectEqual(1, storage.snapshot().rejected);
@@ -239,7 +239,7 @@ test "H2 partial first header holds shared storage before any field is decoded" 
     var other: ?*h2.nghttp2_session = null;
     try std.testing.expectEqual(@as(c_int, 0), h2.nghttp2_session_server_new2(&other, callbacks, &second, null));
     defer if (other) |session| h2.nghttp2_session_del(session);
-    try std.testing.expectEqual(@as(isize, h2.NGHTTP2_ERR_CALLBACK_FAILURE), h2.nghttp2_session_mem_recv2(other, prefix, prefix.len));
+    try std.testing.expectEqual(@as(isize, prefix.len), h2.nghttp2_session_mem_recv2(other, prefix, prefix.len));
     try std.testing.expectEqual(1, storage.snapshot().rejected);
     try std.testing.expectEqual(0, second.active_streams.len);
     const remainder = "\x07:method\x03GET" ++

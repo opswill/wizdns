@@ -1,4 +1,5 @@
 // Bounded owner messages with per-operation cancel/terminal reservations and publisher lifetimes.
+const metrics = @import("metrics.zig");
 const std = @import("std");
 const compat_atomic = @import("../platform/mod.zig").compat.atomic;
 const compat_time = @import("../platform/mod.zig").compat.time;
@@ -358,7 +359,7 @@ pub fn Mailbox(comptime Submit: type, comptime Cancel: type, comptime Terminal: 
         }
 
         /// Queue occupancy includes every published message category, not live reservations.
-        pub fn queueStats(self: *Self) @import("metrics.zig").QueueMetrics {
+        pub fn queueStats(self: *Self) metrics.QueueMetrics {
             self.mutex.lockUncancelable(std.Options.debug_io);
             defer self.mutex.unlock(std.Options.debug_io);
             return .{
@@ -366,10 +367,7 @@ pub fn Mailbox(comptime Submit: type, comptime Cancel: type, comptime Terminal: 
                 .peak = self.message_peak,
                 .dropped = self.message_dropped,
                 .max_len = self.storage.messages.len,
-                .oldest_age_ms = if (self.message_count == 0) 0 else @intCast(@min(
-                    (compat_time.monotonicNs() -| self.storage.messages[self.message_head].enqueued_ns) / std.time.ns_per_ms,
-                    std.math.maxInt(u32),
-                )),
+                .oldest_age_ms = if (self.message_count == 0) 0 else metrics.queueAgeMs(self.storage.messages[self.message_head].enqueued_ns),
             };
         }
 

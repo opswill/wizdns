@@ -24,11 +24,8 @@ pub const StreamState = struct {
     out_acked: usize = 0,
     out_ready: bool = false,
     responded: bool = false,
-    // request_id 只用于“单个请求”的日志追踪。
-    // DoQ 约定每 stream 一问一答，因此把 request_id 绑定到 stream。
     request_id: ?[8]u8 = null,
-    // 一个 stream 只处理一次 query。
-    // 使用 processing 避免在分片到达/重入回调时重复提交 job。
+    // Fragmented input and reentrant callbacks must submit only once.
     processing: bool = false,
     receiver: ?result_mailbox.Mailbox.Receiver = null,
     close_pending: bool = false,

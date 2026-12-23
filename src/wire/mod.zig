@@ -1,4 +1,4 @@
-// wire/mod.zig - 线格式与方向无关协议 helper exports
+// Wire format exports.
 
 pub const dns = @import("dns/mod.zig");
 pub const doh = @import("doh.zig");

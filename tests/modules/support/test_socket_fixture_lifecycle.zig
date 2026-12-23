@@ -89,8 +89,12 @@ test "support: SOCKS5 fixture accepts another tunnel after peer EOF" {
     var target = compat.dns_resolve.initIp4(.{ 127, 0, 0, 1 }, 0);
     const listener = try listen(&target);
     defer socket.close(listener);
-    for (0..2) |_| {
-        const client = try socks5.connectViaSocks5(std.testing.allocator, .{ .address = "127.0.0.1", .port = proxy.port }, target, 2000);
+    const config = socks5.ProxyConfig{ .address = "127.0.0.1", .port = proxy.port };
+    for (0..2) |i| {
+        const client = if (i == 0)
+            try socks5.connectViaSocks5(std.testing.allocator, config, target, 2000)
+        else
+            try socks5.connectViaSocks5Host(std.testing.allocator, config, "127.0.0.1", target.getPort(), 2000);
         defer socket.close(client);
         try compat.net.waitReadable(listener, 2000);
         const peer = try socket.accept(listener, null, null);

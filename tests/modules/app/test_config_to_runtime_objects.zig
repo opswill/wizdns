@@ -23,8 +23,6 @@ test "integration: config.loader -> validate -> init ResourceManager/RuleEngine 
     var t = tmpdir.Tmp.init();
     defer t.deinit();
 
-    // 中文说明：该 config 仅用于验证“加载配置→校验→初始化资源与规则引擎”的最小闭环；
-    // 不启动 listener、不创建真实 upstream 连接，因此保持不出网且确定性。
     const cfg_json =
         \\{
         \\  "listeners": [
@@ -65,7 +63,6 @@ test "integration: config.loader -> validate -> init ResourceManager/RuleEngine 
     var parsed = try config.loader.load(std.testing.io, allocator, path);
     defer parsed.deinit();
 
-    // 校验配置（纯业务校验，不触网）。
     try config.validator.validate(&parsed.value, allocator);
 
     const cfg = parsed.value;

@@ -10,7 +10,7 @@ const compat = wizdns.platform.compat;
 const ngtcp2 = wizdns.platform.bindings.quic;
 const Capacity = wizdns.runtime.capacity.Capacity;
 const Retirements = struct {};
-const Stats = struct { accepted: usize = 0, live_peak: usize = 0 };
+const Stats = wizdns.internals.ingress.quic.connection_owner.ListenerStats;
 
 fn cid(value: u8) ngtcp2.ConnectionID {
     var id: ngtcp2.ConnectionID = undefined;
@@ -21,7 +21,6 @@ fn cid(value: u8) ngtcp2.ConnectionID {
 const Connection = struct {
     routes: *Routes,
     route: routing.Lease = undefined,
-    initial_dcid: ngtcp2.ConnectionID = undefined,
     server_scid: ngtcp2.ConnectionID = undefined,
     retirement_queue: ?*Retirements = null,
     closed: bool = false,
@@ -53,8 +52,7 @@ const Context = struct {
     stats: *Stats,
     sender: *wizdns.internals.ingress.quic.send_queue.Queue.Endpoint,
 
-    fn create(self: *const @This(), owner: *Routes.Owner, route: routing.Lease, _: compat.socket.sockaddr_storage, _: compat.socket.socklen_t, dcid: ngtcp2.ConnectionID, _: ngtcp2.ConnectionID, _: ?quic.ValidatedRetry) !*Connection {
-        self.candidate.initial_dcid = dcid;
+    fn create(self: *const @This(), owner: *Routes.Owner, route: routing.Lease, _: compat.socket.sockaddr_storage, _: compat.socket.socklen_t, _: ngtcp2.ConnectionID, _: ngtcp2.ConnectionID, _: ?quic.ValidatedRetry) !*Connection {
         self.candidate.routes = owner.routes;
         self.candidate.route = route;
         // A bootstrap callback can publish a CID before Initial/server aliases are registered.

@@ -3,7 +3,7 @@ from collections import Counter
 import csv
 import io
 import json
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -32,6 +32,20 @@ class Reports(unittest.TestCase):
         path.write_text("".join(json.dumps(r) + "\n" for r in
                                 [{"metadata": self.meta}, {"plan": self.plan}, *rows]), encoding="utf-8")
         return path
+
+    def test_output_conflicts_are_rejected_before_writing(self):
+        self.path.write_text("original", encoding="utf-8")
+        csv_path = self.path.with_name(self.path.name + ".summary.csv")
+        client = self.path.with_name("client")
+        for path in (client, csv_path):
+            path.write_text("program", encoding="utf-8")
+        for program in (self.path, csv_path):
+            args = ["report.py", str(program), str(client), "fast", "test", "--output", str(self.path)]
+            with patch("sys.argv", args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                main()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertEqual(self.path.read_text(encoding="utf-8"), "original")
+            self.assertEqual(csv_path.read_text(encoding="utf-8"), "program")
 
     def test_summary_median_and_missing_case(self):
         with redirect_stdout(io.StringIO()):

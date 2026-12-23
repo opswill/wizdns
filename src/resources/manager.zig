@@ -156,33 +156,68 @@ pub const ResourceManager = struct {
         try self.resources.put(config.name, resource);
     }
 
+    fn commitCache(self: *ResourceManager, resource: *types.Resource, result: content_loader.LoadContentResult) void {
+        const meta = result.cache_meta orelse return;
+        const source = resource.config.source.remote;
+        const path = source.cache_path orelse return;
+        const name = resource.config.name;
+        if (result.not_modified) {
+            remote_cache.updateMeta(self.io, self.allocator, path, name, source.url, meta.etag, meta.last_modified) catch |err| {
+                logger.warn(SCOPE, "Failed to update resource cache metadata: resource={s} error={s}", .{ name, @errorName(err) });
+                return;
+            };
+        } else {
+            remote_cache.save(self.io, self.allocator, path, name, source.url, result.content, meta.etag, meta.last_modified) catch |err| {
+                logger.warn(SCOPE, "Failed to save resource cache: resource={s} error={s}", .{ name, @errorName(err) });
+                return;
+            };
+        }
+        self.cacheCommitted(resource);
+    }
+
+    // Called under the write lock. Release the previous diagnostic after unlocking.
+    fn recordSuccess(resource: *types.Resource, pending_refresh: bool) ?[]const u8 {
+        resource.last_update = compat_time.epochSeconds();
+        resource.last_check = auto_update.monotonicSeconds();
+        resource.last_load_failed = false;
+        resource.pending_immediate_remote_refresh = pending_refresh;
+        const old_error = resource.last_error;
+        resource.last_error = null;
+        return old_error;
+    }
+
     fn loadResource(self: *ResourceManager, resource: *types.Resource, force_remote_download: bool) !void {
         resource.mutex.lockUncancelable(self.io);
         const had_ready_data = resource.data != null and resource.status == .ready;
+        const previous_hash = resource.last_content_hash;
         resource.last_check = auto_update.monotonicSeconds();
         if (!had_ready_data) resource.status = .loading;
         resource.mutex.unlock(self.io);
 
-        const setLoadError = struct {
-            fn apply(io: std.Io, res: *types.Resource, has_ready: bool, forced_remote: bool, err: anyerror) void {
-                const message = res.allocator.print("Failed to load resource: {}", .{err}) catch null;
+        self.loadSnapshot(resource, force_remote_download, had_ready_data, previous_hash) catch |err| {
+            const message = resource.allocator.print("Failed to load resource: {}", .{err}) catch null;
+            resource.mutex.lockUncancelable(self.io);
+            if (!had_ready_data) resource.status = .error_state;
+            resource.last_check = auto_update.monotonicSeconds();
+            resource.last_load_failed = true;
+            if (force_remote_download) resource.pending_immediate_remote_refresh = false;
+            const old_error = resource.last_error;
+            resource.last_error = message;
+            resource.mutex.unlock(self.io);
 
-                res.mutex.lockUncancelable(io);
-                if (!has_ready) {
-                    res.status = .error_state;
-                }
-                res.last_check = auto_update.monotonicSeconds();
-                res.last_load_failed = true;
-                if (forced_remote) res.pending_immediate_remote_refresh = false;
-                const old_error = res.last_error;
-                res.last_error = message;
-                res.mutex.unlock(io);
+            if (old_error) |old| resource.allocator.free(old);
+            _ = resource.update_error_total.fetchAdd(1, .monotonic);
+            return err;
+        };
+    }
 
-                if (old_error) |old| res.allocator.free(old);
-                _ = res.update_error_total.fetchAdd(1, .monotonic);
-            }
-        }.apply;
-
+    fn loadSnapshot(
+        self: *ResourceManager,
+        resource: *types.Resource,
+        force_remote_download: bool,
+        had_ready_data: bool,
+        previous_hash: ?u64,
+    ) !void {
         const load_context: content_loader.LoadContentContext = .{
             .io = self.io,
             .allocator = self.allocator,
@@ -192,105 +227,32 @@ pub const ResourceManager = struct {
             .waitForWakeOrTimeout = managerWaitForWakeOrTimeout,
             .isShuttingDown = managerIsShuttingDown,
         };
-        const load_result = content_loader.loadContent(load_context, resource, force_remote_download, had_ready_data) catch |err| {
-            setLoadError(self.io, resource, had_ready_data, force_remote_download, err);
-            return err;
-        };
+        const load_result = try content_loader.loadContent(load_context, resource, force_remote_download, had_ready_data);
         defer load_result.deinit(self.allocator);
 
-        // Fast path: 304 Not Modified with an already-ready in-memory snapshot.
-        if (load_result.not_modified and had_ready_data and load_result.content.len == 0) {
-            if (load_result.cache_meta) |meta| {
-                const source = resource.config.source.remote;
-                if (source.cache_path) |path| {
-                    if (remote_cache.updateMeta(self.io, self.allocator, path, resource.config.name, source.url, meta.etag, meta.last_modified)) |_| {
-                        self.cacheCommitted(resource);
-                    } else |err| {
-                        logger.warn(SCOPE, "Failed to update 304 cache metadata: resource={s} error={s}", .{ resource.config.name, @errorName(err) });
-                    }
-                }
-            }
-
-            resource.mutex.lockUncancelable(self.io);
-            resource.last_update = compat_time.epochSeconds();
-            resource.last_check = auto_update.monotonicSeconds();
-            resource.last_load_failed = false;
-            resource.pending_immediate_remote_refresh = false;
-            const old_error = resource.last_error;
-            resource.last_error = null;
-            resource.mutex.unlock(self.io);
-
-            if (old_error) |old| resource.allocator.free(old);
-            _ = resource.update_ok_total.fetchAdd(1, .monotonic);
-            return;
-        }
-
-        // Commit only content that parsed successfully or equals the ready snapshot.
-        var validated = false;
-        defer if (validated) {
-            if (load_result.cache_meta) |meta| {
-                const source = resource.config.source.remote;
-                if (source.cache_path) |path| {
-                    if (load_result.not_modified) {
-                        if (remote_cache.updateMeta(self.io, self.allocator, path, resource.config.name, source.url, meta.etag, meta.last_modified)) |_| {
-                            self.cacheCommitted(resource);
-                        } else |err| {
-                            logger.warn(SCOPE, "Failed to update resource cache metadata: resource={s} error={s}", .{ resource.config.name, @errorName(err) });
-                        }
-                    } else {
-                        if (remote_cache.save(self.io, self.allocator, path, resource.config.name, source.url, load_result.content, meta.etag, meta.last_modified)) |_| {
-                            self.cacheCommitted(resource);
-                        } else |err| {
-                            logger.warn(SCOPE, "Failed to save resource cache: resource={s} error={s}", .{ resource.config.name, @errorName(err) });
-                        }
-                    }
-                }
-            }
-        };
         const content = load_result.content;
+        const ready_304 = load_result.not_modified and had_ready_data and content.len == 0;
+        const pending_refresh = load_result.used_cache;
+        const content_hash = if (ready_304) null else std.hash.Wyhash.hash(0, content);
 
-        var hasher = std.hash.Wyhash.init(0);
-        hasher.update(content);
-        const content_hash = hasher.final();
-
-        const should_mark_pending_on_cached_load = !force_remote_download and load_result.used_cache and switch (resource.config.source) {
-            .remote => true,
-            else => false,
-        };
-
-        resource.mutex.lockSharedUncancelable(self.io);
-        const can_skip = resource.data != null and resource.status == .ready and
-            resource.last_content_hash != null and resource.last_content_hash.? == content_hash;
-        resource.mutex.unlockShared(self.io);
-        if (can_skip) {
-            validated = true;
+        if (ready_304) self.commitCache(resource, load_result);
+        if (ready_304 or (had_ready_data and previous_hash == content_hash)) {
             resource.mutex.lockUncancelable(self.io);
-            resource.last_update = compat_time.epochSeconds();
-            resource.last_check = auto_update.monotonicSeconds();
-            resource.last_source_identity = load_result.local_identity;
-            resource.last_load_failed = false;
-            resource.pending_immediate_remote_refresh = should_mark_pending_on_cached_load;
-
-            const old_error = resource.last_error;
-            resource.last_error = null;
+            if (!ready_304) resource.last_source_identity = load_result.local_identity;
+            const old_error = recordSuccess(resource, pending_refresh);
             resource.mutex.unlock(self.io);
-
             if (old_error) |old| resource.allocator.free(old);
-
-            if (should_mark_pending_on_cached_load) {
+            if (pending_refresh) {
                 logger.info(SCOPE, "Resource '{s}' loaded from local cache; queued initial remote refresh", .{resource.config.name});
             }
-
             _ = resource.update_ok_total.fetchAdd(1, .monotonic);
+            if (!ready_304) self.commitCache(resource, load_result);
             return;
         }
 
-        const build_result = resource_data_builder.fromContent(self.allocator, content, resource.config.format) catch |err| {
-            setLoadError(self.io, resource, had_ready_data, force_remote_download, err);
-            return err;
-        };
+        const build_result = try resource_data_builder.fromContent(self.allocator, content, resource.config.format);
+        defer self.commitCache(resource, load_result);
         const data = build_result.data;
-        validated = true;
         const snapshot_breakdown = data.estimatedBreakdown();
         const snapshot_bytes = snapshot_breakdown.total();
 
@@ -302,27 +264,22 @@ pub const ResourceManager = struct {
         const new_epoch = if (self.on_snapshot_published) |bump| bump() else 0;
         const old_snapshot_bytes = resource.last_snapshot_bytes;
         var old_data = resource.data;
-        const old_error = resource.last_error;
+        const old_error = recordSuccess(resource, pending_refresh);
 
         resource.data = data;
         resource.status = .ready;
-        resource.last_update = compat_time.epochSeconds();
-        resource.last_check = auto_update.monotonicSeconds();
         resource.last_source_identity = load_result.local_identity;
         resource.last_content_hash = content_hash;
         resource.last_snapshot_bytes = snapshot_bytes;
         resource.last_snapshot_breakdown = snapshot_breakdown;
         resource.last_reload_overlap_bytes = old_snapshot_bytes + snapshot_bytes;
         resource.last_build_peak_bytes = @as(u64, @intCast(content.len)) + resource.last_reload_overlap_bytes;
-        resource.last_error = null;
-        resource.last_load_failed = false;
-        resource.pending_immediate_remote_refresh = should_mark_pending_on_cached_load;
         resource.mutex.unlock(self.io);
 
         if (old_data) |*old| old.deinit();
         if (old_error) |old| resource.allocator.free(old);
 
-        if (should_mark_pending_on_cached_load) {
+        if (pending_refresh) {
             logger.info(SCOPE, "Resource '{s}' loaded from local cache; queued initial remote refresh", .{resource.config.name});
         }
 
@@ -398,7 +355,6 @@ pub const ResourceManager = struct {
         return result;
     }
 
-    /// 检查域名是否在资源中，并传播域名和匹配器错误。
     pub fn isDomainInResource(self: *ResourceManager, resource_name: []const u8, domain: []const u8) !bool {
         return snapshot_match.isDomainInResource(self, resource_name, domain);
     }
@@ -491,7 +447,6 @@ pub const ResourceManager = struct {
         return .{ .response = response };
     }
 
-    /// 检查是否存在需要后台自动更新或重载的资源。
     pub fn hasAutoUpdateResources(self: *ResourceManager) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -506,7 +461,6 @@ pub const ResourceManager = struct {
         return false;
     }
 
-    /// 启动自动更新线程（用于 remote 和 local auto_reload）
     pub fn startAutoUpdate(self: *ResourceManager) !std.Thread {
         const context: auto_update.Context = .{
             .io = self.io,
@@ -521,7 +475,6 @@ pub const ResourceManager = struct {
         return try runtime_threading.spawn(auto_update.worker, .{context});
     }
 
-    /// 请求自动更新线程退出。
     pub fn requestStop(self: *ResourceManager) void {
         self.stop_requested.store(true, .release);
         self.wakeup.trigger();

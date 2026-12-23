@@ -5,52 +5,9 @@ const adguard_rule_parse = @import("adguard_rule_parse.zig");
 const logger = @import("../../observability/logger.zig");
 const compact = @import("../index/mod.zig");
 const srs_matcher = @import("../query/matcher.zig");
-const pcre2 = @import("../../platform/mod.zig").bindings.regex;
+const regex = @import("regex_entries.zig");
 
 const SCOPE = "resource.format.adguard";
-
-fn freeRegexEntry(allocator: std.mem.Allocator, entry: types.DomainEntry) void {
-    if (entry.regex_code) |code| {
-        pcre2.pcre2_code_free_8(code);
-    }
-    allocator.free(entry.domain);
-}
-
-fn freeRegexEntries(allocator: std.mem.Allocator, entries: []const types.DomainEntry) void {
-    for (entries) |entry| {
-        freeRegexEntry(allocator, entry);
-    }
-}
-
-fn freeOwnedRegexEntries(allocator: std.mem.Allocator, entries: []const types.DomainEntry) void {
-    freeRegexEntries(allocator, entries);
-    allocator.free(entries);
-}
-
-fn createRegexEntry(
-    domain: []const u8,
-) !types.DomainEntry {
-    var diagnostic: pcre2.CompileDiagnostic = .{};
-    const regex_code = pcre2.compileDomainCode(domain, &diagnostic) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        logger.err(SCOPE, "AdGuard regex compile failed (code {d}, offset {d}): {s}", .{ diagnostic.code, diagnostic.offset, domain });
-        return error.InvalidFormat;
-    };
-
-    return .{
-        .domain = domain,
-        .is_regex = true,
-        .ip = null,
-        .regex_code = regex_code,
-    };
-}
-
-fn appendRegexEntry(list: *std.ArrayList(types.DomainEntry), allocator: std.mem.Allocator, entry: types.DomainEntry) !void {
-    list.append(allocator, entry) catch |err| {
-        if (entry.regex_code) |code| pcre2.pcre2_code_free_8(code);
-        return err;
-    };
-}
 
 pub const CompactParseResult = struct {
     matcher: ?srs_matcher.AdGuardMatcher,
@@ -68,10 +25,10 @@ pub const CompactParseResult = struct {
         if (self.important_matcher) |*matcher| matcher.deinit(allocator);
         if (self.important_exclude_matcher) |*matcher| matcher.deinit(allocator);
 
-        freeOwnedRegexEntries(allocator, self.regex_entries);
-        freeOwnedRegexEntries(allocator, self.exclude_regex_entries);
-        freeOwnedRegexEntries(allocator, self.important_regex_entries);
-        freeOwnedRegexEntries(allocator, self.important_exclude_regex_entries);
+        types.DomainEntry.freeSlice(allocator, self.regex_entries);
+        types.DomainEntry.freeSlice(allocator, self.exclude_regex_entries);
+        types.DomainEntry.freeSlice(allocator, self.important_regex_entries);
+        types.DomainEntry.freeSlice(allocator, self.important_exclude_regex_entries);
     }
 };
 
@@ -79,43 +36,27 @@ pub fn parseToMatcher(
     allocator: std.mem.Allocator,
     content: []const u8,
 ) !CompactParseResult {
-    // 使用临时 arena 构建 matcher，避免大量临时分配常驻内存
+    // Keep temporary allocations out of the published matcher.
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const temp_allocator = arena.allocator();
 
     var regex_entries = std.ArrayList(types.DomainEntry).empty;
-    errdefer {
-        freeRegexEntries(allocator, regex_entries.items);
-        regex_entries.deinit(allocator);
-    }
+    errdefer regex.deinitList(allocator, &regex_entries);
 
     var exclude_regex_entries = std.ArrayList(types.DomainEntry).empty;
-    errdefer {
-        freeRegexEntries(allocator, exclude_regex_entries.items);
-        exclude_regex_entries.deinit(allocator);
-    }
+    errdefer regex.deinitList(allocator, &exclude_regex_entries);
 
     var important_regex_entries = std.ArrayList(types.DomainEntry).empty;
-    errdefer {
-        freeRegexEntries(allocator, important_regex_entries.items);
-        important_regex_entries.deinit(allocator);
-    }
+    errdefer regex.deinitList(allocator, &important_regex_entries);
 
     var important_exclude_regex_entries = std.ArrayList(types.DomainEntry).empty;
-    errdefer {
-        freeRegexEntries(allocator, important_exclude_regex_entries.items);
-        important_exclude_regex_entries.deinit(allocator);
-    }
+    errdefer regex.deinitList(allocator, &important_exclude_regex_entries);
 
     var matcher_rules = std.ArrayList([]const u8).empty;
-    errdefer matcher_rules.deinit(temp_allocator);
     var exclude_matcher_rules = std.ArrayList([]const u8).empty;
-    errdefer exclude_matcher_rules.deinit(temp_allocator);
     var important_matcher_rules = std.ArrayList([]const u8).empty;
-    errdefer important_matcher_rules.deinit(temp_allocator);
     var important_exclude_matcher_rules = std.ArrayList([]const u8).empty;
-    errdefer important_exclude_matcher_rules.deinit(temp_allocator);
 
     var line_iter = std.mem.splitScalar(u8, content, '\n');
     var line_num: usize = 0;
@@ -138,19 +79,10 @@ pub fn parseToMatcher(
         const parsed = try adguard_rule_parse.parseLine(temp_allocator, line, &skipped_modifier, &skipped_invalid);
         if (parsed) |p| {
             if (p.is_regex) {
-                const regex_pattern = try allocator.dupe(u8, p.rule_line);
-                errdefer allocator.free(regex_pattern);
-                const entry = try createRegexEntry(regex_pattern);
-
-                if (p.is_important and p.is_exclude) {
-                    try appendRegexEntry(&important_exclude_regex_entries, allocator, entry);
-                } else if (p.is_important) {
-                    try appendRegexEntry(&important_regex_entries, allocator, entry);
-                } else if (p.is_exclude) {
-                    try appendRegexEntry(&exclude_regex_entries, allocator, entry);
-                } else {
-                    try appendRegexEntry(&regex_entries, allocator, entry);
-                }
+                const list = if (p.is_important)
+                    (if (p.is_exclude) &important_exclude_regex_entries else &important_regex_entries)
+                else if (p.is_exclude) &exclude_regex_entries else &regex_entries;
+                try regex.append(SCOPE, "AdGuard regex", allocator, list, p.rule_line);
                 temp_allocator.free(p.rule_line);
             } else {
                 if (p.is_important and p.is_exclude) {
@@ -191,11 +123,11 @@ pub fn parseToMatcher(
     }
 
     const owned_regex_entries = try regex_entries.toOwnedSlice(allocator);
-    errdefer freeOwnedRegexEntries(allocator, owned_regex_entries);
+    errdefer types.DomainEntry.freeSlice(allocator, owned_regex_entries);
     const owned_exclude_regex_entries = try exclude_regex_entries.toOwnedSlice(allocator);
-    errdefer freeOwnedRegexEntries(allocator, owned_exclude_regex_entries);
+    errdefer types.DomainEntry.freeSlice(allocator, owned_exclude_regex_entries);
     const owned_important_regex_entries = try important_regex_entries.toOwnedSlice(allocator);
-    errdefer freeOwnedRegexEntries(allocator, owned_important_regex_entries);
+    errdefer types.DomainEntry.freeSlice(allocator, owned_important_regex_entries);
     const owned_important_exclude_regex_entries = try important_exclude_regex_entries.toOwnedSlice(allocator);
 
     return .{

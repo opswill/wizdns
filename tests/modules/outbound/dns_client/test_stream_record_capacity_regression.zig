@@ -16,13 +16,11 @@ fn verifyCapacity(comptime protocol: Protocol) !void {
         pub const StreamContext = Client.AsyncHandle;
         pub const AsyncPollResult = Client.AsyncPollResult;
         pub const ReadyResult = Client.ReadyResult;
-        pub const pooled_response_buffer_retain_limit_bytes = 4096;
-        pub const pooled_request_buffer_retain_limit_bytes = 4096;
     };
     const State = switch (protocol) {
         .doh2 => dns.doh2_stream_state.Handler(Context),
-        .doh3 => dns.doh3_stream_state.Handler(Context),
-        .doq => dns.doq_stream_state.Handler(Context),
+        .doh3 => dns.quic_stream_state.Handler(.doh3, Context),
+        .doq => dns.quic_stream_state.Handler(.doq, Context),
         else => unreachable,
     };
     var client = try Client.init(std.testing.io, a, .{

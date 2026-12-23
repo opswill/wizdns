@@ -40,3 +40,11 @@ test "TZif without transitions or footer uses type zero in version 2 and 3" {
         try std.testing.expectEqualStrings("UTC", actual.designation);
     }
 }
+
+test "TZif requires the closing newline even after a valid POSIX rule" {
+    inline for (.{ "2", "3" }) |version| {
+        const bytes = zoneFile(version, "UTC0");
+        var reader = std.Io.Reader.fixed(bytes[0 .. bytes.len - 1]);
+        try std.testing.expectError(error.Malformed, tzlib.TZInfo.parse(std.testing.allocator, &reader));
+    }
+}

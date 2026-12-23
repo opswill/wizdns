@@ -69,11 +69,11 @@ pub fn Handler(comptime Cfg: type) type {
                 conn.operation.deinit();
                 conn.operation = query_operation.Operation.init();
                 logger.errWithId(Cfg.scope, &conn.current_request_id, "启动直接异步查询失败: protocol={s} error={s}", .{ Cfg.protocol_log, @errorName(err) });
-                deliverFinalResult(poller, conn, buildServfailOrDrop(conn), false);
+                deliverFinalResult(poller, conn, buildServfailOrDrop(conn), .immediate);
                 return;
             };
 
-            applyDirectStep(poller, conn, &step, false);
+            applyDirectStep(poller, conn, &step, .immediate);
         }
 
         fn onDirectUpstreamCompletion(ctx_ptr: *anyopaque, generation: u64, completion: upstream_operation.UpstreamCompletion) void {
@@ -85,52 +85,52 @@ pub fn Handler(comptime Cfg: type) type {
 
         fn applyEvent(poller: *Cfg.Poller, event: Cfg.ResultEvent) void {
             if (@hasField(Cfg.ResultEvent, "result")) {
-                applyFinalResult(poller, event.conn, event.result, true);
+                deliverFinalResult(poller, event.conn, event.result, .completion);
                 return;
             }
             const conn = event.conn;
             var step = conn.operation.resumeUpstream(event.generation, event.completion);
-            applyDirectStep(poller, conn, &step, true);
+            applyDirectStep(poller, conn, &step, .completion);
         }
 
-        fn applyDirectStep(poller: *Cfg.Poller, conn: *Cfg.Conn, step: *query_operation.StepResult, from_async: bool) void {
+        fn applyDirectStep(poller: *Cfg.Poller, conn: *Cfg.Conn, step: *query_operation.StepResult, delivery: Delivery) void {
             switch (step.*) {
                 .final_response => |*resp| {
-                    var body = ResponseBody.moveFrom(&resp.body);
+                    const body = ResponseBody.moveFrom(&resp.body);
                     step.deinit();
-                    deliverFinalResult(poller, conn, .{ .response_body = ResponseBody.moveFrom(&body) }, from_async);
+                    deliverFinalResult(poller, conn, .{ .response_body = body }, delivery);
                 },
                 .drop => {
                     step.deinit();
-                    deliverFinalResult(poller, conn, .{ .drop = true }, from_async);
+                    deliverFinalResult(poller, conn, .{ .drop = true }, delivery);
                 },
                 .failed => |err| {
                     step.deinit();
                     if (!conn.closed.load(.acquire)) {
                         logger.errWithId(Cfg.scope, &conn.current_request_id, "直接异步查询失败: protocol={s} error={s}", .{ Cfg.protocol_log, @errorName(err) });
                     }
-                    deliverFinalResult(poller, conn, buildServfailOrDrop(conn), from_async);
+                    deliverFinalResult(poller, conn, buildServfailOrDrop(conn), delivery);
                 },
                 .pending_upstream => |pending| {
                     step.* = .drop;
                     if (conn.closed.load(.acquire)) {
-                        deliverFinalResult(poller, conn, .{ .drop = true }, from_async);
+                        deliverFinalResult(poller, conn, .{ .drop = true }, delivery);
                         return;
                     }
-                    submitPendingOnPoller(poller, conn, pending, from_async);
+                    submitPendingOnPoller(poller, conn, pending, delivery);
                 },
             }
         }
 
-        fn submitPendingOnPoller(poller: *Cfg.Poller, conn: *Cfg.Conn, pending: query_operation.PendingUpstream, from_async: bool) void {
+        fn submitPendingOnPoller(poller: *Cfg.Poller, conn: *Cfg.Conn, pending: query_operation.PendingUpstream, delivery: Delivery) void {
             conn.receiver = poller.results.reserveReceiver() catch {
                 poller.runtime.runtime_metrics.noteAdmissionRejectedResultQueue();
                 poller.runtime.finishInflightQuery();
-                if (from_async) dns_stream_listener.finishAsyncQueryWait(poller, conn);
+                if (delivery == .completion) dns_stream_listener.finishAsyncQueryWait(poller, conn);
                 Cfg.closeConnection(poller, conn, .queue_full, "结果接收容量不可用");
                 return;
             };
-            if (!from_async) {
+            if (delivery == .immediate) {
                 if (!dns_stream_listener.beginAsyncQueryWait(poller, conn, Cfg.updatePollRegistration, struct {
                     fn close(owner: *Cfg.Poller, connection: *Cfg.Conn, reason: dns_stream_listener.StreamCloseReason, label: []const u8) void {
                         abandonReceiver(owner, connection);
@@ -142,7 +142,7 @@ pub fn Handler(comptime Cfg: type) type {
             conn.operation.submitPendingUpstream(pending) catch |err| {
                 abandonReceiver(poller, conn);
                 logger.errWithId(Cfg.scope, &conn.current_request_id, "提交直接异步查询失败: protocol={s} error={s}", .{ Cfg.protocol_log, @errorName(err) });
-                applyFinalResult(poller, conn, buildServfailOrDrop(conn), from_async);
+                deliverFinalResult(poller, conn, buildServfailOrDrop(conn), if (delivery == .completion) .completion else .submit_failed);
             };
         }
 
@@ -160,65 +160,33 @@ pub fn Handler(comptime Cfg: type) type {
             return runtime_common.query_result.buildServfailResponse(conn.allocator, query) orelse .{ .drop = true };
         }
 
-        fn deliverFinalResult(poller: *Cfg.Poller, conn: *Cfg.Conn, result_in: runtime_common.query_result.QueryResult, from_async: bool) void {
-            if (from_async) {
-                applyFinalResult(poller, conn, result_in, true);
-                return;
-            }
-            poller.runtime.finishInflightQuery();
-            var result = result_in;
-            if (conn.closed.load(.acquire)) {
-                result.deinit();
-                return;
-            }
-            if (result.drop) {
-                result.deinit();
-                logger.debugWithId(Cfg.scope, &conn.current_request_id, "不发送响应: protocol={s} reason=drop", .{Cfg.protocol_log});
-                dns_stream_listener.resumeLengthPrefixedReadAfterDrop(poller, conn, Cfg.updatePollRegistration, Cfg.closeConnection);
-                return;
-            }
-            var body = result.moveBody();
-            beginResponse(conn, &body) catch {
-                body.deinit();
-                result.deinit();
-                Cfg.closeConnection(poller, conn, .internal_error, "准备响应失败");
-                return;
-            };
-            // Sync hits (cache/rule reply) leave conn in .writing so the caller's
-            // iterative drive loop flushes inline without mutual recursion.
-        }
+        // Initial submit failure owns a wait reference, but the caller still drives the write.
+        const Delivery = enum { immediate, submit_failed, completion };
 
-        fn applyFinalResult(poller: *Cfg.Poller, conn: *Cfg.Conn, result_in: runtime_common.query_result.QueryResult, drive_response: bool) void {
+        fn deliverFinalResult(poller: *Cfg.Poller, conn: *Cfg.Conn, result_in: runtime_common.query_result.QueryResult, delivery: Delivery) void {
             poller.runtime.finishInflightQuery();
             var result = result_in;
-            dns_stream_listener.finishAsyncQueryWait(poller, conn);
+            if (delivery != .immediate) dns_stream_listener.finishAsyncQueryWait(poller, conn);
 
             if (conn.closed.load(.acquire)) {
                 result.deinit();
-                Cfg.finalizeClosedConnection(poller, conn);
+                if (delivery != .immediate) Cfg.finalizeClosedConnection(poller, conn);
                 return;
             }
 
             if (result.drop) {
                 result.deinit();
                 logger.debugWithId(Cfg.scope, &conn.current_request_id, "不发送响应: protocol={s} reason=drop", .{Cfg.protocol_log});
-                dns_stream_listener.resumeLengthPrefixedReadAfterDrop(poller, conn, Cfg.updatePollRegistration, Cfg.closeConnection);
+                dns_stream_listener.resumeLengthPrefixedRead(poller, conn, Cfg.updatePollRegistration, Cfg.closeConnection);
                 return;
             }
 
-            var body = result.moveBody();
-            beginResponse(conn, &body) catch {
-                body.deinit();
+            dns_stream_listener.beginLengthPrefixedResponseBody(Cfg.Conn, conn, &result.response_body, runtime_common.deadline.afterMs(stream_io.LISTENER_IDLE_TIMEOUT_MS)) catch {
                 result.deinit();
                 Cfg.closeConnection(poller, conn, .internal_error, "准备响应失败");
                 return;
             };
-            // Initial submit failure still owns an async reference, but its caller is already driving.
-            if (drive_response) Cfg.driveResponse(poller, conn);
-        }
-
-        fn beginResponse(conn: *Cfg.Conn, body: *ResponseBody) !void {
-            try dns_stream_listener.beginLengthPrefixedResponseBody(Cfg.Conn, conn, body, runtime_common.deadline.afterMs(stream_io.LISTENER_IDLE_TIMEOUT_MS));
+            if (delivery == .completion) Cfg.driveResponse(poller, conn);
         }
     };
 }

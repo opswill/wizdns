@@ -30,8 +30,6 @@ pub fn flushPendingCiphertext(
         pending_send_off.* += n;
     }
 
-    // HTTP/2 发送改为事件驱动后，这里只保留“尚未写完”的 TLS 明文片段。
-    // 一旦全部刷出，立即清空缓冲，避免把单个连接长期卡在 arena 增长上。
     pending_send.clearRetainingCapacity();
     pending_send_off.* = 0;
     wait_state.* = .none;

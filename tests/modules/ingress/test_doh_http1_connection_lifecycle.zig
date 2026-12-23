@@ -27,7 +27,6 @@ const Conn = struct {
     close_after_response: bool = false,
     pending: ?*Pending = null,
     response: Response = .{},
-    close_reason: ?enum { drop } = null,
     deadline_ns: ?u64 = null,
     pub fn cleanupResponseBody(self: *@This()) void {
         self.response_body_len = 0;
@@ -53,7 +52,7 @@ const Context = struct {
         return true;
     }
     pub fn maybeStartQueuedHeadResponse(_: *Loop, _: *Conn, _: []const u8) void {}
-    pub fn tryReadRequestNonBlocking(_: *Conn) anyerror!?u8 {
+    pub fn tryReadRequestNonBlocking(_: *Conn) anyerror!u8 {
         return 1;
     }
     pub fn updatePollRegistration(_: *Loop, _: *Conn) anyerror!void {}
@@ -64,10 +63,7 @@ const Context = struct {
     pub fn requestErrorResponse(_: anyerror) struct { status: u16, body: []const u8 } {
         return .{ .status = 400, .body = "bad request" };
     }
-    pub fn respondSimpleError(_: *Loop, _: *Conn, _: usize, _: bool, _: u16, _: []const u8, _: []const u8, _: anytype) void {}
-    pub fn reasonPhrase(_: u16) []const u8 {
-        return "Bad Request";
-    }
+    pub fn respondSimpleError(_: *Loop, _: *Conn, _: u16, _: []const u8) void {}
     pub fn connHasReadyHeadResponse(_: *Conn) bool {
         return false;
     }
@@ -78,9 +74,7 @@ const Context = struct {
         loop.requests += 1;
         if (loop.destroy_request) closeConnection(loop, conn, .completed, "done");
     }
-    pub fn writeResponseNonBlocking(_: *Conn) anyerror!bool {
-        return true;
-    }
+    pub fn writeResponseNonBlocking(_: *Conn) anyerror!void {}
     pub fn popHeadPendingRequest(conn: *Conn) ?*Pending {
         const pending = conn.pending;
         conn.pending = null;
@@ -114,18 +108,18 @@ const ResponseFlow = wizdns.internals.ingress.doh.h1_response_flow.Handler(struc
     }
 });
 
-test "HTTP1 response with buffered input defers reading without recursive request execution" {
+test "HTTP1 readable wake resumes a write and defers buffered input" {
     const storage = try ConnectionStorage.create(std.testing.allocator, 1);
     defer storage.destroy();
     var loop: Loop = .{ .connections_index = ConnectionIndex.initShared(storage) };
     var conn: Conn = .{ .phase = .writing, .pending = try std.testing.allocator.create(Pending) };
-    Flow.driveWritable(&loop, &conn);
+    Flow.driveReady(&loop, &conn);
     try std.testing.expectEqual(@as(usize, 1), loop.deferred_reads);
     try std.testing.expectEqual(@as(usize, 0), loop.requests);
     try std.testing.expectEqual(.reading, conn.phase);
 }
 
-test "HTTP1 reader stops when an inline request destroys its connection" {
+test "HTTP1 writable wake resumes a read and stops after inline destruction" {
     const storage = try ConnectionStorage.create(std.testing.allocator, 1);
     defer storage.destroy();
     var loop: Loop = .{ .destroy_request = true, .connections_index = ConnectionIndex.initShared(storage) };
@@ -136,7 +130,8 @@ test "HTTP1 reader stops when an inline request destroys its connection" {
         return err;
     };
     defer if (loop.connections_index.remove(conn)) std.testing.allocator.destroy(conn);
-    Flow.driveReadable(&loop, conn);
+    conn.wait_io = .write;
+    Flow.driveReady(&loop, conn);
     try std.testing.expectEqual(@as(usize, 1), loop.requests);
     try std.testing.expectEqual(@as(usize, 0), storage.used);
 }

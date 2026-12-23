@@ -15,31 +15,19 @@ const StreamState = stream_state.StreamState;
 
 pub fn clearResponse(st: *StreamState) void {
     st.resp_body.deinit();
-    st.resp_ready = false;
     st.resp_content_length_len = 0;
-    st.resp_status = 0;
 }
 
-pub fn setTextResponse(allocator: std.mem.Allocator, st: *StreamState, status: u16, msg: []const u8) !void {
-    const body = try allocator.dupe(u8, msg);
-    st.resp_body.deinit();
-    st.resp_body = ResponseBody.allocatorOwned(allocator, body);
-    st.resp_ready = true;
-    errdefer clearResponse(st);
-
-    try st.setRespContentLength(body.len);
-    st.resp_status = status;
+pub fn setTextResponse(st: *StreamState, msg: []const u8) !void {
+    var body = ResponseBody.allocatorOwned(st.allocator, try st.allocator.dupe(u8, msg));
+    try setResponseBody(st, &body);
 }
 
-pub fn setDnsResponseBody(st: *StreamState, body: *ResponseBody) !void {
-    const resp = body.slice();
+fn setResponseBody(st: *StreamState, body: *ResponseBody) !void {
     st.resp_body.deinit();
     st.resp_body = ResponseBody.moveFrom(body);
-    st.resp_ready = true;
     errdefer clearResponse(st);
-
-    try st.setRespContentLength(resp.len);
-    st.resp_status = 200;
+    try st.setRespContentLength(st.resp_body.slice().len);
 }
 
 pub fn setAndSubmitDnsResponseBody(
@@ -48,7 +36,7 @@ pub fn setAndSubmitDnsResponseBody(
     st: *StreamState,
     body: *ResponseBody,
 ) !c_int {
-    try setDnsResponseBody(st, body);
+    try setResponseBody(st, body);
     const rv = submitDnsResponse(h3, stream_id, st);
     if (rv != 0) clearResponse(st);
     return rv;
@@ -127,10 +115,7 @@ fn readDataCallback(
     _ = user_data;
 
     const st = streamStateFromUserData(stream_user_data, "readDataCallback", stream_id) orelse return nghttp3.c.NGHTTP3_ERR_CALLBACK_FAILURE;
-    if (!st.resp_ready) {
-        pflags.* |= nghttp3.DATA_FLAG_EOF;
-        return 0;
-    }
+    // nghttp3 tracks consumption via write offsets. Advancing here could skip unsent bytes.
     const body = st.resp_body.slice();
     if (body.len == 0) {
         pflags.* |= nghttp3.DATA_FLAG_EOF;

@@ -1,4 +1,4 @@
-// query/mod.zig - DNS 查询流水线入口
+// Query pipeline exports.
 
 pub const pipeline = @import("pipeline.zig");
 pub const refresh_queue = @import("refresh_queue.zig");

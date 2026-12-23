@@ -50,9 +50,8 @@ fn ensureReusableQueryBuffer(allocator: std.mem.Allocator, buffer: *?[]u8, requi
         }
 
         const new_buf = try allocator.alloc(u8, required_len);
-        const old_buf = existing;
         buffer.* = new_buf;
-        allocator.free(old_buf);
+        allocator.free(existing);
         return new_buf;
     }
 
@@ -95,22 +94,18 @@ pub inline fn beginAsyncQueryWait(
     conn.phase = .waiting_query;
     conn.deadline_ns = null;
     update_fn(poller, conn) catch {
-        rollbackAsyncQueryWait(poller, conn);
+        finishAsyncQueryWait(poller, conn);
         close_fn(poller, conn, .internal_error, "更新等待查询状态失败");
         return false;
     };
     return true;
 }
 
-pub inline fn rollbackAsyncQueryWait(_: anytype, conn: anytype) void {
+pub inline fn finishAsyncQueryWait(_: anytype, conn: anytype) void {
     _ = conn.query_refs.fetchSub(1, .acq_rel);
 }
 
-pub inline fn finishAsyncQueryWait(poller: anytype, conn: anytype) void {
-    rollbackAsyncQueryWait(poller, conn);
-}
-
-pub inline fn resumeLengthPrefixedReadAfterDrop(
+pub inline fn resumeLengthPrefixedRead(
     poller: anytype,
     conn: anytype,
     comptime update_fn: anytype,
@@ -132,26 +127,20 @@ fn noteWriteWouldBlock(conn: anytype, poller: anytype, comptime update_fn: anyty
     update_fn(poller, conn) catch close_fn(poller, conn, .internal_error, reason);
 }
 
-const BlockDisposition = enum {
-    none,
-    read,
-    write,
-};
-
-fn classifyReadBlock(err_any: anyerror) BlockDisposition {
-    return switch (err_any) {
-        error.WouldBlock, error.WouldBlockRead => .read,
-        error.WouldBlockWrite => .write,
-        else => .none,
-    };
+fn handleReadError(conn: anytype, poller: anytype, err: anyerror, comptime update_fn: anytype, comptime close_fn: anytype) void {
+    switch (err) {
+        error.WouldBlock, error.WouldBlockRead => noteReadWouldBlock(conn, poller, update_fn, close_fn, "更新读事件失败"),
+        error.WouldBlockWrite => noteWriteWouldBlock(conn, poller, update_fn, close_fn, "更新写事件失败"),
+        else => close_fn(poller, conn, .read_error, @errorName(err)),
+    }
 }
 
-fn classifyWriteBlock(err_any: anyerror) BlockDisposition {
-    return switch (err_any) {
-        error.WouldBlock, error.WouldBlockWrite => .write,
-        error.WouldBlockRead => .read,
-        else => .none,
-    };
+fn handleWriteError(conn: anytype, poller: anytype, err: anyerror, comptime update_fn: anytype, comptime close_fn: anytype) void {
+    switch (err) {
+        error.WouldBlock, error.WouldBlockWrite => noteWriteWouldBlock(conn, poller, update_fn, close_fn, "更新写事件失败"),
+        error.WouldBlockRead => noteReadWouldBlock(conn, poller, update_fn, close_fn, "更新写阶段读事件失败"),
+        else => close_fn(poller, conn, .write_error, @errorName(err)),
+    }
 }
 
 pub fn driveLengthPrefixedReadable(
@@ -170,18 +159,7 @@ pub fn driveLengthPrefixedReadable(
             const n = conn.input.read(conn, target, read_fn) catch |err| {
                 const err_any: anyerror = err;
                 if (err_any == error.Interrupted) continue;
-                switch (classifyReadBlock(err_any)) {
-                    .read => {
-                        noteReadWouldBlock(conn, poller, update_fn, close_fn, "更新读事件失败");
-                        return false;
-                    },
-                    .write => {
-                        noteWriteWouldBlock(conn, poller, update_fn, close_fn, "更新写事件失败");
-                        return false;
-                    },
-                    .none => {},
-                }
-                close_fn(poller, conn, .read_error, @errorName(err_any));
+                handleReadError(conn, poller, err_any, update_fn, close_fn);
                 return false;
             };
             if (n == 0) {
@@ -220,18 +198,7 @@ pub fn driveLengthPrefixedReadable(
             const n = conn.input.read(conn, query_buf[conn.query_off..conn.query_len], read_fn) catch |err| {
                 const err_any: anyerror = err;
                 if (err_any == error.Interrupted) continue;
-                switch (classifyReadBlock(err_any)) {
-                    .read => {
-                        noteReadWouldBlock(conn, poller, update_fn, close_fn, "更新读事件失败");
-                        return false;
-                    },
-                    .write => {
-                        noteWriteWouldBlock(conn, poller, update_fn, close_fn, "更新写事件失败");
-                        return false;
-                    },
-                    .none => {},
-                }
-                close_fn(poller, conn, .read_error, @errorName(err_any));
+                handleReadError(conn, poller, err_any, update_fn, close_fn);
                 return false;
             };
             if (n == 0) {
@@ -275,18 +242,7 @@ pub fn driveLengthPrefixedWritable(
             const n = write_fn(conn, coalesced[0..total_len]) catch |err| {
                 const err_any: anyerror = err;
                 if (err_any == error.Interrupted) continue;
-                switch (classifyWriteBlock(err_any)) {
-                    .write => {
-                        noteWriteWouldBlock(conn, poller, update_fn, close_fn, "更新写事件失败");
-                        return;
-                    },
-                    .read => {
-                        noteReadWouldBlock(conn, poller, update_fn, close_fn, "更新写阶段读事件失败");
-                        return;
-                    },
-                    .none => {},
-                }
-                close_fn(poller, conn, .write_error, @errorName(err_any));
+                handleWriteError(conn, poller, err_any, update_fn, close_fn);
                 return;
             };
             if (n == 0) {
@@ -307,18 +263,7 @@ pub fn driveLengthPrefixedWritable(
             const n = write_fn(conn, conn.response_prefix[conn.response_prefix_off..]) catch |err| {
                 const err_any: anyerror = err;
                 if (err_any == error.Interrupted) continue;
-                switch (classifyWriteBlock(err_any)) {
-                    .write => {
-                        noteWriteWouldBlock(conn, poller, update_fn, close_fn, "更新写事件失败");
-                        return;
-                    },
-                    .read => {
-                        noteReadWouldBlock(conn, poller, update_fn, close_fn, "更新写阶段读事件失败");
-                        return;
-                    },
-                    .none => {},
-                }
-                close_fn(poller, conn, .write_error, @errorName(err_any));
+                handleWriteError(conn, poller, err_any, update_fn, close_fn);
                 return;
             };
             if (n == 0) {
@@ -334,18 +279,7 @@ pub fn driveLengthPrefixedWritable(
             const n = write_fn(conn, conn.response_body[conn.response_body_off..]) catch |err| {
                 const err_any: anyerror = err;
                 if (err_any == error.Interrupted) continue;
-                switch (classifyWriteBlock(err_any)) {
-                    .write => {
-                        noteWriteWouldBlock(conn, poller, update_fn, close_fn, "更新写事件失败");
-                        return;
-                    },
-                    .read => {
-                        noteReadWouldBlock(conn, poller, update_fn, close_fn, "更新写阶段读事件失败");
-                        return;
-                    },
-                    .none => {},
-                }
-                close_fn(poller, conn, .write_error, @errorName(err_any));
+                handleWriteError(conn, poller, err_any, update_fn, close_fn);
                 return;
             };
             if (n == 0) {
@@ -359,10 +293,7 @@ pub fn driveLengthPrefixedWritable(
 
         logger.debugWithId(scope, &conn.current_request_id, "发送响应: protocol={s} bytes={d}", .{ protocol_label, conn.response_body.len });
         conn.cleanupResponse();
-        conn.phase = .reading_len;
-        conn.deadline_ns = runtime_common.deadline.afterMs(stream_io.LISTENER_IDLE_TIMEOUT_MS);
-        conn.setReadInterest();
-        update_fn(poller, conn) catch close_fn(poller, conn, .internal_error, "更新读事件失败");
+        resumeLengthPrefixedRead(poller, conn, update_fn, close_fn);
         return;
     }
 }

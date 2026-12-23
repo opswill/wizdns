@@ -16,48 +16,30 @@ fn validateResource(resource: config.types.ResourceConfig) !void {
 }
 
 test "config.validator: resource durations fail before runtime" {
-    try std.testing.expectError(error.InvalidResourceInterval, validateResource(.{
-        .name = "local-list",
-        .type = .local,
-        .format = .domain_list,
-        .source = .{ .local = .{ .path = "domains.txt", .auto_reload = true, .watch_interval = "soon" } },
-    }));
-    try std.testing.expectError(error.InvalidResourceInterval, validateResource(.{
+    for ([_][]const u8{ "soon", "-1s", "0", "01m" }) |interval| {
+        try std.testing.expectError(error.InvalidResourceInterval, validateResource(.{
+            .name = "local-list",
+            .type = .local,
+            .format = .domain_list,
+            .source = .{ .local = .{ .path = "domains.txt", .auto_reload = true, .watch_interval = interval } },
+        }));
+    }
+    var remote = config.types.ResourceConfig{
         .name = "remote-list",
         .type = .remote,
         .format = .domain_list,
-        .source = .{ .remote = .{ .url = "https://example.com/list", .update_interval = "daily" } },
-    }));
-    try std.testing.expectError(error.InvalidResourceTimeout, validateResource(.{
-        .name = "remote-list",
-        .type = .remote,
-        .format = .domain_list,
-        .source = .{ .remote = .{ .url = "https://example.com/list", .timeout = "1h" } },
-    }));
-    try std.testing.expectError(error.InvalidResourceInterval, validateResource(.{
-        .name = "remote-list",
-        .type = .remote,
-        .format = .domain_list,
-        .source = .{ .remote = .{ .url = "https://example.com/list", .update_interval = "9223372036854775807d" } },
-    }));
-    try std.testing.expectError(error.InvalidResourceInterval, validateResource(.{
-        .name = "remote-list",
-        .type = .remote,
-        .format = .domain_list,
-        .source = .{ .remote = .{ .url = "https://example.com/list", .update_interval = "0s" } },
-    }));
-    try std.testing.expectError(error.InvalidResourceInterval, validateResource(.{
-        .name = "local-list",
-        .type = .local,
-        .format = .domain_list,
-        .source = .{ .local = .{ .path = "domains.txt", .auto_reload = true, .watch_interval = "-1s" } },
-    }));
-    try std.testing.expectError(error.InvalidResourceTimeout, validateResource(.{
-        .name = "remote-list",
-        .type = .remote,
-        .format = .domain_list,
-        .source = .{ .remote = .{ .url = "https://example.com/list", .timeout = "0s" } },
-    }));
+        .source = .{ .remote = .{ .url = "https://example.com/list" } },
+    };
+    for ([_][]const u8{ "daily", "9223372036854775807d", "0s", "01m", "" }) |interval| {
+        remote.source.remote.update_interval = interval;
+        try std.testing.expectError(error.InvalidResourceInterval, validateResource(remote));
+    }
+    remote.source.remote.update_interval = "0";
+    try validateResource(remote);
+    for ([_][]const u8{ "1h", "0s", "01s", "", "18446744073709552s" }) |timeout| {
+        remote.source.remote.timeout = timeout;
+        try std.testing.expectError(error.InvalidResourceTimeout, validateResource(remote));
+    }
 }
 
 test "config.validator: remote resource rejects unsupported url scheme" {

@@ -126,7 +126,7 @@ test "rules.action: switch dispatcher batches ECS remove and set" {
         .request_id = "rid",
     };
 
-    // 这里直接构造 set+remove 组合，专门验证执行器 switch 分发顺序与批量 EDNS 处理。
+    // Bypass configuration validation to exercise conflicting actions directly.
     const modify_action = types.ModifyAction{
         .set = .{ .edns = .{ .ecs = "1.2.3.0/24" } },
         .remove = .{ .edns_ecs = true },

@@ -26,7 +26,13 @@ pub fn install(
             const headers: *const nghttp2.nghttp2_headers = @ptrCast(@alignCast(frame.?));
             if (headers.cat != nghttp2.NGHTTP2_HCAT_REQUEST) return 0;
             const ctx: *ConnContext = @ptrCast(@alignCast(user_data.?));
-            const state = ctx.createStream(headers.hd.stream_id) catch return nghttp2.NGHTTP2_ERR_CALLBACK_FAILURE;
+            const state = ctx.createStream(headers.hd.stream_id) catch |err| {
+                if (err == error.CapacityExceeded) {
+                    _ = nghttp2.nghttp2_submit_rst_stream(session, nghttp2.NGHTTP2_FLAG_NONE, headers.hd.stream_id, nghttp2.NGHTTP2_REFUSED_STREAM);
+                    return nghttp2.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+                }
+                return nghttp2.NGHTTP2_ERR_CALLBACK_FAILURE;
+            };
             _ = nghttp2.nghttp2_session_set_stream_user_data(session, headers.hd.stream_id, state);
             return 0;
         }

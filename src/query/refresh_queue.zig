@@ -1,4 +1,4 @@
-// query/refresh_queue.zig - DNS 缓存后台刷新队列
+// Bounded background refresh queue.
 
 const std = @import("std");
 const compat_atomic = @import("../platform/mod.zig").compat.atomic;
@@ -14,7 +14,6 @@ const logger = @import("../observability/logger.zig");
 
 const SCOPE = "query.refresh_queue";
 
-/// 后台刷新请求
 pub const RefreshRequest = struct {
     cache_key: []u8,
     query_packet: []u8,
@@ -44,9 +43,8 @@ pub const RefreshInput = struct {
     write_mode: response_commit.WriteMode,
 };
 
-/// 线程安全的刷新队列（ring buffer 实现，消除每次 put/get 的堆分配开销）
 pub const RefreshQueue = struct {
-    buffer: []RefreshRequest, // 预分配的环形缓冲区，容量由 app 装配阶段派生。
+    buffer: []RefreshRequest,
     read_idx: usize,
     write_idx: usize,
     length: usize,
@@ -165,7 +163,7 @@ pub const RefreshQueue = struct {
         self.mutex.unlock(self.io);
         _ = self.enqueued_total.fetchAdd(1, .monotonic);
 
-        // 仅在队列由空变为非空时唤醒，减少高刷新率下无效 syscall。
+        // Wake only on the empty-to-nonempty transition.
         if (should_wake) {
             self.wakeup.trigger();
         }
@@ -229,12 +227,8 @@ pub const RefreshQueue = struct {
         if (self.findActiveOperationIndexLocked(token)) |idx| {
             const slot = &self.active_ops.items[idx];
             slot.cancel_data = operation_cancel;
-            slot.cancel_sent = false;
-            if (slot.cancel_requested) {
-                slot.cancel_sent = true;
-                return true;
-            }
-            return false;
+            slot.cancel_sent = slot.cancel_requested;
+            return slot.cancel_requested;
         }
         return true;
     }

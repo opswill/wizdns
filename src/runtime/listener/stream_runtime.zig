@@ -1,4 +1,4 @@
-// src/runtime/listener/stream_runtime.zig - stream listener 共享运行时
+// Stream listener lifecycle and scheduling.
 
 const std = @import("std");
 const Capacity = @import("../capacity.zig").Capacity;
@@ -21,10 +21,6 @@ pub const Config = struct {
     idle_timeout_cap_ms: ?u64 = null,
 };
 
-//
-// - StreamRuntime is the shared listener skeleton for TCP / DoT / DoH.
-// - runtime owns admission budget, shutdown state, and top-level listen/accept lifecycle.
-// - protocol code only owns connection parsing/state machines plus queue-specific metrics.
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     config: Config,
@@ -46,10 +42,7 @@ pub const Runtime = struct {
             .connections = connections,
             .connection_storage = connection_storage,
             .owner_storage = try OwnerStorage.init(allocator, count, count),
-            .config = .{
-                .poller_count = config.poller_count,
-                .idle_timeout_cap_ms = config.idle_timeout_cap_ms,
-            },
+            .config = config,
         };
     }
 
@@ -91,9 +84,6 @@ pub const Runtime = struct {
     }
 };
 
-//
-// - unified stream listener entrypoint: create listen socket, boot pollers, publish ready, fan out accepts.
-// - protocol poller pools remain responsible for connection-level parsing and response delivery.
 pub fn runPollerPoolRuntime(
     comptime PollerPoolType: type,
     runtime: *Runtime,
@@ -111,23 +101,17 @@ pub fn runPollerPoolRuntime(
 
     var poller_pool: PollerPoolType = undefined;
     try init_poller_pool_fn(&poller_pool, init_ctx);
-    errdefer {
+    defer {
+        _ = runtime.shutdown_state.requestStop();
+        _ = runtime.shutdown_state.beginDraining();
         const InitCtx = @TypeOf(init_ctx);
         if (@typeInfo(InitCtx) == .@"struct" and @hasDecl(InitCtx, "beforeStop")) init_ctx.beforeStop();
         poller_pool.stop();
+        _ = runtime.shutdown_state.finish();
     }
 
     runtime_startup.notifyReady(scope, startup_latch, protocol_label, bound_addr, listener_name);
     const exit_reason = stream_acceptor.acceptIntoPollers(server_sock, runtime, &poller_pool, scope, protocol_label);
-
-    _ = runtime.shutdown_state.requestStop();
-    _ = runtime.shutdown_state.beginDraining();
-    {
-        const InitCtx = @TypeOf(init_ctx);
-        if (@typeInfo(InitCtx) == .@"struct" and @hasDecl(InitCtx, "beforeStop")) init_ctx.beforeStop();
-    }
-    poller_pool.stop();
-    _ = runtime.shutdown_state.finish();
     if (exit_reason == .failed) return error.ListenerRuntimeFailed;
 }
 
@@ -147,9 +131,6 @@ pub fn runSharedPollerLoop(
     var diagnostics: BackendDiagnostics = .{};
     _ = diagnostics.report(scope, protocol_label, poller.poller_id, poller.event_backend.loop.backend.info());
     defer _ = diagnostics.report(scope, protocol_label, poller.poller_id, poller.event_backend.loop.backend.info());
-    //
-    // - 这里统一 stream/HTTP1 poller 的最外层事件循环骨架。
-    // - 协议层只保留“处理队列 / 计算 timeout / 驱动连接事件”这些差异化回调。
     while (true) {
         process_queues_fn(poller);
         close_on_stop_once_fn(poller);

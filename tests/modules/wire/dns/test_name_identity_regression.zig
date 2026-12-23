@@ -60,3 +60,34 @@ test "wire.dns: canonical identity accepts compressed questions and root names" 
     var variant: [256]u8 = undefined;
     _ = try dns.query_variant.encode(&root, .datagram, &variant);
 }
+
+test "wire.dns: address lookup distinguishes literal dots in owners and CNAME targets" {
+    const header = [_]u8{ 0, 1, 0x81, 0, 0, 1, 0, 1, 0, 0, 0, 0 };
+    const ordinary = [_]u8{ 1, 'a', 1, 'b', 0 };
+    const literal = [_]u8{ 3, 'A', '.', 'B', 0 };
+    const question = ordinary ++ [_]u8{ 0, 1, 0, 1 };
+    const address = [_]u8{ 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1 };
+    const unrelated = header ++ question ++ literal ++ address;
+    try std.testing.expect(try dns.address_query.firstAddressAnswer(std.testing.allocator, &unrelated) == null);
+
+    const cname = [_]u8{ 0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 5 } ++ literal;
+    var chain = header ++ question ++ cname ++ literal ++ address;
+    chain[7] = 2;
+    const answer = (try dns.address_query.firstAddressAnswer(std.testing.allocator, &chain)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u8, &.{ 192, 0, 2, 1 }, &answer.ipv4);
+}
+
+test "wire.dns: removing OPT preserves compressed label bytes and case" {
+    const header = [_]u8{ 0, 1, 0x81, 0, 0, 1, 0, 0, 0, 0, 0, 2 };
+    const literal = [_]u8{ 3, 'A', '.', 'b', 0 };
+    const question = literal ++ [_]u8{ 0, 1, 0, 1 };
+    const opt = [_]u8{ 0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0 };
+    const cname = [_]u8{ 0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 12 };
+    const packet = header ++ question ++ opt ++ cname;
+    const result = try dns.modifyEdns(&packet, null, std.testing.allocator);
+    defer std.testing.allocator.free(result);
+
+    const expected = literal ++ [_]u8{ 0, 5, 0, 1, 0, 0, 0, 60, 0, 5 } ++ literal;
+    try std.testing.expectEqualSlices(u8, &expected, result[header.len + question.len ..]);
+    try dns.response_validation.validateResponse(result);
+}

@@ -9,39 +9,17 @@ pub const CidrRange = struct {
     end: u128,
 };
 
-fn ip4ToU32(ip: [4]u8) u32 {
-    return (@as(u32, ip[0]) << 24) | (@as(u32, ip[1]) << 16) | (@as(u32, ip[2]) << 8) | @as(u32, ip[3]);
-}
-
-fn ip6ToU128(ip: [16]u8) u128 {
-    var value: u128 = 0;
-    for (ip) |b| {
-        value = (value << 8) | @as(u128, b);
-    }
-    return value;
-}
-
-fn u128ToBytes(value: u128) [16]u8 {
-    var out: [16]u8 = undefined;
-    var i: usize = 0;
-    while (i < 16) : (i += 1) {
-        const shift: u7 = @intCast(8 * (15 - i));
-        out[i] = @intCast((value >> shift) & 0xFF);
-    }
-    return out;
-}
-
 pub fn rangeFromPrefix(prefix: IpPrefix) CidrRange {
     return switch (prefix.network) {
         .ip4 => |bytes| blk: {
-            const value = ip4ToU32(bytes);
+            const value = std.mem.readInt(u32, &bytes, .big);
             const shift_amt: u5 = if (prefix.prefix_bits == 0) 0 else @intCast(32 - prefix.prefix_bits);
             const mask: u32 = if (prefix.prefix_bits == 0) 0 else (~@as(u32, 0) << shift_amt);
             const start = value & mask;
             break :blk .{ .family = 4, .start = start, .end = start | ~mask };
         },
         .ip6 => |bytes| blk: {
-            const value = ip6ToU128(bytes);
+            const value = std.mem.readInt(u128, &bytes, .big);
             const shift_amt: u7 = if (prefix.prefix_bits == 0) 0 else @intCast(128 - prefix.prefix_bits);
             const mask: u128 = if (prefix.prefix_bits == 0) 0 else (~@as(u128, 0) << shift_amt);
             const start = value & mask;
@@ -50,7 +28,7 @@ pub fn rangeFromPrefix(prefix: IpPrefix) CidrRange {
     };
 }
 
-/// 排序后将重叠或相邻区间压缩到输入切片前部。
+/// Merge overlapping and adjacent ranges after sorting.
 fn mergeRangesInPlace(ranges: []CidrRange) []CidrRange {
     if (ranges.len == 0) return ranges;
 
@@ -83,63 +61,19 @@ pub fn mergeRangesToSplitAddrRanges(
 ) !types.SplitAddrRanges {
     const merged = mergeRangesInPlace(ranges);
 
-    var v4_count: usize = 0;
-    var v6_count: usize = 0;
-    for (merged) |range| {
-        if (range.family == 4) v4_count += 1 else v6_count += 1;
-    }
+    // The family sort puts all IPv4 ranges before the first IPv6 range.
+    var split: usize = 0;
+    while (split < merged.len and merged[split].family == 4) split += 1;
 
-    const v4 = try allocator.alloc(types.AddrRangeV4, v4_count);
+    const v4 = try allocator.alloc(types.AddrRangeV4, split);
     errdefer allocator.free(v4);
-    const v6 = try allocator.alloc(types.AddrRangeV6, v6_count);
-    errdefer allocator.free(v6);
-
-    var v4_i: usize = 0;
-    var v6_i: usize = 0;
-    for (merged) |range| {
-        if (range.family == 4) {
-            v4[v4_i] = .{
-                .from = @intCast(range.start),
-                .to = @intCast(range.end),
-            };
-            v4_i += 1;
-        } else {
-            v6[v6_i] = .{
-                .from = u128ToBytes(range.start),
-                .to = u128ToBytes(range.end),
-            };
-            v6_i += 1;
-        }
+    const v6 = try allocator.alloc(types.AddrRangeV6, merged.len - split);
+    for (v4, merged[0..split]) |*out, range| {
+        out.* = .{ .from = @intCast(range.start), .to = @intCast(range.end) };
     }
-
+    for (v6, merged[split..]) |*out, range| {
+        std.mem.writeInt(u128, &out.from, range.start, .big);
+        std.mem.writeInt(u128, &out.to, range.end, .big);
+    }
     return .{ .v4 = v4, .v6 = v6 };
-}
-
-pub fn mergeRangesToAddrRanges(
-    allocator: std.mem.Allocator,
-    ranges: []CidrRange,
-) ![]types.AddrRange {
-    const merged = mergeRangesInPlace(ranges);
-
-    var result = std.ArrayList(types.AddrRange).empty;
-    errdefer result.deinit(allocator);
-
-    for (merged) |range| {
-        if (range.family == 4) {
-            const start = @as(u32, @intCast(range.start));
-            const end = @as(u32, @intCast(range.end));
-            try result.append(allocator, .{
-                .family = 4,
-                .from = .{ @intCast((start >> 24) & 0xFF), @intCast((start >> 16) & 0xFF), @intCast((start >> 8) & 0xFF), @intCast(start & 0xFF), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-                .to = .{ @intCast((end >> 24) & 0xFF), @intCast((end >> 16) & 0xFF), @intCast((end >> 8) & 0xFF), @intCast(end & 0xFF), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-            });
-        } else {
-            try result.append(allocator, .{
-                .family = 6,
-                .from = u128ToBytes(range.start),
-                .to = u128ToBytes(range.end),
-            });
-        }
-    }
-    return result.toOwnedSlice(allocator);
 }

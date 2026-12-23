@@ -88,9 +88,17 @@ def display(row):
               f"drain failures {row['drain_fail']}, recovery {row['recovery_pass']} ok / {row['recovery_fail']} failed")
 
 
+def summary_path(output):
+    return output.with_name(output.name + ".summary.csv")
+
+
+def same_path(a, b):
+    return a.resolve() == b.resolve() or (a.exists() and b.exists() and a.samefile(b))
+
+
 def write_summary(output):
     meta, plan, groups = read_report(output)
-    csv_path = output.with_name(output.name + ".summary.csv")
+    csv_path = summary_path(output)
     context = {k: meta[k] for k in ("host", "optimize", "samples", "queries_per_client")}
     context["warmup_per_client"] = plan["warmup"]
     with csv_path.open("w", encoding="utf-8", newline="") as dest:
@@ -188,7 +196,12 @@ def main():
         parser.error("inflight must be 1..16")
     binary, client = Path(args.binary).resolve(), Path(args.client).resolve()
     output = (args.output or ROOT / ".zig-cache" / f"bench-{args.suite}.jsonl").resolve()
-    if output in (binary, client, Path(__file__).resolve()):
+    report = Path(__file__).resolve()
+    protected = (binary, client, report, report.with_name("results.py"))
+    csv_path = summary_path(output)
+    if same_path(output, csv_path):
+        parser.error("JSONL and CSV outputs must be different files")
+    if any(same_path(dest, path) for dest in (output, csv_path) for path in protected):
         parser.error("--output conflicts with the benchmark program")
     output.parent.mkdir(parents=True, exist_ok=True)
     network = args.suite not in CORE

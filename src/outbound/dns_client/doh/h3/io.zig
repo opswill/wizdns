@@ -1,55 +1,17 @@
 // outbound/dns_client/doh/h3/io.zig - DoH3 QUIC packet and HTTP/3 frame I/O helpers
 
 const protocol_error = platform.bindings.protocol_error;
+const quic_runtime = @import("../../../../transport/quic/runtime.zig");
 const platform = @import("../../../../platform/mod.zig");
 const quic_udp_channel = @import("../../quic/udp_channel.zig");
 
 const ngtcp2 = platform.bindings.quic;
 const nghttp3 = platform.bindings.http3;
 
-pub fn flushPendingPackets(h3conn: anytype) !void {
-    if (!try quic_udp_channel.flushBlockedPacket(h3conn, h3conn.ngtcp2_conn.?)) return;
-    var buf: [ngtcp2.MAX_PKTLEN_IPV4]u8 = undefined;
-
-    while (h3conn.io_turn.canSend()) {
-        const ts = ngtcp2.timestamp();
-        var path = h3conn.path_storage.path;
-        var pi: ngtcp2.PacketInfo = undefined;
-        @memset(@as([*]u8, @ptrCast(&pi))[0..@sizeOf(ngtcp2.PacketInfo)], 0);
-
-        const nwrite = ngtcp2.conn_write_pkt(h3conn.ngtcp2_conn.?, &path, &pi, &buf, buf.len, ts);
-        if (nwrite == 0) break;
-        if (nwrite < 0) {
-            if (nwrite == ngtcp2.c.NGTCP2_ERR_NOBUF) break;
-            return h3conn.callback_error orelse protocol_error.fromCode(.quic, nwrite, error.WritePacketFailed);
-        }
-
-        if (!try quic_udp_channel.sendPacket(h3conn, h3conn.ngtcp2_conn.?, buf[0..@intCast(nwrite)], ts)) break;
-    }
-}
-
 pub fn setupHttp3(h3conn: anytype) !void {
     const h3 = h3conn.nghttp3_conn orelse return error.ProtocolHandlerNotInitialized;
 
-    var rv = ngtcp2.conn_open_uni_stream(h3conn.ngtcp2_conn.?, &h3conn.control_stream_id, null);
-    if (rv != 0) return h3conn.callback_error orelse protocol_error.fromCode(.quic, rv, error.OpenControlStreamFailed);
-
-    rv = nghttp3.conn_bind_control_stream(h3, h3conn.control_stream_id);
-    if (rv != 0) return h3conn.callback_error orelse protocol_error.fromCode(.http3, rv, error.BindControlStreamFailed);
-
-    rv = ngtcp2.conn_open_uni_stream(h3conn.ngtcp2_conn.?, &h3conn.qpack_enc_stream_id, null);
-    if (rv != 0) return h3conn.callback_error orelse protocol_error.fromCode(.quic, rv, error.OpenQpackEncStreamFailed);
-
-    rv = ngtcp2.conn_open_uni_stream(h3conn.ngtcp2_conn.?, &h3conn.qpack_dec_stream_id, null);
-    if (rv != 0) return h3conn.callback_error orelse protocol_error.fromCode(.quic, rv, error.OpenQpackDecStreamFailed);
-
-    rv = nghttp3.conn_bind_qpack_streams(
-        h3,
-        h3conn.qpack_enc_stream_id,
-        h3conn.qpack_dec_stream_id,
-    );
-    if (rv != 0) return h3conn.callback_error orelse protocol_error.fromCode(.http3, rv, error.BindQpackStreamsFailed);
-
+    quic_runtime.bindHttp3Streams(h3conn.ngtcp2_conn.?, h3) catch |err| return h3conn.callback_error orelse err;
     try writeHttp3Frames(h3conn);
 }
 
@@ -132,5 +94,5 @@ pub fn writeHttp3Frames(h3conn: anytype) !void {
         }
     }
 
-    try flushPendingPackets(h3conn);
+    try quic_udp_channel.flushPendingPackets(h3conn, h3conn.ngtcp2_conn.?);
 }

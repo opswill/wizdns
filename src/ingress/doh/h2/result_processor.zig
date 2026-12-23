@@ -124,19 +124,11 @@ pub fn Handler(comptime Ctx: type) type {
                 return;
             }
 
-            if (state.close_pending) {
+            if (state.close_pending or state.stream_id != res.stream_id) {
                 res.body.deinit();
                 conn.finishInflightQuery();
-                Ctx.destroyStream(&conn.conn_ctx, state);
-                // Re-arm idle deadline when the last canceled stream completes.
-                if (touch_after) touchConnectionAfterResult(loop, conn);
-                _ = Ctx.maybeCloseConnection(loop, conn);
-                return;
-            }
-
-            if (state.stream_id != res.stream_id) {
-                res.body.deinit();
-                conn.finishInflightQuery();
+                if (state.close_pending) Ctx.destroyStream(&conn.conn_ctx, state);
+                // Re-arm the idle deadline after the last canceled query.
                 if (touch_after) touchConnectionAfterResult(loop, conn);
                 _ = Ctx.maybeCloseConnection(loop, conn);
                 return;
@@ -151,7 +143,7 @@ pub fn Handler(comptime Ctx: type) type {
                         Ctx.closeConnection(loop, conn, .internal_error, "关闭 DROP stream 失败");
                         return;
                     };
-                    // resetStream 后 state 可能已释放，只保留 connection 级刷新。
+                    // resetStream may have released the stream state.
                     conn.finishInflightQuery();
                     if (touch_after) touchConnectionAfterResult(loop, conn);
                     return;

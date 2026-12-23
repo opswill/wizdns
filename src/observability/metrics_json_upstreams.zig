@@ -90,11 +90,7 @@ fn writeUpstreamJson(upstream: metrics.UpstreamSnapshot, writer: anytype) !void 
         upstream.circuit_open_total,
         upstream.connection_reuse_total,
     });
-    for (upstream.responses_by_rcode, 0..) |count, rcode_idx| {
-        if (rcode_idx != 0) try writer.writeAll(",");
-        try writeJsonString(writer, @as(metrics.RcodeBucket, @fromBackingInt(@intCast(rcode_idx))).asString());
-        try writer.print(":{d}", .{count});
-    }
+    try json_writer.writeBucketCounts(writer, metrics.RcodeBucket, &upstream.responses_by_rcode);
     try writer.writeAll("}}");
 }
 

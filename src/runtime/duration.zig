@@ -1,8 +1,7 @@
-// resources/source/duration.zig - remote resource interval and timeout parsing
+// Checked interval and timeout conversion from decimal values with unit suffixes.
 const std = @import("std");
 
 const DurationParseError = error{InvalidDuration};
-pub const DEFAULT_TIMEOUT_MS: u64 = 30 * std.time.ms_per_s;
 
 fn parseUnitValue(comptime T: type, text: []const u8, comptime units: anytype) DurationParseError!T {
     if (text.len < 2) return error.InvalidDuration;

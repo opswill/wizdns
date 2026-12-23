@@ -60,3 +60,43 @@ test "logger rotation: retention handles missing archives and retries failed del
         archive.close(io);
     }
 }
+
+test "logger rotation: mixed archive formats retain the latest timestamp" {
+    var dir = tmpdir.Tmp.init();
+    defer dir.deinit();
+    const io = std.testing.io;
+    const path = try dir.pathAlloc(std.testing.allocator, "rotate.log");
+    defer std.testing.allocator.free(path);
+    const recent = "rotate.log.2026-12-01_00-00-00.001.gz";
+    const old = "rotate.log.20260101-000000-001.gz";
+    try tmpdir.writeFile(dir.dir(), recent, "recent");
+    try tmpdir.writeFile(dir.dir(), old, "old");
+    const logger = try wizdns.observability.logger.Logger.init(io, std.testing.allocator, .err, path, .{ .daily = true, .max_files = 1 });
+    logger.deinit();
+    const file = try dir.dir().openFile(io, recent, .{});
+    file.close(io);
+    try std.testing.expectError(error.FileNotFound, dir.dir().openFile(io, old, .{}));
+}
+
+test "logger rotation: retention ignores invalid archive sequence names" {
+    var dir = tmpdir.Tmp.init();
+    defer dir.deinit();
+    const io = std.testing.io;
+    const path = try dir.pathAlloc(std.testing.allocator, "rotate.log");
+    defer std.testing.allocator.free(path);
+    const unrelated = [_][]const u8{
+        "rotate.log.20250101-000000-1_2.gz",
+        "rotate.log.20250101-000000-+12",
+        "rotate.log.20250101-000000-000",
+        "rotate.log.20250101-000000-1.gz",
+        "rotate.log.20250101-000000-0001.gz",
+    };
+    for (unrelated) |name| try tmpdir.writeFile(dir.dir(), name, "unrelated");
+    try tmpdir.writeFile(dir.dir(), "rotate.log.20260101-000000-001.gz", "archive");
+    const logger = try wizdns.observability.logger.Logger.init(io, std.testing.allocator, .err, path, .{ .daily = true, .max_files = 1 });
+    logger.deinit();
+    for (unrelated) |name| {
+        const file = try dir.dir().openFile(io, name, .{});
+        file.close(io);
+    }
+}

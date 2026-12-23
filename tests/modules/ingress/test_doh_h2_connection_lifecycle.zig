@@ -42,7 +42,9 @@ const Io = h2.h2_connection_io.Handler(struct {
         _ = loop.connections_index.remove(conn);
         std.testing.allocator.destroy(conn);
     }
-    pub fn flushSendNonBlocking(_: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
+    pub fn flushSendNonBlocking(_: anytype, _: anytype, _: anytype, _: anytype, wait: *h2.h2_policy.PendingSendWait, _: anytype) !void {
+        wait.* = .none;
+    }
 });
 
 test "HTTP2 buffered reader stops after EOF destroys the connection" {
@@ -56,7 +58,7 @@ test "HTTP2 buffered reader stops after EOF destroys the connection" {
         return err;
     };
     defer if (loop.connections_index.remove(conn)) std.testing.allocator.destroy(conn);
-    try Io.driveBufferedPlaintext(&loop, conn, &.{});
+    try Io.driveBufferedPlaintext(&loop, conn);
     try std.testing.expectEqual(@as(usize, 0), storage.used);
 }
 
@@ -68,14 +70,45 @@ test "HTTP2 readable notification consumes separate records before returning to 
     var conn: Conn = .{};
     try std.testing.expectEqual(@as(c_int, 0), nghttp2.nghttp2_session_server_new2(&conn.session, callbacks, null, null));
     defer nghttp2.nghttp2_session_del(conn.session);
+    var invalid: Conn = .{};
+    try std.testing.expectEqual(@as(c_int, 0), nghttp2.nghttp2_session_server_new2(&invalid.session, callbacks, null, null));
+    defer nghttp2.nghttp2_session_del(invalid.session);
+    invalid.tls_session.records = &.{ "PRI * HTTP/", "1.1\r\n\r\nSM\r\n\r\n" };
+
     const settings = [_]u8{ 0, 0, 0, 4, 0, 0, 0, 0, 0 };
     conn.tls_session.records = &.{ "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", &settings };
     const storage = try ConnectionStorage.create(std.testing.allocator, 1);
     defer storage.destroy();
     var loop: Loop = .{ .connections_index = ConnectionIndex.initShared(storage) };
+    try std.testing.expectError(error.Http2RecvFailed, Io.driveReadable(&loop, &invalid));
     try Io.driveReadable(&loop, &conn);
     var output: ?[*]const u8 = null;
     const n = nghttp2.nghttp2_session_mem_send2(conn.session, &output);
     try std.testing.expectEqual(@as(isize, 9), n);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 4, 1, 0, 0, 0, 0 }, output.?[0..9]);
+}
+
+test "HTTP2 readable notification resumes a TLS write even without application data" {
+    var conn: Conn = .{ .pending_send_wait = .read };
+    conn.tls_session.records = &.{};
+    var loop: Loop = .{ .connections_index = undefined };
+    try Io.driveReadable(&loop, &conn);
+    try std.testing.expectEqual(.none, conn.pending_send_wait);
+    try std.testing.expectEqual(.read, conn.read_wait_io);
+}
+
+test "HTTP2 readable notification closes a peer-closed connection after flushing a read-blocked write" {
+    const storage = try ConnectionStorage.create(std.testing.allocator, 1);
+    defer storage.destroy();
+    var loop: Loop = .{ .connections_index = ConnectionIndex.initShared(storage) };
+    const conn = try std.testing.allocator.create(Conn);
+    conn.* = .{ .peer_closed = true, .pending_send_wait = .read };
+    conn.tls_session.records = &.{};
+    loop.connections_index.add(conn) catch |err| {
+        std.testing.allocator.destroy(conn);
+        return err;
+    };
+    defer if (loop.connections_index.remove(conn)) std.testing.allocator.destroy(conn);
+    try Io.driveReadable(&loop, conn);
+    try std.testing.expectEqual(@as(usize, 0), storage.used);
 }

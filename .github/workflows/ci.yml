@@ -65,82 +65,10 @@ jobs:
       - name: Check formatting
         if: runner.os == 'Linux'
         run: zig build format -Dfmt-check=true
-      - name: Check runner architecture and set dependency parallelism
-        run: |
-          read -ra targets <<< "$BUILD_TARGETS"
-          ((${#targets[@]} > 0)) || { echo 'No CI targets configured' >&2; exit 1; }
-          for triple in "${targets[@]}"; do
-            case "$RUNNER_OS/$RUNNER_ARCH/$triple" in
-              Linux/X64/x86_64-linux-gnu|Linux/X64/x86_64-linux-musl) ;;
-              Windows/X64/x86_64-windows-gnu|macOS/ARM64/aarch64-macos) ;;
-              *) echo "Cannot run native tests for $triple on $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
-            esac
-          done
-          case "$RUNNER_OS" in
-            Linux) jobs=$(nproc) ;;
-            Windows) jobs=$NUMBER_OF_PROCESSORS ;;
-            macOS) jobs=$(sysctl -n hw.logicalcpu) ;;
-          esac
-          [[ "$jobs" =~ ^[1-9][0-9]*$ ]]
-          if ((jobs > 4)); then jobs=4; fi
-          printf 'WIZDNS_DEPS_JOBS=%s\n' "$jobs" >> "$GITHUB_ENV"
-      - name: Configure macOS SDK
-        if: runner.os == 'macOS'
-        run: |
-          sdk=$(xcrun --sdk macosx --show-sdk-path)
-          [[ -d "$sdk" ]] || { echo "Invalid macOS SDK path: $sdk" >&2; exit 1; }
-          printf 'MACOS_SDK=%s\nMACOSX_DEPLOYMENT_TARGET=13.0\n' "$sdk" >> "$GITHUB_ENV"
-      - name: Compute dependency fingerprint
-        id: fingerprint
-        run: |
-          read -ra targets <<< "$BUILD_TARGETS"
-          hashes=()
-          paths=()
-          for triple in "${targets[@]}"; do
-            args=("-Dtarget=$triple")
-            if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
-            hash=$(zig build deps-fingerprint "${args[@]}")
-            [[ "$hash" =~ ^[[:xdigit:]]{64}$ ]] || { echo "Invalid dependency fingerprint for $triple: $hash" >&2; exit 1; }
-            hashes+=("$hash")
-            paths+=("deps/install/$triple")
-          done
-          {
-            (IFS=-; printf 'hash=%s\n' "${hashes[*]}")
-            printf '%s\n' 'paths<<END_PATHS' "${paths[@]}" 'END_PATHS'
-          } >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v5
-        id: deps-cache
+      - uses: ./.github/actions/prepare-test-runner
         with:
-          path: ${{ steps.fingerprint.outputs.paths }}
-          key: wizdns-ci-deps-v7-${{ matrix.runner }}-${{ runner.arch }}-${{ steps.fingerprint.outputs.hash }}
-      - uses: ./.github/actions/setup-c-tools
-        with:
-          nasm: ${{ runner.os == 'Windows' && steps.deps-cache.outputs.cache-hit != 'true' }}
-          strace: ${{ runner.os == 'Linux' }}
-      - uses: ./.github/actions/restore-dep-sources
-        if: steps.deps-cache.outputs.cache-hit != 'true'
-      - name: Build dependencies from prepared sources
-        if: steps.deps-cache.outputs.cache-hit != 'true'
-        run: |
-          read -ra targets <<< "$BUILD_TARGETS"
-          for triple in "${targets[@]}"; do
-            args=("-Dtarget=$triple")
-            if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
-            zig build deps "${args[@]}"
-          done
-      - name: Verify installed dependencies
-        run: |
-          read -ra targets <<< "$BUILD_TARGETS"
-          for triple in "${targets[@]}"; do
-            args=("-Dtarget=$triple")
-            if [[ -n "${MACOS_SDK:-}" ]]; then args+=("-Dsysroot=$MACOS_SDK"); fi
-            zig build deps-verify "${args[@]}"
-          done
-      - uses: actions/cache/save@v5
-        if: steps.deps-cache.outputs.cache-hit != 'true'
-        with:
-          path: ${{ steps.fingerprint.outputs.paths }}
-          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+          runner: ${{ matrix.runner }}
+          always-setup-tools: 'true'
       - name: Run all test suites
         run: |
           read -ra targets <<< "$BUILD_TARGETS"

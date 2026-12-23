@@ -50,15 +50,22 @@ pub fn skipName(dns_packet: []const u8, pos: *usize) !void {
 
 /// Decompresses and validates a DNS name, advancing `pos` past the wire-format name.
 pub fn reconstructNameInto(dns_packet: []const u8, pos: *usize, out: []u8) ![]const u8 {
-    return reconstructName(dns_packet, pos, out, false);
+    return reconstructName(dns_packet, pos, out, .text);
 }
 
 /// Decompresses a name while preserving label boundaries and folding ASCII case.
 pub fn canonicalNameInto(dns_packet: []const u8, pos: *usize, out: []u8) ![]const u8 {
-    return reconstructName(dns_packet, pos, out, true);
+    return reconstructName(dns_packet, pos, out, .canonical);
 }
 
-fn reconstructName(dns_packet: []const u8, pos: *usize, out: []u8, comptime canonical: bool) ![]const u8 {
+pub fn uncompressedNameInto(dns_packet: []const u8, pos: *usize, out: []u8) ![]const u8 {
+    return reconstructName(dns_packet, pos, out, .wire);
+}
+
+const NameFormat = enum { text, wire, canonical };
+
+fn reconstructName(dns_packet: []const u8, pos: *usize, out: []u8, comptime format: NameFormat) ![]const u8 {
+    const wire = format != .text;
     var out_len: usize = 0;
     var current = pos.*;
     var jumped = false;
@@ -88,18 +95,18 @@ fn reconstructName(dns_packet: []const u8, pos: *usize, out: []u8, comptime cano
         }
         if ((len & 0xc0) != 0) return error.InvalidLabelType;
 
-        const separator_len: usize = if (canonical) 1 else @intFromBool(out_len != 0);
-        const max_len = if (canonical) dns_name.MAX_WIRE_BYTES - 1 else dns_name.MAX_TEXT_BYTES;
+        const separator_len: usize = if (wire) 1 else @intFromBool(out_len != 0);
+        const max_len = if (wire) dns_name.MAX_WIRE_BYTES - 1 else dns_name.MAX_TEXT_BYTES;
         if (out_len + separator_len + len > @min(out.len, max_len)) return error.NameTooLong;
         if (separator_len != 0) {
-            out[out_len] = if (canonical) len else '.';
+            out[out_len] = if (wire) len else '.';
             out_len += 1;
         }
 
         current += 1;
         if (current + len > dns_packet.len) return error.PacketTooShort;
         @memcpy(out[out_len .. out_len + len], dns_packet[current .. current + len]);
-        if (canonical) for (out[out_len .. out_len + len]) |*ch| {
+        if (format == .canonical) for (out[out_len .. out_len + len]) |*ch| {
             ch.* = std.ascii.toLower(ch.*);
         };
         out_len += len;
@@ -107,7 +114,7 @@ fn reconstructName(dns_packet: []const u8, pos: *usize, out: []u8, comptime cano
     }
 
     if (!jumped) pos.* = current;
-    if (canonical) {
+    if (wire) {
         if (out_len >= out.len) return error.NameTooLong;
         out[out_len] = 0;
         return out[0 .. out_len + 1];
@@ -172,7 +179,11 @@ pub fn skipResourceRecord(dns_packet: []const u8, pos: *usize) !void {
 pub fn scanResourceRecord(dns_packet: []const u8, pos: *usize) !ResourceRecordInfo {
     const start = pos.*;
     try skipName(dns_packet, pos);
+    return scanRecordAfterName(dns_packet, start, pos);
+}
 
+/// The caller has already decoded the owner starting at `start`.
+pub fn scanRecordAfterName(dns_packet: []const u8, start: usize, pos: *usize) !ResourceRecordInfo {
     if (pos.* + 10 > dns_packet.len) return error.PacketTooShort;
 
     const rtype = std.mem.readInt(u16, dns_packet[pos.*..][0..2], .big);

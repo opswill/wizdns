@@ -17,6 +17,16 @@ const startup = wizdns.runtime.startup_latch;
 const dns_resolve = compat.dns_resolve;
 const process = @import("../../support/core/process_runner.zig");
 
+fn initCollector() !*metrics_lib.MetricsCollector {
+    const listeners = [_]config_types.Listener{.{
+        .name = "udp-main",
+        .protocol = "udp",
+        .address = "127.0.0.1",
+        .port = 5353,
+    }};
+    return metrics_lib.MetricsCollector.init(std.testing.io, std.testing.allocator, &listeners, &.{}, &.{});
+}
+
 test "ingress.metrics_http: parse request path" {
     try std.testing.expectEqualStrings("/metrics", try metrics_http_response.parseRequestPath("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"));
     try std.testing.expectEqualStrings("/stats", try metrics_http_response.parseRequestPath("GET /stats HTTP/1.1\r\n\r\n"));
@@ -31,13 +41,7 @@ test "ingress.metrics_http: parse request path rejects invalid methods and malfo
 }
 
 test "ingress.metrics_http: method not allowed advertises GET" {
-    const listeners = [_]config_types.Listener{.{
-        .name = "udp-main",
-        .protocol = "udp",
-        .address = "127.0.0.1",
-        .port = 5353,
-    }};
-    const collector = try metrics_lib.MetricsCollector.init(std.testing.io, std.testing.allocator, &listeners, &.{}, &.{});
+    const collector = try initCollector();
     defer collector.deinit();
 
     var response: std.ArrayList(u8) = .empty;
@@ -52,6 +56,27 @@ test "ingress.metrics_http: method not allowed advertises GET" {
         "test.metrics_http",
     );
     try std.testing.expect(std.mem.find(u8, response.items, "\r\nAllow: GET\r\n") != null);
+}
+
+test "ingress.metrics_http: snapshot routes reset the response and match the media type" {
+    const collector = try initCollector();
+    defer collector.deinit();
+    var response: std.ArrayList(u8) = .empty;
+    defer response.deinit(std.testing.allocator);
+
+    const Case = struct { request: []const u8, media: []const u8, prefix: []const u8 };
+    for ([_]Case{
+        .{ .request = "GET /metrics HTTP/1.1\r\n\r\n", .media = "text/plain; version=0.0.4", .prefix = "# HELP wizdns_info " },
+        .{ .request = "GET /stats HTTP/1.1\r\n\r\n", .media = "application/json", .prefix = "{\"server\":" },
+    }) |case| {
+        var offset: usize = 17;
+        try metrics_http_response.prepareResponse(std.testing.allocator, &response, &offset, collector, case.request, "test.metrics_http");
+        try std.testing.expectEqual(0, offset);
+        const head, const body = std.mem.cut(u8, response.items, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+        try std.testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.find(u8, head, case.media) != null);
+        try std.testing.expect(std.mem.startsWith(u8, body, case.prefix));
+    }
 }
 
 test "ingress.metrics_http: route classification" {
@@ -100,13 +125,7 @@ test "ingress.metrics_http: slow client does not block health request" {
     defer compat_signal.deinit();
 
     const allocator = std.testing.allocator;
-    const listeners = [_]config_types.Listener{.{
-        .name = "udp-main",
-        .protocol = "udp",
-        .address = "127.0.0.1",
-        .port = 5353,
-    }};
-    const collector = try metrics_lib.MetricsCollector.init(std.testing.io, allocator, &listeners, &.{}, &.{});
+    const collector = try initCollector();
     defer collector.deinit();
 
     const port = try process.pickEphemeralTcpPort();
@@ -128,6 +147,10 @@ test "ingress.metrics_http: slow client does not block health request" {
     defer compat_socket.close(slow_sock);
     try compat_net.sendAll(slow_sock, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n", compat_net.makeDeadlineNs(1000));
 
+    // Leave an idle connection open through listener shutdown.
+    const idle_sock = try connectLoopback(addr);
+    defer compat_socket.close(idle_sock);
+
     const health_sock = try connectLoopback(addr);
     defer compat_socket.close(health_sock);
     try compat_net.sendAll(health_sock, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", compat_net.makeDeadlineNs(1000));
@@ -146,6 +169,9 @@ test "ingress.metrics_http: slow client does not block health request" {
     server.join();
     server_joined = true;
     try std.testing.expect(server_err == null);
+    var idle = [_]compat_poll.pollfd{.{ .fd = idle_sock, .events = @intCast(compat_poll.POLL.IN), .revents = 0 }};
+    try std.testing.expectEqual(1, try compat_poll.poll(&idle, 1000));
+    try std.testing.expectEqual(0, try compat_net.recv(idle_sock, &buf, 0));
 }
 
 test "ingress.metrics_http: oversized request headers return 431" {
@@ -153,13 +179,7 @@ test "ingress.metrics_http: oversized request headers return 431" {
     defer compat_signal.deinit();
 
     const allocator = std.testing.allocator;
-    const listeners = [_]config_types.Listener{.{
-        .name = "udp-main",
-        .protocol = "udp",
-        .address = "127.0.0.1",
-        .port = 5353,
-    }};
-    const collector = try metrics_lib.MetricsCollector.init(std.testing.io, allocator, &listeners, &.{}, &.{});
+    const collector = try initCollector();
     defer collector.deinit();
 
     const port = try process.pickEphemeralTcpPort();
@@ -212,13 +232,7 @@ test "ingress.metrics_http: listener failure requests process stop" {
     try compat_socket.getsockname(occupied, @ptrCast(&local_storage), &local_len);
     const occupied_addr = dns_resolve.Address{ .storage = local_storage, .len = local_len };
 
-    const listeners = [_]config_types.Listener{.{
-        .name = "udp-main",
-        .protocol = "udp",
-        .address = "127.0.0.1",
-        .port = 5353,
-    }};
-    const collector = try metrics_lib.MetricsCollector.init(std.testing.io, std.testing.allocator, &listeners, &.{}, &.{});
+    const collector = try initCollector();
     defer collector.deinit();
 
     var startup_latch = try wizdns.runtime.startup_latch.StartupLatch.init();

@@ -8,7 +8,7 @@ const ResponseBody = @import("wizdns").runtime.response_body.ResponseBody;
 const RuntimeMetrics = @import("wizdns").runtime.metrics.RuntimeMetrics;
 
 const FakePhase = enum {
-    reading,
+    reading_len,
     waiting_query,
     writing,
 };
@@ -19,14 +19,23 @@ const FakeConn = struct {
     response_body_owner: ResponseBody = .empty,
     response_body: []const u8 = &[_]u8{},
     response_body_off: usize = 99,
-    phase: FakePhase = .reading,
+    phase: FakePhase = .reading_len,
     deadline_ns: ?u64 = null,
     cleaned: bool = false,
+    closed: std.atomic.Value(bool) = .init(false),
+    current_request_id: [8]u8 = @splat(0),
+    written: usize = 0,
+    calls: usize = 0,
     write_interest: bool = false,
     query_refs: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     pub fn cleanupResponse(self: *FakeConn) void {
         self.cleaned = true;
+        self.response_body_owner.deinit();
+    }
+
+    pub fn setReadInterest(self: *FakeConn) void {
+        self.write_interest = false;
     }
 
     pub fn setWriteInterest(self: *FakeConn) void {
@@ -113,6 +122,41 @@ test "ingress.dns_stream.length_prefixed: prepares length-prefixed response" {
     try std.testing.expect(conn.write_interest);
 }
 
+test "DNS stream short writes resume across the prefix and TLS read backpressure" {
+    const Driver = struct {
+        fn write(conn: *FakeConn, bytes: []const u8) !usize {
+            conn.calls += 1;
+            switch (conn.calls) {
+                1 => return error.Interrupted,
+                3 => return error.WouldBlockRead,
+                5 => return error.WouldBlock,
+                else => {},
+            }
+            const expected = "\x00\x04abcd";
+            try std.testing.expectEqualStrings(expected[conn.written..], bytes);
+            const n = @min(bytes.len, if (conn.written == 0) @as(usize, 1) else 2);
+            conn.written += n;
+            return n;
+        }
+
+        fn update(_: *FakePoller, _: *FakeConn) !void {}
+        fn close(_: *FakePoller, _: *FakeConn, _: anytype, _: []const u8) void {
+            unreachable;
+        }
+    };
+    var runtime: FakeRuntime = .{};
+    var poller: FakePoller = .{ .runtime = &runtime };
+    var conn: FakeConn = .{};
+    var body = ResponseBody.borrowed("abcd");
+    try dns_stream_listener.beginLengthPrefixedResponseBody(FakeConn, &conn, &body, 1234);
+    for ([_]usize{ 1, 3, 6 }) |written| {
+        dns_stream_listener.driveLengthPrefixedWritable(FakePoller, FakeConn, &poller, &conn, "test.stream", "tcp", Driver.write, Driver.update, Driver.close);
+        try std.testing.expectEqual(written, conn.written);
+        try std.testing.expectEqual(written == 3, conn.write_interest);
+        try std.testing.expectEqual(if (written == 6) FakePhase.reading_len else FakePhase.writing, conn.phase);
+    }
+}
+
 test "ingress.dns_stream.length_prefixed: moves response body owner" {
     var conn = FakeConn{};
     const bytes = try std.testing.allocator.dupe(u8, "owned");
@@ -133,7 +177,7 @@ test "ingress.dns_stream.length_prefixed: rejects response larger than DNS TCP f
     var response_body = ResponseBody.borrowed(body);
     try std.testing.expectError(error.ResponseTooLarge, dns_stream_listener.beginLengthPrefixedResponseBody(FakeConn, &conn, &response_body, 1234));
     try std.testing.expect(!conn.cleaned);
-    try std.testing.expectEqual(FakePhase.reading, conn.phase);
+    try std.testing.expectEqual(FakePhase.reading_len, conn.phase);
 }
 
 test "ingress.dns_stream.length_prefixed: failed wait registration rolls back query reference" {

@@ -24,7 +24,6 @@ test "config.loader: reply record ttl defaults to 300" {
     var t = tmpdir.Tmp.init();
     defer t.deinit();
 
-    // 中文说明：reply 未指定 ttl，RR 也未指定 ttl => 默认 300。
     try tmpdir.writeFile(t.dir(), "config.json",
         \\
         \\{
@@ -78,7 +77,6 @@ test "config.loader: reply ttl provides default for records" {
     var t = tmpdir.Tmp.init();
     defer t.deinit();
 
-    // 中文说明：reply.ttl=600，RR 未指定 ttl => RR.ttl=600。
     try tmpdir.writeFile(t.dir(), "config.json",
         \\
         \\{
@@ -133,7 +131,6 @@ test "config.loader: record ttl overrides reply ttl" {
     var t = tmpdir.Tmp.init();
     defer t.deinit();
 
-    // 中文说明：reply.ttl=600，但 RR.ttl=10 => 以 RR.ttl 为准。
     try tmpdir.writeFile(t.dir(), "config.json",
         \\
         \\{

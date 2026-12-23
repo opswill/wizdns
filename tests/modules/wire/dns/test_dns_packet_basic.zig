@@ -9,9 +9,8 @@ fn buildQueryTwoQuestionsCompressed(allocator: std.mem.Allocator) !struct {
     packet: []u8,
     second_name_offset: usize,
 } {
-    // 构造一个带压缩指针的 DNS Query（QDCOUNT=2）：
-    // - Q1: example.com
-    // - Q2: www + pointer -> example.com（指向 Q1 的 name 起始偏移 12）
+    // First question: example.com.
+    // The second question points back to example.com.
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -50,8 +49,6 @@ fn buildQueryTwoQuestionsCompressed(allocator: std.mem.Allocator) !struct {
 }
 
 fn buildQuerySingle(allocator: std.mem.Allocator, id: u16, qname: []const u8, qtype: u16) ![]u8 {
-    // 构造最小 DNS Query：Header(12) + QNAME + QTYPE + QCLASS(IN)
-    // 中文说明：这里不依赖外部网络/库，保证 fast 测试确定性。
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -113,14 +110,12 @@ test "protocol.dns: parseQuery + reconstructName supports compression pointer" {
     try std.testing.expectEqual(@as(u16, 0x1234), header.id);
     try std.testing.expectEqual(@as(u16, 2), header.qdcount);
 
-    // parseQuery 只解析第一个 Question
     const q1 = try dns.parseQuery(built.packet, allocator);
     defer allocator.free(q1.name);
     try std.testing.expectEqualStrings("example.com", q1.name);
     try std.testing.expectEqual(@as(u16, 1), q1.qtype);
     try std.testing.expectEqual(@as(u16, 1), q1.class);
 
-    // 手动从第二个 Question 起始位置重建域名，验证压缩指针
     var pos: usize = built.second_name_offset;
     const q2_name = try dns.reconstructName(built.packet, &pos, allocator);
     defer allocator.free(q2_name);
@@ -472,4 +467,51 @@ test "UDP truncation requires only the emitted header and question capacity" {
     try std.testing.expectError(error.InvalidDnsResponse, dns.truncateResponseForUdp(&response, 11, &output));
     const unchanged = try dns.truncateResponseForUdp(&response, response.len, output[0..0]);
     try std.testing.expectEqual(response[0..].ptr, unchanged.ptr);
+}
+
+test "DNS presentation names preserve aliases and unknown wire values" {
+    const Type = dns.rr_types.QueryType;
+    const Code = dns.rcode.ResponseCode;
+    const Record = dns.response_record.ResponseRecordType;
+    for (std.enums.values(Type)) |t| try std.testing.expectEqual(t, Type.fromString(t.toString()).?);
+    for (std.enums.values(Code)) |c| try std.testing.expectEqual(c, Code.fromString(c.toString()).?);
+    for (std.enums.values(Record)) |r| try std.testing.expectEqual(r, Record.fromUpperString(@tagName(r)).?);
+    try std.testing.expectEqual(Type.ANY, Type.fromString(" * ").?);
+    try std.testing.expectEqual(Type.NSAP_PTR, Type.fromString("nsap_ptr").?);
+    try std.testing.expectEqualStrings("NSAP-PTR", Type.NSAP_PTR.toString());
+    try std.testing.expectEqualStrings("UNKNOWN", Type.fromString("type65535").?.toString());
+    try std.testing.expectEqualStrings("UNKNOWN", Code.fromU8(15).?.toString());
+    try std.testing.expect(Type.fromString("TYPE65536") == null);
+    try std.testing.expect(Record.fromUpperString("aaaa") == null);
+    try std.testing.expectEqual(Record.AAAA, Record.fromString("aAaA").?);
+}
+
+test "DNS BADVERS preserves only complete questions and emits a version zero OPT" {
+    const allocator = std.testing.allocator;
+    const query = [_]u8{ 0x12, 0x34, 0x29, 0xff, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'A', 0, 0, 1, 0, 1 };
+    const opt = [_]u8{ 0, 0, 41, 4, 208, 1, 0, 0, 0, 0, 0 };
+    for ([_]usize{ 12, query.len - 1, query.len }) |len| {
+        const response = try dns.buildBadVersResponse(query[0..len], allocator);
+        defer allocator.free(response);
+        const complete = len == query.len;
+        const end: usize = if (complete) query.len else 12;
+        try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x34, 0xa9, 0, 0, @intFromBool(complete), 0, 0, 0, 0, 0, 1 }, response[0..12]);
+        try std.testing.expectEqualSlices(u8, query[12..end], response[12..end]);
+        try std.testing.expectEqualSlices(u8, &opt, response[end..]);
+    }
+}
+
+test "DNS hosts and explicit replies use the same flags and question" {
+    const allocator = std.testing.allocator;
+    const query = [_]u8{ 0x12, 0x34, 0x2b, 0xff, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'A', 0, 0, 1, 0, 1 };
+    const flags = dns.ReplyFlags{ .aa = true, .ra = true, .ad = true, .cd = true };
+    const hosts = try dns.buildHostsResponseWithOptions(&query, &.{"192.0.2.1"}, 1, flags, 30, allocator);
+    defer allocator.free(hosts);
+    const reply = try dns.buildReplyResponse(&query, 0, flags, &.{
+        .{ .name = "", .rtype = .A, .ttl = 30, .rdata = .{ .A = .{ 192, 0, 2, 1 } } },
+    }, &.{}, &.{}, allocator);
+    defer allocator.free(reply);
+    try std.testing.expectEqualSlices(u8, hosts, reply);
+    try std.testing.expectEqual(@as(u16, 0xadb0), std.mem.readInt(u16, reply[2..4], .big));
+    try std.testing.expectEqualSlices(u8, query[12..], reply[12..query.len]);
 }

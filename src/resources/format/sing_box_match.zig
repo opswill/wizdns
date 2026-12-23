@@ -6,7 +6,6 @@ const logger = @import("../../observability/logger.zig");
 const platform = @import("../../platform/mod.zig");
 const dns_name = @import("../../wire/dns/mod.zig").name;
 const dns_resolve = platform.compat.dns_resolve;
-const socket = platform.compat.socket;
 const pcre2 = platform.bindings.regex;
 const srs_matcher = @import("../query/matcher.zig");
 
@@ -256,11 +255,9 @@ fn matchAddrInSplitRanges(
     ranges_v6: []const types.AddrRangeV6,
     query_addr: dns_resolve.Address,
 ) bool {
-    var buf: [16]u8 = undefined;
-    const info = addrToBytes(query_addr, &buf) orelse return false;
-
-    if (info.family == 4) {
-        const query = bytesToU32(buf[0..4]);
+    const ip = query_addr.getIpBytes() catch return false;
+    if (ip == .ip4) {
+        const query = std.mem.readInt(u32, &ip.ip4, .big);
         var low: usize = 0;
         var high = ranges_v4.len;
         while (low < high) {
@@ -270,7 +267,7 @@ fn matchAddrInSplitRanges(
         return low != 0 and query <= ranges_v4[low - 1].to;
     }
 
-    const query_slice = buf[0..16];
+    const query_slice = &ip.ip6;
     var low: usize = 0;
     var high = ranges_v6.len;
     while (low < high) {
@@ -278,27 +275,4 @@ fn matchAddrInSplitRanges(
         if (std.mem.order(u8, &ranges_v6[mid].from, query_slice) != .gt) low = mid + 1 else high = mid;
     }
     return low != 0 and std.mem.order(u8, query_slice, &ranges_v6[low - 1].to) != .gt;
-}
-
-fn addrToBytes(addr: dns_resolve.Address, out: *[16]u8) ?struct { family: u8, len: usize } {
-    if (addr.family() == socket.AF.INET) {
-        const sin: *const socket.sockaddr_in = @ptrCast(@alignCast(addr.sockaddrConst()));
-        const ip = @as(*const [4]u8, @ptrCast(&sin.addr)).*;
-        @memmove(out[0..4], ip[0..]);
-        return .{ .family = 4, .len = 4 };
-    }
-    if (addr.family() == socket.AF.INET6) {
-        const sin6: *const socket.sockaddr_in6 = @ptrCast(@alignCast(addr.sockaddrConst()));
-        const ip = sin6.addr;
-        @memmove(out[0..16], ip[0..]);
-        return .{ .family = 6, .len = 16 };
-    }
-    return null;
-}
-
-fn bytesToU32(bytes: []const u8) u32 {
-    return (@as(u32, bytes[0]) << 24) |
-        (@as(u32, bytes[1]) << 16) |
-        (@as(u32, bytes[2]) << 8) |
-        @as(u32, bytes[3]);
 }

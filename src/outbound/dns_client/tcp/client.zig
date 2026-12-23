@@ -140,14 +140,10 @@ pub const TcpAsyncDriver = struct {
         }
 
         const fd = self.socket_fd orelse return null;
-        var next = self.requests.inflight.head;
-        while (next) |active| : (next = active.pending_link.next) {
-            if (active.send_off < active.framed_query.len) {
-                interest.write = true;
-            }
-            if (active == self.requests.inflight.head.? and (active.response == null or active.response_off < active.response.?.len)) {
-                interest.read = true;
-            }
+        if (self.requests.inflight.head) |head| {
+            const tail = self.requests.inflight.tail.?;
+            interest.write = tail.send_off < tail.framed_query.len;
+            interest.read = head.response == null or head.response_off < head.response.?.len;
         }
         return .{ .fd = fd, .interest = interest };
     }
@@ -166,44 +162,25 @@ pub const TcpAsyncDriver = struct {
         const has_ready_io = inspect_read or io_ready.writable;
         if (inspect_read and self.requests.pending.len == 0) self.closeIdleIfPeerClosed();
         if (!has_ready_io) self.expireTimedOut(now_ns);
-        const generation_before = self.socket_generation;
-        self.maybeStartNext(now_ns) catch |err| {
+        self.driveTransport(now_ns, io_ready) catch |err| {
             self.failActiveAndPending(err);
-            try self.requests.drain(allocator, out);
-            return;
-        };
-        // maybeStartNext may replace an idle socket after this turn's readiness
-        // was collected for the old fd. Never apply stale readiness to the new
-        // connect; it could be mistaken for connect completion.
-        const connect_ready = if (self.socket_generation != generation_before) async_driver.DriverReady{} else io_ready;
-
-        self.driveConnect(connect_ready.readable or connect_ready.terminal, connect_ready.writable, connect_ready.terminal) catch |err| {
-            self.failActiveAndPending(err);
-            try self.requests.drain(allocator, out);
-            return;
-        };
-        if (self.connecting) {
-            if (has_ready_io) self.expireTimedOut(now_ns);
-            if (self.requests.pending.len == 0 and self.requests.inflight.len == 0) {
-                self.closeSocket();
-            }
-            try self.requests.drain(allocator, out);
-            return;
-        }
-
-        self.maybeStartNext(now_ns) catch |err| {
-            self.failActiveAndPending(err);
-            try self.requests.drain(allocator, out);
-            return;
-        };
-        self.driveIo(now_ns, inspect_read) catch |err| {
-            self.failActiveAndPending(err);
-            try self.requests.drain(allocator, out);
-            return;
+            return self.requests.drain(allocator, out);
         };
         if (has_ready_io) self.expireTimedOut(now_ns);
-        try self.requests.drain(allocator, out);
-        return;
+        if (self.connecting and self.requests.pending.len == 0 and self.requests.inflight.len == 0) self.closeSocket();
+        return self.requests.drain(allocator, out);
+    }
+
+    fn driveTransport(self: *TcpAsyncDriver, now_ns: u64, ready: async_driver.DriverReady) !void {
+        const generation_before = self.socket_generation;
+        try self.maybeStartNext(now_ns);
+        // Readiness for a replaced idle socket cannot complete a new connection.
+        const connect_ready = if (self.socket_generation != generation_before) async_driver.DriverReady{} else ready;
+        try self.driveConnect(connect_ready.readable or connect_ready.terminal, connect_ready.writable, connect_ready.terminal);
+        if (self.connecting) return;
+
+        try self.maybeStartNext(now_ns);
+        try self.driveIo(now_ns, ready.readable or ready.terminal);
     }
 
     fn onTimeoutImpl(
@@ -293,14 +270,11 @@ pub const TcpAsyncDriver = struct {
     fn driveIo(self: *TcpAsyncDriver, now_ns: u64, readable: bool) !void {
         if (!self.connected) return;
         const fd = self.socket_fd orelse return;
-        if (self.requests.inflight.len == 0) return;
 
-        while (self.requests.inflight.len != 0) {
+        while (self.requests.inflight.head) |head| {
             var write_ctx = WriteContext{ .driver = self, .fd = fd, .now_ns = now_ns };
             _ = try framed_dns.flushInflightWrites(self.requests.inflight.head, &write_ctx, writeTcpBytes);
 
-            if (self.requests.inflight.len == 0) break;
-            const head = self.requests.inflight.head.?;
             if (head.send_off < head.framed_query.len) return;
 
             if (!readable and !self.response_reader.hasBuffered()) return;
@@ -361,7 +335,6 @@ pub const TcpAsyncDriver = struct {
                 return;
             },
         };
-        // 发查询前检测对端是否已关闭（FIN 或异常数据）；关闭后 ensureConnected 立即重连。
         self.closeSocket();
     }
 

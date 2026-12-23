@@ -1,4 +1,4 @@
-// runtime/listener/stream_poller.zig - stream 连接事件轮询与任务驱动
+// Stream listener event polling.
 
 const logger = @import("../../observability/logger.zig");
 const platform = @import("../../platform/mod.zig");

@@ -6,7 +6,6 @@ const common = @import("diagnostics.zig");
 
 const SCOPE = "config.parser";
 
-/// 解析 EDNS 值匹配（仅支持 dnssec_ok）
 pub fn parseEdnsMatch(val: std.json.Value, path: []const u8) !types.EdnsValueMatch {
     const obj = switch (val) {
         .object => |o| o,
@@ -17,7 +16,6 @@ pub fn parseEdnsMatch(val: std.json.Value, path: []const u8) !types.EdnsValueMat
     };
 
     var match = types.EdnsValueMatch{};
-    var has_any_field = false;
 
     var it = obj.iterator();
     while (it.next()) |entry| {
@@ -31,7 +29,6 @@ pub fn parseEdnsMatch(val: std.json.Value, path: []const u8) !types.EdnsValueMat
                 return error.InvalidEdnsMatch;
             }
             match.dnssec_ok = field_val.bool;
-            has_any_field = true;
             continue;
         }
 
@@ -39,7 +36,7 @@ pub fn parseEdnsMatch(val: std.json.Value, path: []const u8) !types.EdnsValueMat
         return error.InvalidEdnsMatch;
     }
 
-    if (!has_any_field) {
+    if (obj.count() == 0) {
         common.reportLoadError(SCOPE, path, "edns 值匹配至少需要 dnssec_ok 字段", .{});
         return error.InvalidEdnsMatch;
     }
@@ -52,7 +49,6 @@ pub fn parseEdnsExists(val: std.json.Value, path: []const u8) !types.EdnsExists 
         .bool => |b| return types.EdnsExists{ .present = b },
         .object => |obj| {
             var fields = types.EdnsExistsFields{};
-            var has_any_field = false;
 
             var it = obj.iterator();
             while (it.next()) |entry| {
@@ -67,20 +63,17 @@ pub fn parseEdnsExists(val: std.json.Value, path: []const u8) !types.EdnsExists 
 
                 if (std.mem.eql(u8, key, "ecs")) {
                     fields.ecs = field_val.bool;
-                    has_any_field = true;
                 } else if (std.mem.eql(u8, key, "cookie")) {
                     fields.cookie = field_val.bool;
-                    has_any_field = true;
                 } else if (std.mem.eql(u8, key, "padding")) {
                     fields.padding = field_val.bool;
-                    has_any_field = true;
                 } else {
                     common.reportLoadError(SCOPE, path, "exists.edns 不支持字段 \"{s}\"（仅允许 ecs/cookie/padding）", .{key});
                     return error.InvalidMatchFormat;
                 }
             }
 
-            if (!has_any_field) {
+            if (obj.count() == 0) {
                 common.reportLoadError(SCOPE, path, "exists.edns 对象至少需要 ecs/cookie/padding 之一", .{});
                 return error.InvalidMatchFormat;
             }
@@ -97,7 +90,6 @@ pub fn parseEdnsExists(val: std.json.Value, path: []const u8) !types.EdnsExists 
 /// Parses modify.set.edns configuration.
 pub fn parseEdnsSet(obj: std.json.ObjectMap, path: []const u8) !types.EdnsSet {
     var edns_set = types.EdnsSet{};
-    var has_any_field = false;
 
     var it = obj.iterator();
     while (it.next()) |entry| {
@@ -111,7 +103,6 @@ pub fn parseEdnsSet(obj: std.json.ObjectMap, path: []const u8) !types.EdnsSet {
         switch (field_val) {
             .string => |str| {
                 edns_set.ecs = str;
-                has_any_field = true;
             },
             else => {
                 var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
@@ -121,7 +112,7 @@ pub fn parseEdnsSet(obj: std.json.ObjectMap, path: []const u8) !types.EdnsSet {
         }
     }
 
-    if (!has_any_field) {
+    if (obj.count() == 0) {
         common.reportLoadError(SCOPE, path, "modify.set.edns 必须至少包含一个字段（ecs）", .{});
         return error.EmptyEdnsModify;
     }

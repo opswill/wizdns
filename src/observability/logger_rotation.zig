@@ -81,31 +81,23 @@ fn isManagedArchivePath(base_name: []const u8, path: []const u8) bool {
         name.len <= base_name.len or name[base_name.len] != '.') return false;
 
     const tail = name[base_name.len + 1 ..];
-    if (std.mem.endsWith(u8, tail, ".archive.gz")) {
-        const stem = tail[0 .. tail.len - ".archive.gz".len];
+    const plain = std.mem.cutSuffix(u8, tail, ".gz") orelse tail;
+    if (std.mem.cutSuffix(u8, plain, ".archive")) |stem| {
         return isPreviousArchiveStem(stem) or isLegacyArchiveStem(stem);
     }
-    if (std.mem.endsWith(u8, tail, ".archive")) {
-        const stem = tail[0 .. tail.len - ".archive".len];
-        return isPreviousArchiveStem(stem) or isLegacyArchiveStem(stem);
-    }
-    if (std.mem.endsWith(u8, tail, ".gz")) {
-        const stem = tail[0 .. tail.len - ".gz".len];
-        return isCurrentArchiveStem(stem) or
-            (stem.len == 23 and isLegacyTimestamp(stem[0..19]) and
-                stem[19] == '.' and allDigits(stem[20..]));
-    }
-    return isCurrentArchiveStem(tail);
-}
-
-fn isCurrentArchiveStem(stem: []const u8) bool {
-    return parseCurrentArchiveStem(stem) != null;
+    if (parseCurrentArchiveStem(plain) != null) return true;
+    return plain.len != tail.len and plain.len == 23 and isLegacyTimestamp(plain[0..19]) and
+        plain[19] == '.' and allDigits(plain[20..]);
 }
 
 fn parseCurrentArchiveStem(stem: []const u8) ?u32 {
-    if (stem.len < 17 or stem[8] != '-' or stem[15] != '-') return null;
+    if (stem.len < 19 or stem[8] != '-' or stem[15] != '-') return null;
     if (!allDigits(stem[0..8]) or !allDigits(stem[9..15])) return null;
-    return std.fmt.parseInt(u32, stem[16..], 10) catch null;
+    // Retention must only delete names the rotation writer can produce.
+    const digits = stem[16..];
+    if (!allDigits(digits) or (digits.len > 3 and digits[0] == '0')) return null;
+    const sequence = std.fmt.parseInt(u32, digits, 10) catch return null;
+    return if (sequence == 0) null else sequence;
 }
 
 fn isPreviousArchiveStem(stem: []const u8) bool {
@@ -170,18 +162,24 @@ pub fn rotateIfNeeded(logger: anytype, incoming_len: usize) void {
         logger.file = null;
     }
 
-    platform.compat.fs.renameFile(logger.io, old_path, plain_archive) catch {
-        reopenFallbackFile(logger, old_path);
+    compat_fs.renameFile(logger.io, old_path, plain_archive) catch {
+        _ = openForAppend(logger, old_path) catch {
+            compat_console.writeAll("[observability.logger] 日志轮转重命名和重新打开活动文件均失败\n");
+            return;
+        };
         compat_console.writeAll("[observability.logger] 日志轮转重命名失败，已回退继续写当前文件\n");
         return;
     };
 
-    logger.file = platform.compat.fs.createFile(logger.io, old_path, .{ .truncate = true, .read = true }) catch {
-        platform.compat.fs.renameFile(logger.io, plain_archive, old_path) catch {
+    logger.file = compat_fs.createFile(logger.io, old_path, .{ .truncate = true, .read = true }) catch {
+        compat_fs.renameFile(logger.io, plain_archive, old_path) catch {
             plain_owned = false;
             trackArchiveAndCleanup(logger, plain_archive);
         };
-        reopenFallbackFile(logger, old_path);
+        _ = openForAppend(logger, old_path) catch {
+            compat_console.writeAll("[observability.logger] 日志轮转后重建和重新打开活动文件均失败\n");
+            return;
+        };
         compat_console.writeAll("[observability.logger] 日志轮转后重建活动文件失败，已尝试回退\n");
         return;
     };
@@ -211,36 +209,22 @@ pub fn rotateIfNeeded(logger: anytype, incoming_len: usize) void {
     }
 }
 
-fn reopenFallbackFile(logger: anytype, path: []const u8) void {
-    const reopened = platform.compat.fs.createFile(logger.io, path, .{ .truncate = false, .read = true }) catch {
-        logger.file = null;
-        return;
-    };
-    const st = reopened.stat(logger.io) catch {
-        // Never fall back to file_pos = 0 because positional writes would overwrite the file header.
-        reopened.close(logger.io);
-        logger.file = null;
-        return;
-    };
-    logger.file = reopened;
-    logger.file_pos = st.size;
+pub fn openForAppend(logger: anytype, path: []const u8) !std.Io.File.Stat {
+    const file = try compat_fs.createFile(logger.io, path, .{ .truncate = false, .read = true });
+    errdefer file.close(logger.io);
+    // Positional writes must never start at zero if stat fails.
+    const stat = try file.stat(logger.io);
+    logger.file = file;
+    logger.file_pos = stat.size;
+    return stat;
 }
 
 fn shouldRotate(logger: anytype, incoming_len: usize) bool {
     const r = logger.rotate orelse return false;
-    if (logger.file == null or logger.output_path == null) return false;
-
-    if (r.daily and logger.file_pos > 0) {
-        const day_now = currentDayKey();
-        if (day_now != r.last_day_key) return true;
-    }
-
-    if (r.max_size_bytes) |max_bytes| {
-        if (logger.file_pos > 0 and
-            (std.math.add(u64, logger.file_pos, @intCast(incoming_len)) catch return true) > max_bytes) return true;
-    }
-
-    return false;
+    if (logger.file == null or logger.output_path == null or logger.file_pos == 0) return false;
+    if (r.daily and currentDayKey() != r.last_day_key) return true;
+    const max_bytes = r.max_size_bytes orelse return false;
+    return (std.math.add(u64, logger.file_pos, @intCast(incoming_len)) catch return true) > max_bytes;
 }
 
 fn currentDayKey() i32 {
@@ -282,7 +266,7 @@ fn currentArchiveSequence(base_name: []const u8, path: []const u8, timestamp: []
         name.len <= base_name.len or name[base_name.len] != '.') return null;
 
     const tail = name[base_name.len + 1 ..];
-    const stem = if (std.mem.endsWith(u8, tail, ".gz")) tail[0 .. tail.len - ".gz".len] else tail;
+    const stem = std.mem.cutSuffix(u8, tail, ".gz") orelse tail;
     const sequence = parseCurrentArchiveStem(stem) orelse return null;
     if (!std.mem.eql(u8, stem[0..timestamp.len], timestamp)) return null;
     return sequence;
@@ -291,10 +275,10 @@ fn currentArchiveSequence(base_name: []const u8, path: []const u8, timestamp: []
 fn compressFileToGzip(logger: anytype, src_path: []const u8, dst_path: []const u8) !void {
     const tmp_path = try logger.allocator.print("{s}.tmp", .{dst_path});
     defer logger.allocator.free(tmp_path);
-    var src = try platform.compat.fs.openFile(logger.io, src_path, .{ .mode = .read_only, .allow_directory = false });
+    var src = try compat_fs.openFile(logger.io, src_path, .{ .mode = .read_only, .allow_directory = false });
     defer src.close(logger.io);
 
-    var dst = try platform.compat.fs.createFile(logger.io, tmp_path, .{ .truncate = true, .read = false });
+    var dst = try compat_fs.createFile(logger.io, tmp_path, .{ .truncate = true, .read = false });
     var closed = false;
     errdefer compat_fs.deleteFile(logger.io, tmp_path) catch {};
     defer if (!closed) dst.close(logger.io);
@@ -338,19 +322,25 @@ fn trackArchiveAndCleanup(logger: anytype, archived_path: []u8) void {
     cleanupArchives(logger);
 }
 
+// Compare both legacy YYYY-MM-DD_HH-MM-SS and compact YYYYMMDD-HHMMSS names.
+fn archiveTimestamp(tail: []const u8) [14]u8 {
+    if (tail[4] == '-') {
+        return tail[0..4].* ++ tail[5..7].* ++ tail[8..10].* ++ tail[11..13].* ++ tail[14..16].* ++ tail[17..19].*;
+    }
+    return tail[0..8].* ++ tail[9..15].*;
+}
+
 fn sortArchives(logger: anytype) void {
     const prefix_len = std.Io.Dir.path.basename(logger.output_path.?).len + 1;
     std.sort.pdq([]u8, logger.archive_files.items, prefix_len, struct {
         fn lessThan(prefix: usize, a: []u8, b: []u8) bool {
             const a_tail = std.Io.Dir.path.basename(a)[prefix..];
             const b_tail = std.Io.Dir.path.basename(b)[prefix..];
-            const a_stem = if (std.mem.endsWith(u8, a_tail, ".gz")) a_tail[0 .. a_tail.len - 3] else a_tail;
-            const b_stem = if (std.mem.endsWith(u8, b_tail, ".gz")) b_tail[0 .. b_tail.len - 3] else b_tail;
-            if (parseCurrentArchiveStem(a_stem)) |a_seq| {
-                if (parseCurrentArchiveStem(b_stem)) |b_seq| {
-                    if (std.mem.eql(u8, a_stem[0..15], b_stem[0..15]) and a_seq != b_seq) return a_seq < b_seq;
-                }
-            }
+            const order = std.mem.order(u8, &archiveTimestamp(a_tail), &archiveTimestamp(b_tail));
+            if (order != .eq) return order == .lt;
+            const a_seq = parseCurrentArchiveStem(std.mem.cutSuffix(u8, a_tail, ".gz") orelse a_tail);
+            const b_seq = parseCurrentArchiveStem(std.mem.cutSuffix(u8, b_tail, ".gz") orelse b_tail);
+            if (a_seq != null and b_seq != null and a_seq != b_seq) return a_seq.? < b_seq.?;
             return std.mem.order(u8, a, b) == .lt;
         }
     }.lessThan);

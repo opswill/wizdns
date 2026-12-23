@@ -9,6 +9,7 @@ const regex_bindings = platform.bindings.regex;
 const rr_types = @import("../wire/dns/rr_types.zig");
 const rcode = @import("../wire/dns/rcode.zig");
 const IpPrefix = @import("../wire/ip_prefix.zig").IpPrefix;
+const UpstreamIndex = @import("validator_upstreams.zig").UpstreamIndex;
 const common = @import("diagnostics.zig");
 
 const SCOPE = "config.validator";
@@ -147,22 +148,18 @@ pub fn validateActionList(
     actions_path: []const u8,
     comptime phase_name: []const u8,
     step_index: usize,
-    comptime is_request: bool,
-    name_set: *const std.StringHashMap(void),
+    upstream_index: *const UpstreamIndex,
     resource_format_map: *const std.StringHashMap(types.ResourceFormat),
     continue_mark_set: *std.StringHashMap(void),
 ) !void {
+    const is_request = comptime std.mem.eql(u8, phase_name, "request");
     if (actions.len == 0) {
         reportError(actions_path, "rule '{s}' 的 " ++ phase_name ++ "[{d}].actions 不能为空", .{ rule_name, step_index });
         return error.NoActions;
     }
 
     const last_action = actions[actions.len - 1];
-    const last_is_continue = switch (last_action) {
-        .@"continue" => true,
-        else => false,
-    };
-    if (!last_action.isTerminating() and !last_is_continue) {
+    if (!last_action.isTerminating() and last_action != .@"continue") {
         reportError(actions_path, "rule '{s}' 的 " ++ phase_name ++ "[{d}] 最后一个 action 必须是终止 action 或 continue", .{ rule_name, step_index });
         return error.LastActionMustBeTerminating;
     }
@@ -176,11 +173,7 @@ pub fn validateActionList(
             return error.InvalidActionForPhase;
         }
 
-        const act_is_continue = switch (act) {
-            .@"continue" => true,
-            else => false,
-        };
-        if (act_is_continue and ai != actions.len - 1) {
+        if (act == .@"continue" and ai != actions.len - 1) {
             var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
             const p = common.formatIndexPath(&pbuf, actions_path, "[{d}]", .{ai});
             reportError(p, "rule '{s}' 的 " ++ phase_name ++ "[{d}] continue 必须是最后一个 action", .{ rule_name, step_index });
@@ -207,6 +200,19 @@ pub fn validateActionList(
                 if (!isValidRcode(reply.rcode)) {
                     reportError(actions_path, "actions[{d}].reply.rcode 非法: {s}", .{ ai, reply.rcode });
                     return error.InvalidRcode;
+                }
+                if (reply.resource) |res_name| {
+                    var buf: [common.MAX_PATH_BUF]u8 = undefined;
+                    const apath = common.formatIndexPath(&buf, actions_path, "[{d}].reply.resource", .{ai});
+                    const prefix = if (is_request) "" else phase_name ++ " ";
+                    const fmt = resource_format_map.get(res_name) orelse {
+                        reportError(apath, "rule '{s}' " ++ prefix ++ "reply 引用了不存在的 resource: {s}", .{ rule_name, res_name });
+                        return error.InvalidResourceReference;
+                    };
+                    if (fmt != .hosts and fmt != .zone_file) {
+                        reportError(apath, "rule '{s}' " ++ prefix ++ "reply.resource 仅支持 hosts/zone_file 格式: {s} (format={s})", .{ rule_name, res_name, @tagName(fmt) });
+                        return error.IncompatibleResourceFormat;
+                    }
                 }
             },
             .modify => |modify| {
@@ -239,36 +245,15 @@ pub fn validateActionList(
                     try continue_mark_set.put(m, {});
                 }
             },
-            else => {},
-        }
-
-        if (is_request and act == .forward) {
-            if (!name_set.contains(act.forward.upstream)) {
-                var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-                var pbuf2: [common.MAX_PATH_BUF]u8 = undefined;
-                const step = common.formatIndexPath(&pbuf, actions_path, "[{d}]", .{ai});
-                const apath = common.formatPath(&pbuf2, step, "forward.upstream", .{});
-                reportError(apath, "rule '{s}' forward 引用了不存在的上游: {s}", .{ rule_name, act.forward.upstream });
-                return error.InvalidReference;
-            }
-        }
-
-        if (act == .reply) {
-            if (act.reply.resource) |res_name| {
-                var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-                var pbuf2: [common.MAX_PATH_BUF]u8 = undefined;
-                const step = common.formatIndexPath(&pbuf, actions_path, "[{d}]", .{ai});
-                const apath = common.formatPath(&pbuf2, step, "reply.resource", .{});
-                const prefix = if (is_request) "" else phase_name ++ " ";
-                const fmt = resource_format_map.get(res_name) orelse {
-                    reportError(apath, "rule '{s}' " ++ prefix ++ "reply 引用了不存在的 resource: {s}", .{ rule_name, res_name });
-                    return error.InvalidResourceReference;
-                };
-                if (fmt != .hosts and fmt != .zone_file) {
-                    reportError(apath, "rule '{s}' " ++ prefix ++ "reply.resource 仅支持 hosts/zone_file 格式: {s} (format={s})", .{ rule_name, res_name, @tagName(fmt) });
-                    return error.IncompatibleResourceFormat;
+            .forward => |forward| {
+                if (!upstream_index.contains(forward.upstream)) {
+                    var buf: [common.MAX_PATH_BUF]u8 = undefined;
+                    const path = common.formatIndexPath(&buf, actions_path, "[{d}].forward.upstream", .{ai});
+                    reportError(path, "rule '{s}' forward 引用了不存在的上游: {s}", .{ rule_name, forward.upstream });
+                    return error.InvalidReference;
                 }
-            }
+            },
+            .accept => {},
         }
     }
 }
@@ -288,12 +273,7 @@ pub fn validateRequestMatchResources(
     }
 
     switch (match) {
-        .@"and" => |matches| {
-            for (matches) |m| {
-                try validateRequestMatchResources(m, resource_format_map, listener_set, rule_path, rule_name, depth + 1);
-            }
-        },
-        .@"or" => |matches| {
+        .@"and", .@"or" => |matches| {
             for (matches) |m| {
                 try validateRequestMatchResources(m, resource_format_map, listener_set, rule_path, rule_name, depth + 1);
             }
@@ -347,12 +327,7 @@ pub fn validateResponseMatchResources(
     }
 
     switch (match) {
-        .@"and" => |matches| {
-            for (matches) |m| {
-                try validateResponseMatchResources(m, resource_format_map, rule_path, rule_name, response_index, depth + 1);
-            }
-        },
-        .@"or" => |matches| {
+        .@"and", .@"or" => |matches| {
             for (matches) |m| {
                 try validateResponseMatchResources(m, resource_format_map, rule_path, rule_name, response_index, depth + 1);
             }

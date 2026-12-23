@@ -159,8 +159,6 @@ test "dependency recipe: staged atomic installs preserve prior artifacts on fail
     try f.write("source/include/openssl/crypto.h", "fixture");
     for ([_][]const u8{ "nghttp2", "ngtcp2", "nghttp3" }) |name| {
         try f.write(try a.print("source/lib/{s}_map.h", .{name}), try a.print("typedef struct {s}_map {{ void *old; }} {s}_map;\n", .{ name, name }));
-    }
-    for ([_][]const u8{ "nghttp2", "nghttp3", "ngtcp2" }) |name| {
         try f.write(try a.print("source/lib/{s}_pq.h", .{name}), "/* Implementation of priority queue */\nvoid *old_queue;\n#endif\n");
     }
     try f.write("source/lib/nghttp3_conn.c",
@@ -317,8 +315,14 @@ test "dependency recipe: staged atomic installs preserve prior artifacts on fail
     _ = try f.success(args);
     _ = try f.success(&.{ paths.deps_tool, "verify", "deps.lock", target, triple, sdk_path });
     try std.testing.expectError(error.FileNotFound, f.read("cmake-invocations.jsonl"));
-    try f.tmp.dir().deleteFile(std.testing.io, install ++ "/lib/libssl.a");
-    try support.failed(try f.run(&.{ paths.deps_tool, "verify", "deps.lock", target, triple, sdk_path }));
+    for ([_][]const u8{ "lib/libssl.a", "include/ngtcp2/ngtcp2_crypto_boringssl.h", "include/nghttp3/version.h" }) |file| {
+        const path = try a.print("{s}/{s}", .{ install, file });
+        try f.tmp.dir().deleteFile(std.testing.io, path);
+        const result = try f.run(&.{ paths.deps_tool, "verify", "deps.lock", target, triple, sdk_path });
+        try support.failed(result);
+        try support.contains(result.stderr, "InvalidDependencyArtifacts");
+        try f.write(path, "fixture");
+    }
 }
 
 test "dependency toolchain: Windows paths and NOCRYPT flags survive CMake reload" {
@@ -371,4 +375,15 @@ test "dependency tree maps: live nodes balance and deletion never allocates" {
     const executable = try f.path(comptime "protocol-tree-map" ++ @import("builtin").target.exeFileExt());
     _ = try f.success(&.{ paths.zig, "cc", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror", "-I.", "tests/build/fixtures/protocol_tree_map.c", "-o", executable });
     _ = try f.success(&.{executable});
+}
+
+test "dependency command: oversized stderr fails while stdout remains open" {
+    var f = try support.Fixture.init();
+    defer f.deinit();
+    const ctx: @import("build_tools").host_io.Context = .{
+        .allocator = f.arena.allocator(),
+        .io = std.testing.io,
+        .env = &f.env,
+    };
+    try std.testing.expectError(error.StreamTooLong, ctx.run(&.{ paths.cmake_fixture, "--oversized-stderr" }));
 }

@@ -31,15 +31,3 @@ pub fn payloadSlice(
     };
     return ptr[0..datalen];
 }
-
-pub fn payloadPtr(
-    scope: []const u8,
-    protocol_label: []const u8,
-    data: [*c]const u8,
-    datalen: usize,
-    callback_name: []const u8,
-    stream_id: i64,
-) ?[*]const u8 {
-    const payload = payloadSlice(scope, protocol_label, data, datalen, callback_name, stream_id) orelse return null;
-    return if (payload.len == 0) (&[_]u8{})[0..].ptr else payload.ptr;
-}

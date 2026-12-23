@@ -1,9 +1,4 @@
-// Windows Winsock 初始化封装（WSAStartup/WSACleanup）
-//
-// 说明：
-// - Windows 上使用任何 Winsock API（socket/connect/send/recv/poll 等）前都必须调用 WSAStartup。
-// - 为了保持 Platform 层一致性，这里提供一个跨平台的 init/deinit：非 Windows 平台为 no-op。
-// - 该模块只负责初始化/反初始化，不引入上层依赖。
+// Winsock initialization and native declarations.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -11,8 +6,6 @@ const console = @import("console.zig");
 
 const windows = std.os.windows;
 
-// 说明：Zig 0.16 的 std.os.windows.ws2_32 仅保留常量与基础类型，
-// 不再暴露 Winsock 函数与部分类型；这里补齐缺失定义，并复用标准库常量。
 const ws2_32 = std.os.windows.ws2_32;
 
 pub const socklen_t = ws2_32.socklen_t;
@@ -45,13 +38,12 @@ pub const pollfd = extern struct {
 };
 
 pub const POLL = struct {
-    // Windows WSAPoll 的事件位与 POSIX poll 不同，
-    // 这里按 winsock2.h 定义提供统一常量，避免传错位导致 WSAEINVAL。
+    // WSAPoll event bits differ from POSIX poll.
     pub const ERR: i16 = 0x0001; // POLLERR
     pub const HUP: i16 = 0x0002; // POLLHUP
     pub const NVAL: i16 = 0x0004; // POLLNVAL
     pub const OUT: i16 = 0x0010; // POLLWRNORM / POLLOUT
-    pub const IN: i16 = 0x0100; // POLLRDNORM（TCP/UDP 主要可读事件）
+    pub const IN: i16 = 0x0100; // POLLRDNORM
 };
 
 pub const WinsockError = enum(c_int) {

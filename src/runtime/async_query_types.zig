@@ -14,7 +14,7 @@ pub const ResultKind = enum {
 pub const AsyncQueryResult = struct {
     kind: ResultKind,
     request_id: [8]u8,
-    // 借用请求缓冲，须在内联回调返回或 owner 释放查询前消费。
+    // Borrowed until the inline callback returns.
     input_query: []const u8 = &[_]u8{},
     response_body: ResponseBody = .empty,
     err: ?anyerror = null,
@@ -70,26 +70,21 @@ pub const CancelFlag = struct {
         return self.canceled.load(order);
     }
 
-    /// 统一的可取消性检查，`flag` 为 null 时视为未取消。
     pub fn isCanceled(flag: ?*CancelFlag) bool {
         const f = flag orelse return false;
         return f.load(.acquire);
     }
 
     pub fn cancel(self: *CancelFlag) void {
-        var cancel_ctx: ?*anyopaque = null;
-        var cancel_fn: ?*const fn (*anyopaque) void = null;
-        var cancel_release_fn: ?*const fn (*anyopaque) void = null;
-
         self.cancel_mutex.lockUncancelable(std.Options.debug_io);
         if (self.canceled.load(.acquire)) {
             self.cancel_mutex.unlock(std.Options.debug_io);
             return;
         }
         self.canceled.store(true, .release);
-        cancel_ctx = self.cancel_ctx;
-        cancel_fn = self.cancel_fn;
-        cancel_release_fn = self.cancel_release_fn;
+        const cancel_ctx = self.cancel_ctx;
+        const cancel_fn = self.cancel_fn;
+        const cancel_release_fn = self.cancel_release_fn;
         if (cancel_ctx) |ctx| self.cancel_retain_fn.?(ctx);
         self.cancel_mutex.unlock(std.Options.debug_io);
 
@@ -107,13 +102,12 @@ pub const CancelFlag = struct {
         retain_fn: *const fn (*anyopaque) void,
         release_fn: *const fn (*anyopaque) void,
     ) void {
-        var call_now = false;
         self.cancel_mutex.lockUncancelable(std.Options.debug_io);
         self.cancel_ctx = ctx;
         self.cancel_fn = func;
         self.cancel_retain_fn = retain_fn;
         self.cancel_release_fn = release_fn;
-        call_now = self.canceled.load(.acquire);
+        const call_now = self.canceled.load(.acquire);
         if (call_now) retain_fn(ctx);
         self.cancel_mutex.unlock(std.Options.debug_io);
 

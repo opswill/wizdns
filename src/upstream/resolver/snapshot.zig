@@ -1,7 +1,9 @@
 // upstream/resolver/snapshot.zig - ProtocolResolver metrics snapshot assembly
 
 const std = @import("std");
+const alpn = @import("../../wire/mod.zig").alpn;
 const platform = @import("../../platform/mod.zig");
+const metrics_atomic = @import("../../observability/metrics_atomic.zig");
 const resolver_metrics = @import("metrics.zig");
 const circuit = @import("circuit.zig");
 const lane_primitives = @import("lanes.zig");
@@ -12,10 +14,14 @@ const RCODE_BUCKET_COUNT: usize = resolver_metrics.RCODE_BUCKET_COUNT;
 const DURATION_BUCKET_COUNT: usize = resolver_metrics.DURATION_BUCKET_COUNT;
 
 pub fn snapshot(self: anytype) resolver_metrics.MetricsSnapshot {
-    const native_storage = switch (self.protocol_type) {
-        .doq, .doh3, .doh => self.runtime_objects,
-        else => null,
+    // Auto prepares every candidate, even when a stream protocol is preferred.
+    const config = &self.protocol_config;
+    const uses_quic = switch (config.protocol) {
+        .doq, .doh3 => true,
+        .doh => if (config.tls_config) |tls| alpn.listenerDohSupportsH3(tls.alpn_protocols) else false,
+        else => false,
     };
+    const native_storage = if (uses_quic) self.runtime_objects else null;
     var connection_reuse_total: u64 = 0;
     var runtime_capacity: lane_primitives.RuntimeCapacitySnapshot = .{};
     var runtime_driver_count: usize = 0;
@@ -23,12 +29,10 @@ pub fn snapshot(self: anytype) resolver_metrics.MetricsSnapshot {
         runtime_driver_count = drivers.len;
         if (self.runtime_lanes.len != 0) {
             for (self.runtime_lanes) |*lane| connection_reuse_total += lane.cached_connection_reuse_total.load(.acquire);
+            runtime_capacity = lane_primitives.snapshotRuntimeCapacity(self.runtime_lanes, @min(drivers.len, self.runtime_lanes.len));
         } else {
             // No owner has started; constructor-owned drivers are still stable.
             for (drivers) |driver| connection_reuse_total += driver.metrics().connection_reuse_total;
-        }
-        if (self.runtime_lanes.len != 0) {
-            runtime_capacity = lane_primitives.snapshotRuntimeCapacity(self.runtime_lanes, @min(drivers.len, self.runtime_lanes.len));
         }
     }
 
@@ -50,14 +54,14 @@ pub fn snapshot(self: anytype) resolver_metrics.MetricsSnapshot {
     return .{
         .protocol = self.display_protocol_type.toString(),
         .requests_total = requests_total,
-        .responses_by_rcode = resolver_metrics.loadAtomicArray(RCODE_BUCKET_COUNT, &self.responses_by_rcode),
-        .request_duration_counts = resolver_metrics.loadAtomicArray(DURATION_BUCKET_COUNT, &self.request_duration_counts),
+        .responses_by_rcode = metrics_atomic.loadAtomicArray(RCODE_BUCKET_COUNT, &self.responses_by_rcode),
+        .request_duration_counts = metrics_atomic.loadAtomicArray(DURATION_BUCKET_COUNT, &self.request_duration_counts),
         .request_duration_sum_ns = self.request_duration_sum_ns.load(.monotonic),
         .request_duration_count = self.request_duration_count.load(.monotonic),
-        .lane_queue_wait_counts = resolver_metrics.loadAtomicArray(DURATION_BUCKET_COUNT, &self.lane_queue_wait_counts),
+        .lane_queue_wait_counts = metrics_atomic.loadAtomicArray(DURATION_BUCKET_COUNT, &self.lane_queue_wait_counts),
         .lane_queue_wait_sum_ns = self.lane_queue_wait_sum_ns.load(.monotonic),
         .lane_queue_wait_count = self.lane_queue_wait_count.load(.monotonic),
-        .lane_completion_latency_counts = resolver_metrics.loadAtomicArray(DURATION_BUCKET_COUNT, &self.lane_completion_latency_counts),
+        .lane_completion_latency_counts = metrics_atomic.loadAtomicArray(DURATION_BUCKET_COUNT, &self.lane_completion_latency_counts),
         .lane_completion_latency_sum_ns = self.lane_completion_latency_sum_ns.load(.monotonic),
         .lane_completion_latency_count = self.lane_completion_latency_count.load(.monotonic),
         .success_total = self.success_total.load(.monotonic),

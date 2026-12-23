@@ -69,21 +69,10 @@ pub const RequestIndex = struct {
     }
 
     pub fn deinit(self: *RequestIndex) void {
-        var qtype_it = self.qtype.iterator();
-        while (qtype_it.next()) |entry| entry.value_ptr.deinit(self.allocator);
-        self.qtype.deinit(self.allocator);
-
-        var listener_it = self.listener.iterator();
-        while (listener_it.next()) |entry| entry.value_ptr.deinit(self.allocator);
-        self.listener.deinit(self.allocator);
-
-        var qname_it = self.qname_full.iterator();
-        while (qname_it.next()) |entry| entry.value_ptr.deinit(self.allocator);
-        self.qname_full.deinit(self.allocator);
-
-        var qname_suffix_it = self.qname_suffix.iterator();
-        while (qname_suffix_it.next()) |entry| entry.value_ptr.deinit(self.allocator);
-        self.qname_suffix.deinit(self.allocator);
+        deinitMap(self.allocator, &self.qtype);
+        deinitMap(self.allocator, &self.listener);
+        deinitMap(self.allocator, &self.qname_full);
+        deinitMap(self.allocator, &self.qname_suffix);
 
         for (self.owned_keys.items) |key| self.allocator.free(key);
         self.owned_keys.deinit(self.allocator);
@@ -105,7 +94,7 @@ pub const RequestIndex = struct {
             if (self.listener.get(listener_name)) |refs| set.add(refs.items);
         }
         if (context.query_domain_lower) |domain| {
-            const normalized = trimDomainTrailingDot(domain);
+            const normalized = request_match.trimDomainTrailingDot(domain);
             if (self.qname_full.get(normalized)) |refs| set.add(refs.items);
             self.addSuffixCandidates(&set, normalized);
         } else if (context.query_domain != null) {
@@ -115,7 +104,7 @@ pub const RequestIndex = struct {
         if (context.query_domain != null or context.query_domain_lower != null) {
             set.add(self.qname_resource_fallback.items);
         }
-        set.skipBeforeRule(start_index);
+        if (start_index != 0) set.skipRule(start_index - 1);
         return set;
     }
 
@@ -134,14 +123,14 @@ pub const RequestIndex = struct {
     fn addQtypes(self: *RequestIndex, qtypes: []const []const u8, ref: StepRef) !void {
         for (qtypes) |qtype_str| {
             const code = packet.rr_types.queryTypeCodeFromString(qtype_str) orelse continue;
-            try appendMapRef(u16, QtypeMap, self.allocator, &self.qtype, code, ref);
+            try appendMapRef(self.allocator, &self.qtype, code, ref);
         }
     }
 
     fn addStrings(self: *RequestIndex, map: *StringMap, values: []const []const u8, ref: StepRef, comptime normalize_domain: bool) !void {
         for (values) |value| {
             if (normalize_domain) {
-                const trimmed = trimDomainTrailingDot(value);
+                const trimmed = request_match.trimDomainTrailingDot(value);
                 var stack_buf: [packet.name.MAX_WIRE_BYTES]u8 = undefined;
                 if (trimmed.len <= stack_buf.len) {
                     const lower = std.ascii.lowerString(stack_buf[0..trimmed.len], trimmed);
@@ -151,9 +140,9 @@ pub const RequestIndex = struct {
                     }
                 }
                 const key = try self.ownedNormalizedDomain(trimmed);
-                try appendMapRef([]const u8, StringMap, self.allocator, map, key, ref);
+                try appendMapRef(self.allocator, map, key, ref);
             } else {
-                try appendMapRef([]const u8, StringMap, self.allocator, map, value, ref);
+                try appendMapRef(self.allocator, map, value, ref);
             }
         }
     }
@@ -209,14 +198,6 @@ pub const CandidateSet = struct {
             }
         }
     }
-
-    fn skipBeforeRule(self: *CandidateSet, start_index: usize) void {
-        for (0..self.count) |idx| {
-            while (self.positions[idx] < self.lists[idx].len and self.lists[idx][self.positions[idx]].rule_index < start_index) {
-                self.positions[idx] += 1;
-            }
-        }
-    }
 };
 
 fn gatePriority(gate: Gate) u8 {
@@ -248,51 +229,28 @@ fn extractGate(match: *const types.RequestMatch) ?Gate {
     };
 }
 
-fn isExactFullOnly(matcher: types.DomainMatcher) bool {
-    return matcher.full != null and
-        matcher.keyword == null and
-        matcher.suffix == null and
-        matcher.prefix == null and
-        matcher.regex == null and
-        matcher.resource == null;
-}
-
 fn qnameGate(matcher: types.DomainMatcher) ?Gate {
-    if (isExactFullOnly(matcher)) return .{ .qname_full = matcher.full.? };
-    if (matcher.full == null and
-        matcher.keyword == null and
-        matcher.suffix != null and
-        matcher.prefix == null and
-        matcher.regex == null and
-        matcher.resource == null)
-    {
-        return .{ .qname_suffix = matcher.suffix.? };
+    // Domain predicates are alternatives. A single index must cover every match.
+    if (matcher.keyword != null or matcher.prefix != null or matcher.regex != null) return null;
+    if (matcher.full) |names| {
+        if (matcher.suffix != null or matcher.resource != null) return null;
+        return .{ .qname_full = names };
     }
-    if (matcher.full == null and
-        matcher.keyword == null and
-        matcher.suffix == null and
-        matcher.prefix == null and
-        matcher.regex == null and
-        matcher.resource != null)
-    {
-        return .qname_resource;
+    if (matcher.suffix) |suffixes| {
+        if (matcher.resource != null) return null;
+        return .{ .qname_suffix = suffixes };
     }
-    return null;
+    return if (matcher.resource != null) .qname_resource else null;
 }
 
-fn appendMapRef(comptime Key: type, comptime Map: type, allocator: std.mem.Allocator, map: *Map, key: Key, ref: StepRef) !void {
-    if (map.getPtr(key)) |list| {
-        try list.append(allocator, ref);
-        return;
-    }
-
-    var list = RefList.empty;
-    errdefer list.deinit(allocator);
-    try list.append(allocator, ref);
-    try map.put(allocator, key, list);
+fn appendMapRef(allocator: std.mem.Allocator, map: anytype, key: anytype, ref: StepRef) !void {
+    const entry = try map.getOrPut(allocator, key);
+    if (!entry.found_existing) entry.value_ptr.* = .empty;
+    try entry.value_ptr.append(allocator, ref);
 }
 
-fn trimDomainTrailingDot(domain: []const u8) []const u8 {
-    if (domain.len > 1 and domain[domain.len - 1] == '.') return domain[0 .. domain.len - 1];
-    return domain;
+fn deinitMap(allocator: std.mem.Allocator, map: anytype) void {
+    var lists = map.valueIterator();
+    while (lists.next()) |list| list.deinit(allocator);
+    map.deinit(allocator);
 }

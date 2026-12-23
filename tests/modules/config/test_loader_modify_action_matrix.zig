@@ -65,7 +65,6 @@ test "config.loader: modify action matrix covers valid set/remove combinations" 
         },
     };
 
-    // 表驱动矩阵：集中覆盖 set/remove 组合语义，避免后续回归时遗漏。
     for (cases) |case| {
         var parsed = try loadFixtureConfig(allocator, case.content);
         defer parsed.deinit();

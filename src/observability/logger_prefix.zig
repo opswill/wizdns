@@ -14,7 +14,6 @@ pub const PrefixCache = struct {
 
         var time_buf: [48]u8 = undefined;
         const formatted = platform.compat.time.formatEpochSecondsLocal(&time_buf, now_epoch) catch {
-            // 极端情况下回退为空前缀，避免写线程崩。
             self.len = 0;
             self.last_epoch_second = now_epoch;
             return;

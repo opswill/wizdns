@@ -40,3 +40,29 @@ test "rules: candidate merge preserves order and resets active slots between que
     var empty = engine.request_index.candidates(&context, rules.len);
     try std.testing.expect(empty.next() == null);
 }
+
+fn checkMixedIndex(allocator: std.mem.Allocator) !void {
+    const types = @import("wizdns").config.types;
+    const reject = &[_]types.Action{.{ .reject = .{ .drop = true } }};
+    const rules = [_]types.Rule{
+        .{ .name = "mixed", .request = &.{.{
+            .match = .{ .qname = .{ .full = &.{"other.test"}, .suffix = &.{"Example.Test."} } },
+            .actions = reject,
+        }} },
+        .{ .name = "exact", .request = &.{.{
+            .match = .{ .qname = .{ .full = &.{ "A.Example.Test.", "a.example.test" } } },
+            .actions = reject,
+        }} },
+    };
+    var engine = try @import("wizdns").rules.RuleEngine.init(&rules, null, allocator);
+    defer engine.deinit();
+    const context = ti.rules.request_match.RequestMatchContext{ .query_domain_lower = "a.example.test." };
+    const first = try engine.evaluateRequest(&context);
+    try std.testing.expectEqual(@as(?usize, 0), first.matched_rule_index);
+    const next = try engine.evaluateRequestFromIndex(&context, 1);
+    try std.testing.expectEqual(@as(?usize, 1), next.matched_rule_index);
+}
+
+test "rules: mixed predicates keep suffix matches and index construction rolls back on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkMixedIndex, .{});
+}

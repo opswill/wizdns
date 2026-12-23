@@ -33,7 +33,6 @@ pub fn encodedReplyRecordNameLength(record: *const record_model.ResponseRecord, 
     return if (canUseQuestionNamePointer(name, question_name)) 2 else try dns_name.encodedWireLength(name);
 }
 
-/// 写入一个资源记录 section（answer/authority/additional 共用）。
 pub fn writeSection(
     response: []u8,
     start_pos: usize,
@@ -48,7 +47,7 @@ pub fn writeSection(
             std.mem.writeInt(u16, response[out_pos..][0..2], framing.QUESTION_NAME_POINTER, .big);
             out_pos += 2;
         } else {
-            out_pos = try encodeDomainName(response, out_pos, name);
+            out_pos = try dns_name.encodeInto(response, out_pos, name);
         }
         std.mem.writeInt(u16, response[out_pos..][0..2], @backingInt(record.rtype), .big);
         out_pos += 2;
@@ -64,14 +63,11 @@ pub fn writeSection(
     return out_pos;
 }
 
-/// 计算 RDATA 长度
 pub fn calculateRdataLength(record: *const record_model.ResponseRecord) !usize {
     return switch (record.rdata) {
         .A => 4,
         .AAAA => 16,
-        .CNAME => |target| try dns_name.encodedWireLength(target),
-        .NS => |ns| try dns_name.encodedWireLength(ns),
-        .PTR => |ptr| try dns_name.encodedWireLength(ptr),
+        .CNAME, .NS, .PTR => |target| try dns_name.encodedWireLength(target),
         .MX => |mx| 2 + try dns_name.encodedWireLength(mx.exchange),
         .TXT => |txt| try encodedTxtLength(txt.len),
         .SOA => |soa| try checkedAdd(try checkedAdd(try dns_name.encodedWireLength(soa.mname), try dns_name.encodedWireLength(soa.rname)), 20),
@@ -80,7 +76,6 @@ pub fn calculateRdataLength(record: *const record_model.ResponseRecord) !usize {
     };
 }
 
-/// 写入 RDATA 到响应包
 pub fn writeRdata(
     response: []u8,
     pos: usize,
@@ -97,19 +92,13 @@ pub fn writeRdata(
             @memcpy(response[ans_pos .. ans_pos + 16], &addr);
             ans_pos += 16;
         },
-        .CNAME => |target| {
-            ans_pos = try encodeDomainName(response, ans_pos, target);
-        },
-        .NS => |ns| {
-            ans_pos = try encodeDomainName(response, ans_pos, ns);
-        },
-        .PTR => |ptr| {
-            ans_pos = try encodeDomainName(response, ans_pos, ptr);
+        .CNAME, .NS, .PTR => |target| {
+            ans_pos = try dns_name.encodeInto(response, ans_pos, target);
         },
         .MX => |mx| {
             std.mem.writeInt(u16, response[ans_pos..][0..2], mx.priority, .big);
             ans_pos += 2;
-            ans_pos = try encodeDomainName(response, ans_pos, mx.exchange);
+            ans_pos = try dns_name.encodeInto(response, ans_pos, mx.exchange);
         },
         .TXT => |txt| {
             if (txt.len == 0) {
@@ -128,8 +117,8 @@ pub fn writeRdata(
             }
         },
         .SOA => |soa| {
-            ans_pos = try encodeDomainName(response, ans_pos, soa.mname);
-            ans_pos = try encodeDomainName(response, ans_pos, soa.rname);
+            ans_pos = try dns_name.encodeInto(response, ans_pos, soa.mname);
+            ans_pos = try dns_name.encodeInto(response, ans_pos, soa.rname);
             std.mem.writeInt(u32, response[ans_pos..][0..4], soa.serial, .big);
             ans_pos += 4;
             std.mem.writeInt(u32, response[ans_pos..][0..4], soa.refresh, .big);
@@ -148,46 +137,10 @@ pub fn writeRdata(
             ans_pos += 2;
             std.mem.writeInt(u16, response[ans_pos..][0..2], srv.port, .big);
             ans_pos += 2;
-            ans_pos = try encodeDomainName(response, ans_pos, srv.target);
+            ans_pos = try dns_name.encodeInto(response, ans_pos, srv.target);
         },
         else => return error.UnsupportedRecordType,
     }
 
     return ans_pos;
-}
-
-/// 将域名编码为 DNS label 格式
-pub fn encodeDomainName(response: []u8, pos: usize, domain: []const u8) !usize {
-    var ans_pos = pos;
-    const wire_len = try dns_name.encodedWireLength(domain);
-    if (pos > response.len or wire_len > response.len - pos) return error.BufferOverflow;
-
-    if (domain.len == 0 or std.mem.eql(u8, domain, ".")) {
-        response[ans_pos] = 0;
-        return ans_pos + 1;
-    }
-
-    var remaining = domain;
-    if (remaining[remaining.len - 1] == '.') {
-        remaining = remaining[0 .. remaining.len - 1];
-    }
-
-    while (remaining.len > 0) {
-        const dot_idx = std.mem.findScalar(u8, remaining, '.') orelse remaining.len;
-
-        const label = remaining[0..dot_idx];
-        response[ans_pos] = @intCast(label.len);
-        ans_pos += 1;
-        @memcpy(response[ans_pos .. ans_pos + label.len], label);
-        ans_pos += label.len;
-
-        if (dot_idx < remaining.len) {
-            remaining = remaining[dot_idx + 1 ..];
-        } else {
-            break;
-        }
-    }
-
-    response[ans_pos] = 0;
-    return ans_pos + 1;
 }

@@ -94,6 +94,12 @@ test "outbound.udp: late canceled response does not exhaust live receive budget"
     try relay.send(receiver.addr, &canceled);
     try relay.send(receiver.addr, &live);
 
+    try net.waitReadable(receiver.fd, 1000);
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, driver.asDriver().onEvent(now, .{ .readable = true }, failing.allocator(), &out));
+    try std.testing.expectEqual(@as(u64, 0), driver.recv_packets_total);
+    try std.testing.expectEqual(@as(usize, 1), driver.requests.live_count);
+
     // The two packets can become readable on separate owner turns.
     for (0..2) |_| {
         try net.waitReadable(receiver.fd, 1000);
@@ -158,7 +164,6 @@ fn expectInvalidDatagramsYield(proxied: bool) !void {
         for (out.items) |*item| item.body.deinit();
         out.deinit(allocator);
     }
-    try driver.asDriver().onEvent(now, .{ .readable = false, .writable = true }, allocator, &out);
     const id = driver.requests.findByToken(1).?.id();
     var response = query;
     std.mem.writeInt(u16, response[0..2], id, .big);
@@ -167,6 +172,16 @@ fn expectInvalidDatagramsYield(proxied: bool) !void {
     var framed: [header.len + response.len]u8 = undefined;
     @memcpy(framed[0..header.len], &header);
     @memcpy(framed[header.len..], &response);
+
+    // A matching datagram already queued before the first send belongs to an earlier query.
+    try relay.send(receiver.addr, if (proxied) &framed else &response);
+    try net.waitReadable(receiver.fd, 1000);
+    try driver.asDriver().onEvent(now, .{ .readable = true, .writable = true }, allocator, &out);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    try std.testing.expect(driver.requests.findByToken(1).?.sent);
+    try std.testing.expectEqual(@as(u64, 1), driver.sent_packets_total);
+    try driver.asDriver().onEvent(now, .{}, allocator, &out);
+
     if (proxied) {
         try intruder.send(receiver.addr, &framed);
         try net.waitReadable(receiver.fd, 1000);
@@ -196,6 +211,8 @@ fn expectInvalidDatagramsYield(proxied: bool) !void {
     try driver.asDriver().onEvent(now, .{ .readable = true, .writable = false }, allocator, &out);
     try std.testing.expectEqual(@as(usize, 1), out.items.len);
     try std.testing.expect(out.items[0].err == null);
+    try std.testing.expectEqual(@as(u64, 8), driver.recv_packets_total);
+    try std.testing.expectEqual(@as(u64, 7), driver.discarded_responses_total);
     response[0] = query[0];
     response[1] = query[1];
     try std.testing.expectEqualSlices(u8, &response, out.items[0].body.slice());

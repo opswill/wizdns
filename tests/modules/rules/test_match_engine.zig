@@ -169,6 +169,13 @@ test "rules.match_engine(response): rcode/flags and answer RRMatch" {
     const m_exists_edns_bad = types.ResponseMatch{ .exists = .{ .edns = .{ .fields = .{ .padding = true } } } };
     try std.testing.expect(!(try response_match.evaluateResponseMatch(&m_exists_edns_bad, &ctx, allocator)));
 
+    var without_opt = ctx;
+    without_opt.response_edns = null;
+    const no_cookie = types.ResponseMatch{ .exists = .{ .edns = .{ .fields = .{ .cookie = false } } } };
+    const no_opt = types.ResponseMatch{ .exists = .{ .edns = .{ .present = false } } };
+    try std.testing.expect(!try response_match.evaluateResponseMatch(&no_cookie, &without_opt, allocator));
+    try std.testing.expect(try response_match.evaluateResponseMatch(&no_opt, &without_opt, allocator));
+
     const answer_prefixes = [_]IpPrefix{try IpPrefix.parse("1.2.3.4")};
     const m_answer = types.ResponseMatch{ .answer = .{
         .type = &.{"A"},

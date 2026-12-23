@@ -64,7 +64,7 @@ fn runDisconnects(force_poll: bool) !void {
                 std.mem.writeInt(u16, &prefix, @intCast(query.len), .big);
                 try conn.send(&prefix);
             } else {
-                const headers = try allocator.print("POST /dns-query HTTP/1.1\r\nHost: local\r\nContent-Type: application/dns-message\r\nContent-Length: {d}\r\n\r\n", .{query.len});
+                const headers = try allocator.print("POST /dns-query?token=private-doh-marker HTTP/1.1\r\nHost: local\r\nContent-Type: application/dns-message\r\nContent-Length: {d}\r\n\r\n", .{query.len});
                 defer allocator.free(headers);
                 try conn.send(headers);
             }
@@ -79,6 +79,13 @@ fn runDisconnects(force_poll: bool) !void {
         try clients.queryDnsOverDohH2ExpectRcode(doh_port, "health.owner.test", 3, 31);
     }
     try @import("../support/multiplexed_cancel.zig").verify(doh_port, blackhole, .doh2, &child);
+    const log = try tmp.dir().readFileAlloc(std.testing.io, "dns.log", allocator, .limited(1024 * 1024));
+    defer allocator.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "private-doh-marker") == null);
+    try std.testing.expect(std.mem.find(u8, log, "path_prefix=") == null);
+    for ([_][]const u8{ "protocol=http1 peer=", "protocol=http2 peer=" }) |protocol| {
+        try std.testing.expect(std.mem.find(u8, log, protocol) != null);
+    }
     if (force_poll) try process.expectPollBackend(&tmp, "dns.log");
 }
 

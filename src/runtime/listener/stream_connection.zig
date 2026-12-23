@@ -1,4 +1,4 @@
-// runtime/listener/stream_connection.zig - stream 连接抽象与 I/O 状态
+// Protocol-independent stream connection callbacks.
 
 const platform = @import("../../platform/mod.zig");
 
@@ -11,8 +11,6 @@ pub const PollInterest = packed struct(u8) {
     write: bool = false,
     _reserved: u6 = 0,
 
-    /// Zig 0.16 起，packed struct 可以直接出现在 switch prong 中。
-    /// 这里把“全零兴趣位”收敛成一个清晰分支，避免散落的布尔组合判断。
     pub fn hasAny(self: PollInterest) bool {
         return switch (self) {
             .{} => false,
@@ -65,9 +63,6 @@ pub const StreamConnectionState = struct {
     closed: bool = false,
 };
 
-//
-// - stream runtime 不直接知道 TCP / DoT / HTTP/1.1 的协议细节。
-// - 这里先固定“擦除后的连接回调边界”，后续 TCP / DoT / DoH1 适配时只需实现这组回调。
 pub const StreamConnectionVTable = struct {
     deinit: *const fn (ctx: *anyopaque, conn: *anyopaque) void,
     current_state: *const fn (ctx: *anyopaque, conn: *anyopaque) StreamConnectionState,

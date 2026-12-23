@@ -54,7 +54,6 @@ pub const sizeBucketUpperBoundBytes = snapshots.sizeBucketUpperBoundBytes;
 
 const metrics_process = @import("metrics_process.zig");
 const metrics_top_domains = @import("metrics_top_domains.zig");
-const initAtomicArray = metrics_atomic.initAtomicArray;
 
 pub const UpstreamSnapshotFn = metrics_sources.UpstreamSnapshotFn;
 pub const UpstreamGroupSnapshotFn = metrics_sources.UpstreamGroupSnapshotFn;
@@ -73,17 +72,17 @@ const ListenerEntry = struct {
     port: u16,
     requests_total: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
     responses_total: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    requests_by_family: [FAMILY_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(FAMILY_BUCKET_COUNT),
-    requests_by_qtype: [QTYPE_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(QTYPE_BUCKET_COUNT),
-    responses_by_rcode: [RCODE_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(RCODE_BUCKET_COUNT),
-    request_duration_counts: [DURATION_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(DURATION_BUCKET_COUNT),
+    requests_by_family: [FAMILY_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
+    requests_by_qtype: [QTYPE_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
+    responses_by_rcode: [RCODE_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
+    request_duration_counts: [DURATION_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
     request_duration_sum_ns: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
     runtime_generation: u64 = 0,
     runtime_sources: [4]?ListenerRuntimeSource = .{ null, null, null, null },
     connections_active: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
     connections_total: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
     connections_peak: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    close_reason_counts: [LISTENER_CLOSE_REASON_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(LISTENER_CLOSE_REASON_BUCKET_COUNT),
+    close_reason_counts: [LISTENER_CLOSE_REASON_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
 };
 
 pub const MetricsCollector = struct {
@@ -107,23 +106,23 @@ pub const MetricsCollector = struct {
 
     requests_total: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
     responses_total: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    requests_by_protocol: [PROTOCOL_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(PROTOCOL_BUCKET_COUNT),
-    requests_by_family: [FAMILY_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(FAMILY_BUCKET_COUNT),
-    requests_by_qtype: [QTYPE_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(QTYPE_BUCKET_COUNT),
-    responses_by_rcode: [RCODE_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(RCODE_BUCKET_COUNT),
+    requests_by_protocol: [PROTOCOL_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
+    requests_by_family: [FAMILY_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
+    requests_by_qtype: [QTYPE_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
+    responses_by_rcode: [RCODE_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
 
-    request_duration_counts: [DURATION_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(DURATION_BUCKET_COUNT),
+    request_duration_counts: [DURATION_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
     request_duration_sum_ns: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
 
-    request_size_counts: [SIZE_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(SIZE_BUCKET_COUNT),
+    request_size_counts: [SIZE_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
     request_size_sum_bytes: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
 
-    response_size_counts: [SIZE_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(SIZE_BUCKET_COUNT),
+    response_size_counts: [SIZE_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
     response_size_sum_bytes: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
 
     action_forward_total: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
     action_reject_total: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    action_reject_by_rcode: [RCODE_BUCKET_COUNT]compat_atomic.Value(u64) = initAtomicArray(RCODE_BUCKET_COUNT),
+    action_reject_by_rcode: [RCODE_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0)),
     action_drop_total: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
     action_reply_total: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
     action_modify_total: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),

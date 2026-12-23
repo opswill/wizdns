@@ -7,16 +7,6 @@ const prefix_label: u8 = '\r';
 const root_label: u8 = '\n';
 const suffix_label: u8 = '\x08';
 
-fn appendKey(
-    allocator: std.mem.Allocator,
-    keys: *std.ArrayList([]u8),
-    raw: []const u8,
-) !void {
-    const reversed = try succinct_builder.reverseDomain(allocator, raw);
-    errdefer allocator.free(reversed);
-    try keys.append(allocator, reversed);
-}
-
 /// Builds an AdGuard matcher using a single allocator.
 pub fn buildMatcher(
     allocator: std.mem.Allocator,
@@ -33,11 +23,8 @@ pub fn buildMatcherWithAlloc(
 ) !?srs_matcher.AdGuardMatcher {
     if (rule_lines.len == 0) return null;
 
-    var keys = std.ArrayList([]u8).empty;
-    errdefer {
-        for (keys.items) |item| temp_allocator.free(item);
-        keys.deinit(temp_allocator);
-    }
+    var keys = succinct_builder.Keys{ .allocator = temp_allocator };
+    defer keys.deinit();
 
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(temp_allocator);
@@ -65,13 +52,10 @@ pub fn buildMatcherWithAlloc(
 
         if (is_suffix) {
             try buf.append(temp_allocator, root_label);
-            try buf.appendSlice(temp_allocator, rule_line);
         } else if (!has_start) {
             try buf.append(temp_allocator, prefix_label);
-            try buf.appendSlice(temp_allocator, rule_line);
-        } else {
-            try buf.appendSlice(temp_allocator, rule_line);
         }
+        try buf.appendSlice(temp_allocator, rule_line);
 
         if (!has_end) {
             if (buf.items.len > 0 and buf.items[buf.items.len - 1] == '.') {
@@ -80,29 +64,8 @@ pub fn buildMatcherWithAlloc(
             try buf.append(temp_allocator, suffix_label);
         }
 
-        try appendKey(temp_allocator, &keys, buf.items);
+        try keys.appendReversed(buf.items);
     }
 
-    std.sort.pdq([]u8, keys.items, {}, struct {
-        fn lessThan(_: void, a: []u8, b: []u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
-
-    var unique_len: usize = 0;
-    for (keys.items) |item| {
-        if (unique_len == 0 or !std.mem.eql(u8, item, keys.items[unique_len - 1])) {
-            keys.items[unique_len] = item;
-            unique_len += 1;
-        } else {
-            temp_allocator.free(item);
-        }
-    }
-    keys.items.len = unique_len;
-
-    const set = try succinct_builder.buildFromSortedKeysWithAlloc(temp_allocator, output_allocator, keys.items);
-    for (keys.items) |item| temp_allocator.free(item);
-    keys.deinit(temp_allocator);
-
-    return srs_matcher.AdGuardMatcher{ .set = set };
+    return .{ .set = try keys.build(output_allocator) };
 }

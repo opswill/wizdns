@@ -24,10 +24,64 @@ const SCOPE = "listener.udp";
 const MAX_UDP_PACKET_BYTES = queries.packet_capacity;
 const UdpResponseQueue = @import("response_queue.zig").Queue;
 
+const PacketCache = struct {
+    pool: *queries.Pool,
+    lock: ?*std.Io.Mutex,
+    dropped_count: *std.atomic.Value(usize),
+    free: [platform.compat.net.max_mmsg_batch]*queries.Packet = undefined,
+    count: usize = 0,
+
+    fn init(pool: *queries.Pool, lock: ?*std.Io.Mutex) PacketCache {
+        return .{ .pool = pool, .lock = lock, .dropped_count = &pool.dropped_count };
+    }
+
+    pub fn acquire(self: *PacketCache) ?*queries.Packet {
+        const lock = self.lock orelse return self.pool.acquire();
+        if (self.count == 0) {
+            // Serialize the shared pool's single consumer only when refilling a batch.
+            lock.lockUncancelable(std.Options.debug_io);
+            defer lock.unlock(std.Options.debug_io);
+            while (self.count < self.free.len) : (self.count += 1) {
+                self.free[self.count] = self.pool.acquire() orelse break;
+            }
+            if (self.count == 0) return null;
+        }
+        self.count -= 1;
+        return self.free[self.count];
+    }
+
+    pub fn releaseLocal(self: *PacketCache, packet: *queries.Packet) void {
+        if (self.lock == null) return self.pool.releaseLocal(packet);
+        if (self.count == self.free.len) return self.pool.release(packet);
+        self.free[self.count] = packet;
+        self.count += 1;
+    }
+
+    pub fn releaseSlice(self: *PacketCache, packets: []*queries.Packet) void {
+        if (self.lock == null) {
+            for (packets) |packet| self.pool.releaseLocal(packet);
+            return;
+        }
+        var first: ?*queries.Packet = null;
+        var last: ?*queries.Packet = null;
+        for (packets) |packet| {
+            if (self.count < self.free.len) {
+                self.free[self.count] = packet;
+                self.count += 1;
+            } else {
+                packet.next = first;
+                first = packet;
+                if (last == null) last = packet;
+            }
+        }
+        if (first) |head| self.pool.releaseList(head, last.?);
+    }
+};
+
 const Context = struct {
     sock: compat_socket.socket_t,
     runtime: *datagram_runtime.Runtime,
-    pool: *queries.Pool,
+    pool: PacketCache,
     workers: []queries.Owner,
     rr_index: usize = 0,
     received: [datagram_socket.RECEIVE_BUDGET]*queries.Packet = undefined,
@@ -58,10 +112,8 @@ const Context = struct {
             }
         }
         if (count != 0) self.send_queue.sendBatch(self.sock, batch[0..count]);
-        for (ready) |packet| {
-            packet.response.deinit();
-            self.pool.releaseLocal(packet);
-        }
+        for (ready) |packet| packet.response.deinit();
+        self.pool.releaseSlice(ready);
     }
 
     fn consumeResponses(self: *Context) void {
@@ -82,65 +134,36 @@ const Context = struct {
 
 const ReusePortShard = struct {
     sock: compat_socket.socket_t,
-    adopted: bool = false,
     id: usize,
-    pool: queries.Pool = undefined,
-    pool_inited: bool = false,
+    pool: *queries.Pool,
+    pool_lock: *std.Io.Mutex,
     send_queue: UdpResponseQueue = undefined,
-    send_queue_inited: bool = false,
     socket_owner: Owner = undefined,
-    socket_owner_inited: bool = false,
     object: owner_loop.ObjectId = undefined,
-    watch: owner_loop.WatchId = undefined,
+    watch: ?owner_loop.WatchId = null,
     output: queries.Packets = undefined,
-    output_inited: bool = false,
     worker: [1]queries.Owner = undefined,
-    worker_inited: bool = false,
     notifications: datagram_socket.ReceiveNotifications = .{},
     subscription: stop_source.Subscription = .{},
-    subscribed: bool = false,
     drop_buf: [MAX_UDP_PACKET_BYTES]u8 = undefined,
     thread: ?std.Thread = null,
     runtime: *datagram_runtime.Runtime = undefined,
     stop: *stop_source.Source = undefined,
 
     fn deinit(self: *ReusePortShard, allocator: std.mem.Allocator) void {
-        if (self.subscribed) {
-            self.stop.unsubscribe(&self.subscription);
-            self.subscribed = false;
-        }
-        if (self.worker_inited) {
-            self.worker[0].requestStop();
-            self.worker[0].deinit();
-            self.worker_inited = false;
-        }
-        if (self.output_inited) {
-            self.output.deinit();
-            self.output_inited = false;
-        }
-        if (self.socket_owner_inited) {
-            self.socket_owner.deinit();
-            self.socket_owner_inited = false;
-        }
-        if (!self.adopted) {
-            compat_socket.close(self.sock);
-            self.adopted = true;
-        }
-        if (self.send_queue_inited) {
-            self.send_queue.deinit(allocator);
-            self.send_queue_inited = false;
-        }
-        if (self.pool_inited) {
-            self.pool.deinit();
-            self.pool_inited = false;
-        }
+        self.stop.unsubscribe(&self.subscription);
+        if (self.watch) |watch| retireSocket(&self.socket_owner, self.object, watch) catch platform.compat.process.terminateFailure();
+        self.worker[0].deinit();
+        self.output.deinit();
+        self.socket_owner.deinit();
+        self.send_queue.deinit(allocator);
     }
 
     fn runThread(self: *ReusePortShard) void {
         var ctx = Context{
             .sock = self.sock,
             .runtime = self.runtime,
-            .pool = &self.pool,
+            .pool = PacketCache.init(self.pool, self.pool_lock),
             .workers = self.worker[0..],
             .output = &self.output,
             .socket_owner = &self.socket_owner,
@@ -149,18 +172,19 @@ const ReusePortShard = struct {
             .drop_buf = &self.drop_buf,
             .notifications = &self.notifications,
             .owner_id = self.id,
-            .manage_shutdown_state = false,
+            .manage_shutdown_state = self.id == 0,
         };
-        runOwner(&ctx, self.object, self.watch) catch |err| {
+        runOwner(&ctx, self.object, self.watch.?) catch |err| {
             logger.err(SCOPE, "UDP reuseport owner failed: owner={d} error={s}", .{ self.id, @errorName(err) });
             platform.compat.process.terminateFailure();
         };
+        self.watch = null;
     }
 };
 
 const MetricsRuntimeCtx = struct {
     runtime: *datagram_runtime.Runtime,
-    packet_pool: ?*queries.Pool = null,
+    packet_pool: *queries.Pool,
     send_queue: ?*UdpResponseQueue = null,
     output: ?*queries.Packets = null,
     workers: []queries.Owner = &.{},
@@ -172,41 +196,32 @@ const MetricsRuntimeCtx = struct {
         const ctx: *MetricsRuntimeCtx = @ptrCast(@alignCast(raw));
         var ingress: @import("../../runtime/metrics.zig").QueueMetrics = .{};
         var result: @import("../../runtime/metrics.zig").QueueMetrics = .{};
-        var allocated: usize = 0;
+        const allocated = ctx.packet_pool.allocatedCount();
+        ingress.dropped = ctx.packet_pool.droppedCount();
 
         if (ctx.shards.len != 0) {
+            result.max_len = ctx.shards[0].output.storage.slots.len;
             for (ctx.shards) |*shard| {
                 const pending = shard.worker[0].incoming.queueStats();
-                ingress.depth += pending.depth;
+                ingress.addActivity(pending);
                 ingress.max_len = @max(ingress.max_len, pending.max_len);
-                ingress.dropped += pending.dropped + shard.pool.droppedCount();
-                ingress.oldest_age_ms = @max(ingress.oldest_age_ms, pending.oldest_age_ms);
 
                 const sq = shard.send_queue.snapshot();
-                const out = shard.output.queueStats();
-                result.depth += sq.depth + out.depth;
-                result.max_len += sq.max_len + out.max_len;
-                result.dropped += sq.dropped + out.dropped;
-                allocated += shard.pool.allocatedCount();
+                result.addActivity(sq);
+                result.addActivity(shard.output.queueStats());
+                result.max_len += sq.max_len;
             }
         } else {
             for (ctx.workers) |*worker| {
                 const pending = worker.incoming.queueStats();
-                ingress.depth += pending.depth;
+                ingress.addActivity(pending);
                 ingress.max_len = pending.max_len;
-                ingress.dropped += pending.dropped;
-                ingress.oldest_age_ms = @max(ingress.oldest_age_ms, pending.oldest_age_ms);
-            }
-            if (ctx.packet_pool) |pool| {
-                ingress.dropped += pool.droppedCount();
-                allocated = pool.allocatedCount();
             }
             if (ctx.send_queue) |sq| result = sq.snapshot();
             if (ctx.output) |out_q| {
                 const output = out_q.queueStats();
-                result.depth += output.depth;
+                result.addActivity(output);
                 result.max_len += output.max_len;
-                result.dropped += output.dropped;
             }
         }
 
@@ -264,10 +279,16 @@ fn runReusePortShards(
     core: listener_limits.ListenerRuntime,
     allocator: std.mem.Allocator,
 ) !void {
+    var adopted: usize = 0;
+    defer for (socks[adopted..]) |sock| compat_socket.close(sock);
+
     const capacity = std.math.cast(u32, core.capacity) orelse return error.InvalidCapacity;
-    const packet_count = core.capacity + platform.compat.net.max_mmsg_batch;
-    const shard_queue_limit = @max(@as(usize, 1), std.math.divCeil(usize, core.capacity, socks.len) catch core.capacity);
-    const shard_packet_count = shard_queue_limit + platform.compat.net.max_mmsg_batch;
+    const shard_queue_limit = try std.math.divCeil(usize, core.capacity, socks.len);
+    // Keep one receive batch per socket and share the remaining Q packets.
+    const packet_count = core.capacity + socks.len * platform.compat.net.max_mmsg_batch;
+    var pool = try queries.Pool.init(allocator, packet_count);
+    defer pool.deinit();
+    var pool_lock: std.Io.Mutex = .init;
 
     var runtime = datagram_runtime.Runtime.init(allocator, context.connections);
     runtime.configureAdmissionBudget(context.queries, 0);
@@ -282,34 +303,25 @@ fn runReusePortShards(
 
     const shards = try allocator.alloc(ReusePortShard, socks.len);
     defer allocator.free(shards);
+    var initialized: usize = 0;
+    defer for (shards[0..initialized]) |*shard| shard.deinit(allocator);
+
     for (shards, socks, 0..) |*shard, sock, i| {
         shard.* = .{
             .sock = sock,
             .id = i,
+            .pool = &pool,
+            .pool_lock = &pool_lock,
             .runtime = &runtime,
             .stop = context.stop_source,
         };
-    }
-    defer {
-        for (shards[1..]) |*shard| {
-            if (shard.thread) |thread| {
-                thread.join();
-                shard.thread = null;
-            }
-        }
-        for (shards) |*shard| shard.deinit(allocator);
-    }
-
-    for (shards, 0..) |*shard, i| {
-        shard.pool = try queries.Pool.init(allocator, shard_packet_count);
-        shard.pool_inited = true;
         shard.send_queue = try UdpResponseQueue.init(allocator, shard_queue_limit);
-        shard.send_queue_inited = true;
+        errdefer shard.send_queue.deinit(allocator);
         shard.socket_owner = try Owner.init(allocator, 1, 1);
-        shard.socket_owner_inited = true;
+        errdefer shard.socket_owner.deinit();
         shard.socket_owner.attachWaitMetrics(&runtime.runtime_metrics.wait);
         shard.output = queries.Packets.init(&output_storage);
-        shard.output_inited = true;
+        errdefer shard.output.deinit();
         try shard.worker[0].init(
             &runtime,
             dispatcher,
@@ -322,60 +334,36 @@ fn runReusePortShards(
             &shard.notifications,
             false,
         );
-        shard.worker_inited = true;
+        errdefer shard.worker[0].deinit();
         shard.object = try shard.socket_owner.createObject();
-        shard.watch = shard.socket_owner.adoptSocket(shard.object, shard.sock) catch |err| {
+        shard.watch = shard.socket_owner.adoptSocket(shard.object, sock) catch |err| {
             try shard.socket_owner.releaseObject(shard.object);
             return err;
         };
-        shard.adopted = true;
-        shard.socket_owner.setInterest(shard.watch, .{ .read = true, .terminal = false }) catch |err| {
-            retireSocket(&shard.socket_owner, shard.object, shard.watch) catch platform.compat.process.terminateFailure();
-            return err;
-        };
+        adopted += 1;
+        errdefer retireSocket(&shard.socket_owner, shard.object, shard.watch.?) catch platform.compat.process.terminateFailure();
+        try shard.socket_owner.setInterest(shard.watch.?, .{ .read = true, .terminal = false });
         context.stop_source.subscribe(&shard.subscription, &shard.socket_owner, wakeOwner);
-        shard.subscribed = true;
+        initialized += 1;
     }
 
-    var metrics_ctx = MetricsRuntimeCtx{ .runtime = &runtime, .shards = shards };
+    var metrics_ctx = MetricsRuntimeCtx{ .runtime = &runtime, .shards = shards, .packet_pool = &pool };
     const collector = metrics_registry.metricsCollector();
     if (collector) |c| c.attachListenerRuntime(listener_name, &metrics_ctx, MetricsRuntimeCtx.snapshot);
     defer if (collector) |c| c.detachListenerRuntime(listener_name, &metrics_ctx);
 
-    {
-        errdefer context.stop_source.stop();
-        for (shards[1..]) |*shard| {
-            shard.thread = try runtime_threading.spawn(ReusePortShard.runThread, .{shard});
-        }
+    defer for (shards[1..]) |*shard| {
+        if (shard.thread) |thread| thread.join();
+    };
+    errdefer context.stop_source.stop();
+    for (shards[1..]) |*shard| {
+        shard.thread = try runtime_threading.spawn(ReusePortShard.runThread, .{shard});
     }
 
     logger.info(SCOPE, "UDP 拓扑: mode=reuseport query_owners={d} socket_owners={d} threads={d}", .{ shards.len, shards.len, shards.len });
     runtime_startup.notifyReady(SCOPE, context.startup_latch, "UDP", bound_addr, listener_name);
 
-    var ctx0 = Context{
-        .sock = shards[0].sock,
-        .runtime = &runtime,
-        .pool = &shards[0].pool,
-        .workers = shards[0].worker[0..],
-        .output = &shards[0].output,
-        .socket_owner = &shards[0].socket_owner,
-        .stop = context.stop_source,
-        .send_queue = &shards[0].send_queue,
-        .drop_buf = &shards[0].drop_buf,
-        .notifications = &shards[0].notifications,
-        .owner_id = 0,
-        .manage_shutdown_state = true,
-    };
-    runOwner(&ctx0, shards[0].object, shards[0].watch) catch |err| {
-        logger.err(SCOPE, "UDP reuseport owner failed: owner=0 error={s}", .{@errorName(err)});
-        platform.compat.process.terminateFailure();
-    };
-    for (shards[1..]) |*shard| {
-        if (shard.thread) |thread| {
-            thread.join();
-            shard.thread = null;
-        }
-    }
+    shards[0].runThread();
 }
 
 pub fn run(bind_addr: dns_resolve.Address, dispatcher: *query_mod.Dispatcher, listener_name: []const u8, context: *lifecycle.Context, core: listener_limits.ListenerRuntime, allocator: std.mem.Allocator) !void {
@@ -390,25 +378,16 @@ pub fn run(bind_addr: dns_resolve.Address, dispatcher: *query_mod.Dispatcher, li
         defer allocator.free(socks);
         socks[0] = sock;
         var opened: usize = 1;
-        var all_ok = true;
         while (opened < core.workers) : (opened += 1) {
-            const extra = compat_socket.socketNonBlockingCloseOnExec(bound_addr.family(), compat_socket.SOCK.DGRAM, 0) catch {
-                all_ok = false;
-                break;
-            };
-            const extra_reuseport = datagram_socket.configureBoundDatagramSocketWithReusePort(extra, bound_addr, SCOPE, "UDP") catch {
-                compat_socket.close(extra);
-                all_ok = false;
-                break;
-            };
+            const extra = compat_socket.socketNonBlockingCloseOnExec(bound_addr.family(), compat_socket.SOCK.DGRAM, 0) catch break;
+            const extra_reuseport = datagram_socket.configureBoundDatagramSocketWithReusePort(extra, bound_addr, SCOPE, "UDP") catch false;
             if (!extra_reuseport) {
                 compat_socket.close(extra);
-                all_ok = false;
                 break;
             }
             socks[opened] = extra;
         }
-        if (all_ok) {
+        if (opened == socks.len) {
             adopted = true;
             return runReusePortShards(socks, bound_addr, dispatcher, listener_name, context, core, allocator);
         }
@@ -466,7 +445,7 @@ pub fn run(bind_addr: dns_resolve.Address, dispatcher: *query_mod.Dispatcher, li
     context.stop_source.subscribe(&subscription, &socket_owner, wakeOwner);
     defer context.stop_source.unsubscribe(&subscription);
     var drop_buf: [MAX_UDP_PACKET_BYTES]u8 = undefined;
-    var ctx = Context{ .sock = sock, .runtime = &runtime, .pool = &pool, .workers = workers, .output = &output, .socket_owner = &socket_owner, .stop = context.stop_source, .send_queue = &send_queue, .drop_buf = &drop_buf, .notifications = &notifications };
+    var ctx = Context{ .sock = sock, .runtime = &runtime, .pool = PacketCache.init(&pool, null), .workers = workers, .output = &output, .socket_owner = &socket_owner, .stop = context.stop_source, .send_queue = &send_queue, .drop_buf = &drop_buf, .notifications = &notifications };
     logger.info(SCOPE, "UDP 拓扑: query_owners={d} socket_owners=1 threads={d}", .{ workers.len, if (workers.len == 1) @as(usize, 1) else workers.len + 1 });
     runtime_startup.notifyReady(SCOPE, context.startup_latch, "UDP", bound_addr, listener_name);
     runOwner(&ctx, object, watch) catch |err| {
@@ -477,7 +456,7 @@ pub fn run(bind_addr: dns_resolve.Address, dispatcher: *query_mod.Dispatcher, li
 
 fn drainSocket(ctx: *Context) bool {
     defer ctx.notifications.flush();
-    const pending = datagram_socket.drainReadableSocketWithPool("bytes", ctx.sock, ctx.pool, ctx.drop_buf, ctx, struct {
+    const pending = datagram_socket.drainReadableSocketWithPool("bytes", ctx.sock, &ctx.pool, ctx.drop_buf, ctx, struct {
         fn receive(self: *Context, packet_in: ?*queries.Packet, addr: compat_socket.sockaddr_storage, addr_len: compat_socket.socklen_t, len: usize) void {
             const packet = packet_in orelse return;
             if (self.stop.isStopped() or platform.compat.signal.shouldStop() or len < dns_packet.framing.HEADER_BYTES) {

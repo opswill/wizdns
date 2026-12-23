@@ -1,6 +1,9 @@
 // Shared native allocator counters for standalone protocol memory ledgers.
 #ifndef WIZDNS_NATIVE_MEMORY_H
 #define WIZDNS_NATIVE_MEMORY_H
+#ifdef NDEBUG
+#error This ledger requires assertions
+#endif
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -43,13 +46,13 @@ static void native_release(void *ptr, void *ctx) {
   native_remove_live(m,h->size);
   free(h);
 }
-static void *native_zero(size_t n, size_t size, void *ctx) {
+static inline void *native_zero(size_t n, size_t size, void *ctx) {
   if (n && size>SIZE_MAX/n) return NULL;
   void *ptr=native_allocate(n*size,ctx);
   if (ptr) memset(ptr,0,n*size);
   return ptr;
 }
-static void *native_resize(void *ptr, size_t size, void *ctx) {
+static inline void *native_resize(void *ptr, size_t size, void *ctx) {
   if (!ptr) return native_allocate(size,ctx);
   if (!size) { native_release(ptr,ctx); return NULL; }
   NativeMemory *m=ctx;

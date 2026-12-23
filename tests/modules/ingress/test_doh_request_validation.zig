@@ -118,3 +118,14 @@ test "ingress.doh.request.decode: protocol parser rejects invalid targets and me
         .borrow,
     ));
 }
+
+test "DoH absolute targets require an authority and a real dns-query path" {
+    const allocator = std.testing.allocator;
+    const parsed = try doh_protocol.parseDnsQueryFromParts(allocator, "GET", "https://[::1]:443/dns-query?dns=AQID", "", .borrow);
+    defer allocator.free(parsed);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, parsed);
+
+    for ([_][]const u8{ "https:///dns-query", "http://example.test?next=/dns-query", "https://example.test#/dns-query" }) |target| {
+        try std.testing.expectError(error.InvalidPath, doh_protocol.parseDnsQueryFromParts(allocator, "POST", target, "dns", .borrow));
+    }
+}

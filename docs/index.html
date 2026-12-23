@@ -13,7 +13,6 @@
 <body>
   <div id="app">WizDNS 文档加载中...</div>
   <script>
-    // 先配置 Docsify，避免插件加载时读取不到全局配置
     window.$docsify = {
       name: 'WizDNS',
       coverpage: '_coverpage.md',
@@ -69,7 +68,6 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
   <script>
-    // Mermaid 库加载完成后再初始化，避免 ReferenceError
     mermaid.initialize({ startOnLoad: false });
   </script>
   <script src="https://cdn.jsdelivr.net/npm/docsify@4"></script>

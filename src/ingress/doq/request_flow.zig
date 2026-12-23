@@ -39,7 +39,7 @@ pub fn finishedMessageLength(buffer: []const u8, fin: bool) MessageParseError!?u
 pub fn Handler(comptime Ctx: type) type {
     return struct {
         pub fn recvStreamData(conn: anytype, stream_id: i64, data: []const u8, fin: bool) !void {
-            const st = try Ctx.ensureStream(conn, stream_id);
+            const st = conn.streams.get(stream_id) orelse return;
             if (st.responded or st.processing) return;
             if (data.len > dns_framing.MAX_FRAMED_MESSAGE_BYTES -| st.in_buf.items.len) {
                 rejectMalformedStream(conn, st, stream_id, error.MessageTooLarge);

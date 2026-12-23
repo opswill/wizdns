@@ -4,6 +4,34 @@ const std = @import("std");
 const async_driver = @import("../async_driver.zig");
 const request_tracker = @import("../async_request_tracker.zig");
 
+pub fn drainReady(self: anytype, now_ns: u64, allocator: std.mem.Allocator, out: *std.ArrayList(async_driver.QueryResponse)) anyerror!void {
+    while (self.client.readyCount() != 0) {
+        try out.ensureUnusedCapacity(allocator, 1);
+        const ready = (try self.client.takeReadyResult(allocator)) orelse break;
+        const req = self.requests.remove(ready.token) orelse {
+            request_tracker.discardUntrackedResult(allocator, ready.result);
+            continue;
+        };
+        switch (ready.result) {
+            .ready => |body| {
+                out.appendAssumeCapacity(.{
+                    .token = req.token,
+                    .body = async_driver.ResponseBody.allocatorOwned(allocator, body),
+                });
+            },
+            .failed => |err| {
+                const result_err = if (req.canceled and err == error.ConnectionClosed) error.Timeout else err;
+                out.appendAssumeCapacity(.{
+                    .token = req.token,
+                    .err = result_err,
+                });
+            },
+        }
+    }
+
+    if (self.requests.count == 0) _ = self.client.closeIdleConnectionIfQuiescent(now_ns);
+}
+
 pub fn nextDeadlineNs(self: anytype) ?u64 {
     var close_deadline: ?u64 = null;
     if (self.requests.count == 0 and self.client.readyCount() == 0) {

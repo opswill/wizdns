@@ -30,3 +30,8 @@ test "ingress.doh.http1: reading interest pauses socket reads when pipeline is s
     try std.testing.expectEqual(stream_connection.PollInterest.writable(), http1_state.readingPollInterestForState(false, true, .write));
     try std.testing.expectEqual(stream_connection.PollInterest.readable(), http1_state.readingPollInterestForState(true, false, .read));
 }
+
+test "HTTP1 poll interest follows the TLS wait direction" {
+    try std.testing.expectEqual(stream_connection.PollInterest.writable(), http1_state.readingPollInterestForState(true, false, .write));
+    try std.testing.expectEqual(stream_connection.PollInterest.readable(), http1_state.tlsIoPollInterest(.read));
+}

@@ -57,7 +57,7 @@ The comparator verifies report version, environment metadata, plan, parameters, 
 
 ## 2. Optional Development & Memory Ledger Tools
 
-`tests/tools/` contains manual vector generators and native memory-ledger tools excluded from default test suites (memory ledgers target Linux x86_64 GNU and require managed static libraries prepared via `zig build deps-verify`):
+Run the tools in `tests/tools/` manually. The memory probes target Linux x86_64 GNU. Check managed libraries with `zig build deps-verify`. If they are missing or stale, sync dependency sources and run `zig build deps`.
 
 | Tool | Purpose |
 | --- | --- |
@@ -70,7 +70,12 @@ The comparator verifies report version, environment metadata, plan, parameters, 
 | `tests/tools/qpack_memory_ledger.c` | Measures `nghttp3` QPACK encoder/decoder and control-pressure memory bounds |
 | `tests/tools/http2_memory_ledger.c` | Measures `nghttp2` session and HPACK requested bytes |
 
-See the header comments in each source file under `tests/tools/` for exact build flags and usage details.
+Run these examples from the repository root. Both scripts overwrite the selected output file and save logs alongside it. They require Python assertions to validate the results. Disable `-O` and unset `PYTHONOPTIMIZE`. Leave `NDEBUG` undefined when compiling the C and C++ probes.
+
+```sh
+python3 tests/tools/quic_native_memory.py --output .zig-cache/quic.jsonl
+python3 tests/tools/listener_memory_ledger.py --output .zig-cache/listener.jsonl --test-filter=udp_basic_reply_rcode
+```
 
 ---
 

@@ -57,21 +57,13 @@ pub const StreamContext = struct {
         @memcpy(self.request_data[dns_framing.LENGTH_PREFIX_BYTES .. dns_framing.LENGTH_PREFIX_BYTES + dns_query.len], dns_query);
         // RFC 9250 Section 4.2.1: clients MUST set the DNS Message ID to 0 on DoQ queries.
         packet.transaction_id.writeAssumeCapacity(self.request_data[dns_framing.LENGTH_PREFIX_BYTES..], 0);
-        self.original_dns_id = original_id;
-        self.request_offset = 0;
-        self.request_acked = 0;
-        self.stream_id = -1;
-        self.stream_closed = false;
-        self.response_complete = false;
-        self.failed = null;
-        self.canceled = false;
-        self.reaped = false;
-        self.write_pending = false;
-        self.write_link = .{};
-        self.send_next = null;
-        self.deadline_ns = deadline_ns;
-        self.response_len_read = 0;
-        self.response_expected_len = null;
+        self.* = .{
+            .allocator = self.allocator,
+            .response_data = self.response_data,
+            .request_data = self.request_data,
+            .original_dns_id = original_id,
+            .deadline_ns = deadline_ns,
+        };
     }
 
     pub fn acknowledgeRequest(self: *StreamContext, datalen: u64) bool {

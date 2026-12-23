@@ -164,21 +164,17 @@ pub fn Handler(comptime Ctx: type, comptime Level: type) type {
             while (self.async.count == 0 and !self.async.stopping) {
                 self.async.not_empty.waitUncancelable(self.io, &self.async.mutex);
             }
-            if (self.async.count == 0 and self.async.stopping) {
-                return .{ .has_item = false, .stopping = true, .remaining_count = 0 };
-            }
-
-            const slot = &self.async.items[self.async.head];
-            copyAsyncItem(out, slot);
-            self.async.head = (self.async.head + 1) % self.async.items.len;
-            self.async.count -= 1;
-            return .{ .has_item = true, .stopping = self.async.stopping, .remaining_count = self.async.count };
+            return popLocked(self, out);
         }
 
         pub fn tryPop(self: *Ctx, out: *Ctx.AsyncItem) Ctx.QueuePollResult {
             self.async.mutex.lockUncancelable(self.io);
             defer self.async.mutex.unlock(self.io);
 
+            return popLocked(self, out);
+        }
+
+        fn popLocked(self: *Ctx, out: *Ctx.AsyncItem) Ctx.QueuePollResult {
             if (self.async.count == 0) {
                 return .{ .has_item = false, .stopping = self.async.stopping, .remaining_count = 0 };
             }

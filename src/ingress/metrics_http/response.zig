@@ -1,4 +1,4 @@
-// ingress/metrics_http/response.zig - Metrics HTTP request routing and response formatting
+// Metrics HTTP request routing and response formatting.
 
 const std = @import("std");
 const logger = @import("../../observability/logger.zig");
@@ -71,7 +71,7 @@ pub fn prepareResponse(
     switch (routeForPath(path)) {
         .health => try appendPlainResponse(&writer, 200, "OK", "{\"status\":\"ok\"}", "application/json", ""),
         .not_found => try appendPlainResponse(&writer, 404, "Not Found", "{\"error\":\"not_found\"}", "application/json", ""),
-        .metrics => {
+        .metrics, .stats => |route| {
             var snapshot = collector.snapshot(allocator) catch |err| {
                 logger.err(scope, "生成 metrics snapshot 失败: error={s}", .{@errorName(err)});
                 try appendPlainResponse(&writer, 500, "Internal Server Error", "{\"error\":\"snapshot_failed\"}", "application/json", "");
@@ -81,21 +81,13 @@ pub fn prepareResponse(
             var body: std.ArrayList(u8) = .empty;
             defer body.deinit(allocator);
             var body_writer = BufferWriter{ .allocator = allocator, .buffer = &body };
-            try metrics_format.formatPrometheus(snapshot, &body_writer);
-            try appendPlainResponse(&writer, 200, "OK", body.items, "text/plain; version=0.0.4", "");
-        },
-        .stats => {
-            var snapshot = collector.snapshot(allocator) catch |err| {
-                logger.err(scope, "生成 metrics snapshot 失败: error={s}", .{@errorName(err)});
-                try appendPlainResponse(&writer, 500, "Internal Server Error", "{\"error\":\"snapshot_failed\"}", "application/json", "");
-                return;
-            };
-            defer snapshot.deinit(allocator);
-            var body: std.ArrayList(u8) = .empty;
-            defer body.deinit(allocator);
-            var body_writer = BufferWriter{ .allocator = allocator, .buffer = &body };
-            try metrics_format_json.formatJson(snapshot, &body_writer);
-            try appendPlainResponse(&writer, 200, "OK", body.items, "application/json", "");
+            if (route == .metrics) {
+                try metrics_format.formatPrometheus(snapshot, &body_writer);
+                try appendPlainResponse(&writer, 200, "OK", body.items, "text/plain; version=0.0.4", "");
+            } else {
+                try metrics_format_json.formatJson(snapshot, &body_writer);
+                try appendPlainResponse(&writer, 200, "OK", body.items, "application/json", "");
+            }
         },
     }
 }

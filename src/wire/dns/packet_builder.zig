@@ -7,12 +7,10 @@ const wire_scan = @import("wire_scan.zig");
 const edns = @import("edns/mod.zig");
 const ip_literal = @import("ip_literal.zig");
 
-/// DNS 包构建器
 pub const DnsPacketBuilder = struct {
     allocator: std.mem.Allocator,
     sections: std.ArrayList(u8),
 
-    // Header 字段
     id: u16 = 0,
     qr: u1 = 0,
     opcode: u4 = 0,
@@ -25,7 +23,6 @@ pub const DnsPacketBuilder = struct {
     cd: u1 = 0,
     rcode: u4 = 0,
 
-    // Section 计数
     qdcount: u16 = 0,
     ancount: u16 = 0,
     nscount: u16 = 0,
@@ -48,11 +45,11 @@ pub const DnsPacketBuilder = struct {
         try list.appendSlice(allocator, buf[0..]);
     }
 
-    /// 从现有 DNS 包复制 Header
     pub fn copyHeaderFrom(self: *DnsPacketBuilder, dns_packet: []const u8) !void {
-        if (dns_packet.len < framing.HEADER_BYTES) return error.PacketTooShort;
+        self.copyHeader(try packet_parser.parseHeader(dns_packet));
+    }
 
-        const header = try packet_parser.parseHeader(dns_packet);
+    fn copyHeader(self: *DnsPacketBuilder, header: @import("packet_types.zig").DnsHeader) void {
         self.id = header.id;
         self.qr = header.qr;
         self.opcode = header.opcode;
@@ -66,7 +63,6 @@ pub const DnsPacketBuilder = struct {
         self.rcode = header.rcode;
     }
 
-    /// 复制 Question Section
     pub fn copyQuestionSection(self: *DnsPacketBuilder, dns_packet: []const u8) !usize {
         const header = try packet_parser.parseHeader(dns_packet);
         const end = try wire_scan.questionSectionEnd(dns_packet, header.qdcount);
@@ -75,15 +71,10 @@ pub const DnsPacketBuilder = struct {
         return end;
     }
 
-    /// 添加 EDNS OPT 记录到 Additional Section
     pub fn addEdnsOpt(self: *DnsPacketBuilder, edns_opt: *const edns.EdnsOpt) !void {
-        // OPT 记录格式:
-        // NAME: 根域名 (0x00)
         // TYPE: 41 (OPT)
         // CLASS: UDP payload size
         // TTL: Extended RCODE + Version + Flags
-        // RDLENGTH: 选项数据长度
-        // RDATA: 选项列表
 
         if (self.arcount == std.math.maxInt(u16)) return error.TooManyResourceRecords;
 
@@ -101,7 +92,6 @@ pub const DnsPacketBuilder = struct {
         }
         try self.sections.ensureUnusedCapacity(self.allocator, opt_record_len);
 
-        // NAME (根域名)
         try self.sections.append(self.allocator, 0x00);
 
         // TYPE (OPT = 41)
@@ -131,12 +121,10 @@ pub const DnsPacketBuilder = struct {
         self.arcount += 1;
     }
 
-    /// 构建最终的 DNS 包
     pub fn build(self: *DnsPacketBuilder) ![]u8 {
         if (self.sections.items.len > framing.MAX_PAYLOAD_BYTES - framing.HEADER_BYTES) return error.PayloadTooLarge;
         var result = try self.allocator.alloc(u8, framing.HEADER_BYTES + self.sections.items.len);
 
-        // 写入 Header (12 字节)
         std.mem.writeInt(u16, result[0..2], self.id, .big);
 
         // Flags
@@ -153,7 +141,6 @@ pub const DnsPacketBuilder = struct {
         flags |= @as(u16, self.rcode);
         std.mem.writeInt(u16, result[2..4], flags, .big);
 
-        // 计数器
         std.mem.writeInt(u16, result[4..6], self.qdcount, .big);
         std.mem.writeInt(u16, result[6..8], self.ancount, .big);
         std.mem.writeInt(u16, result[8..10], self.nscount, .big);
@@ -176,43 +163,18 @@ pub fn modifyEdns(
     defer builder.deinit();
 
     const header = try packet_parser.parseHeader(original_packet);
-    builder.id = header.id;
-    builder.qr = header.qr;
-    builder.opcode = header.opcode;
-    builder.aa = header.aa;
-    builder.tc = header.tc;
-    builder.rd = header.rd;
-    builder.ra = header.ra;
-    builder.z = header.z;
-    builder.ad = header.ad;
-    builder.cd = header.cd;
-    builder.rcode = header.rcode;
+    builder.copyHeader(header);
 
+    // These sections keep their offsets. OPT is only valid in Additional.
     var pos = try wire_scan.questionSectionEnd(original_packet, header.qdcount);
-    try builder.sections.appendSlice(builder.allocator, original_packet[framing.HEADER_BYTES..pos]);
+    for (0..@as(usize, header.ancount) + header.nscount) |_| {
+        const rr = try wire_scan.scanResourceRecord(original_packet, &pos);
+        if (rr.rtype == 41) return error.InvalidEdnsOptSection;
+    }
+    try builder.sections.appendSlice(allocator, original_packet[framing.HEADER_BYTES..pos]);
     builder.qdcount = header.qdcount;
-
-    // Copy Answer Section verbatim (offsets unchanged); reject illegal OPT records.
-    const answer_start = pos;
-    for (0..header.ancount) |_| {
-        const rr = try wire_scan.scanResourceRecord(original_packet, &pos);
-        if (rr.rtype == 41) return error.InvalidEdnsOptSection;
-    }
-    if (header.ancount > 0) {
-        try builder.sections.appendSlice(builder.allocator, original_packet[answer_start..pos]);
-        builder.ancount = header.ancount;
-    }
-
-    // Copy Authority Section verbatim (offsets unchanged); reject illegal OPT records.
-    const authority_start = pos;
-    for (0..header.nscount) |_| {
-        const rr = try wire_scan.scanResourceRecord(original_packet, &pos);
-        if (rr.rtype == 41) return error.InvalidEdnsOptSection;
-    }
-    if (header.nscount > 0) {
-        try builder.sections.appendSlice(builder.allocator, original_packet[authority_start..pos]);
-        builder.nscount = header.nscount;
-    }
+    builder.ancount = header.ancount;
+    builder.nscount = header.nscount;
 
     // Process Additional Section: drop existing OPT records. Any non-OPT RR that follows a
     // skipped OPT has shifted wire offsets, so re-encode its owner name and compressed RDATA
@@ -246,9 +208,9 @@ fn appendDecompressedName(
     dns_packet: []const u8,
     pos: *usize,
 ) !void {
-    var name_buf: [dns_name.MAX_TEXT_BYTES]u8 = undefined;
-    const name = try wire_scan.reconstructNameInto(dns_packet, pos, &name_buf);
-    try dns_name.appendWire(out, allocator, name);
+    var name_buf: [dns_name.MAX_WIRE_BYTES]u8 = undefined;
+    const name = try wire_scan.uncompressedNameInto(dns_packet, pos, &name_buf);
+    try out.appendSlice(allocator, name);
 }
 
 fn appendDecompressedRecord(
@@ -321,16 +283,13 @@ fn appendDecompressedRecord(
     std.mem.writeInt(u16, out.items[rdlength_idx..][0..2], @intCast(rdata_out_len), .big);
 }
 
-/// 修改 DNS 响应包的 RDATA（仅支持 Answer Section 的 A/AAAA 记录）
-/// match_context: 用于匹配需要修改的 RR（类型、IP 地址等）
-/// new_addrs: 可选的新 IPv4/IPv6 地址（每个地址族最多一个）
-/// new_ttl: 可选的新 TTL 值（null 表示保留原值）
+/// Rewrite address records in the answer section.
 pub fn modifyRdata(
     original_packet: []const u8,
-    rr_type: ?u16, // 要修改的 RR 类型（1=A, 28=AAAA），null 表示不限类型
-    match_addrs: ?[]const []const u8, // 要匹配的 IP 地址列表（null 表示匹配所有）
+    rr_type: ?u16,
+    match_addrs: ?[]const []const u8,
     new_addrs: ?[]const []const u8,
-    new_ttl: ?u32, // 新的 TTL（null 表示保留原值）
+    new_ttl: ?u32, // Null preserves the original TTL.
     allocator: std.mem.Allocator,
 ) ![]u8 {
     var new_ip4: ?[4]u8 = null;
@@ -353,7 +312,6 @@ pub fn modifyRdata(
     errdefer allocator.free(result);
     var pos = try wire_scan.questionSectionEnd(original_packet, header.qdcount);
 
-    // 处理 Answer Section
     for (0..header.ancount) |_| {
         const rr = try wire_scan.scanResourceRecord(original_packet, &pos);
         const rdata = original_packet[rr.rdata_start..rr.rdata_end];
@@ -399,7 +357,6 @@ pub fn modifyRdata(
     return result;
 }
 
-/// 匹配 IP 地址（支持 A 和 AAAA）
 fn matchIpAddress(rtype: u16, rdata: []const u8, match_addrs: []const []const u8) bool {
     for (match_addrs) |addr_str| {
         if (rtype == 1 and rdata.len == 4) {

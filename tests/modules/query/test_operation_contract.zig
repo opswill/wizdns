@@ -147,6 +147,35 @@ test "query.operation: submitStep keeps ready result with caller" {
     }
 }
 
+test "query.operation: stale submission leaves the current request and completion intact" {
+    const allocator = std.testing.allocator;
+    var server = upstreams.Server{ .name = "primary", .allocator = allocator, .resolver = undefined };
+    var op = operation.Operation.init();
+    defer op.deinit();
+    const old_generation = try op.beginPending();
+    op.finishCompletion();
+
+    const query = try buildDnsQuery(allocator, 1, "current.test", 1);
+    defer allocator.free(query);
+    var current = try op.startForwardOnly(.{
+        .target = .{ .server = &server },
+        .query_packet = query,
+        .request_id = "CURRENT1".*,
+        .allocator = allocator,
+        .completion_ctx = &op,
+        .completion_fn = ignoreCompletion,
+    });
+    defer current.deinit();
+    var stale = current.pending_upstream;
+    stale.request.generation = old_generation;
+    try std.testing.expectError(error.StaleOperation, op.submitPendingUpstream(stale));
+    try std.testing.expect(op.pending_query != null);
+    try std.testing.expectEqualSlices(u8, query, op.pending_query.?.packet);
+    var completion: operation.UpstreamCompletion = .canceled;
+    try std.testing.expect(op.acceptCompletion(current.pending_upstream.request.generation, &completion));
+    op.finishCompletion();
+}
+
 test "query.operation: submitStep propagates runtime initialization failure" {
     const allocator = std.testing.allocator;
     var server = upstreams.Server{

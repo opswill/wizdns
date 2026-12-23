@@ -243,6 +243,32 @@ fn driveErrorReason(_: anyerror) stream_connection.StreamCloseReason {
     return .internal_error;
 }
 
+test "runtime.stream_stats: cumulative listener counters exceed the 32-bit range" {
+    const max = std.math.maxInt(u32);
+    var stats: wizdns.internals.ingress.doh.h1_stats.PollerStats = .{
+        .base = .{ .accepted = max, .closed = max, .requests_total = max, .close_requests_total = max },
+        .requests_keep_alive = max,
+    };
+    stats.base.noteAccepted(1);
+    stats.noteRequest(true);
+    stats.base.noteClose(.completed, 1);
+    try std.testing.expectEqual(max + 1, stats.base.accepted);
+    try std.testing.expectEqual(max + 1, stats.base.closed);
+    try std.testing.expectEqual(max + 1, stats.base.requests_total);
+    try std.testing.expectEqual(max + 1, stats.base.close_requests_total);
+    try std.testing.expectEqual(max + 1, stats.requests_keep_alive);
+    try std.testing.expectEqual(1, stats.base.live_peak);
+}
+
+test "runtime.stream_stats: ratios preserve hundredths across the full counter range" {
+    const ratio = wizdns.runtime.listener.stream_stats.ratioX100;
+    const max = std.math.maxInt(u64);
+    try std.testing.expectEqual(0, ratio(max, 0));
+    try std.testing.expectEqual(166, ratio(5, 3));
+    try std.testing.expectEqual(99, ratio(max - 1, max));
+    try std.testing.expectEqual(max * 100, ratio(max, 1));
+}
+
 test "runtime.stream_runtime: init preserves explicit poller count" {
     var connections: wizdns.runtime.capacity.Capacity = .{ .limit = 4 };
     var explicit = try stream_runtime.Runtime.init(std.testing.allocator, .{ .poller_count = 5 }, &connections);
@@ -517,7 +543,8 @@ test "runtime.stream_runtime: runPollerPoolRuntime reports ready and stops on si
             pub fn submitIncoming(_: *@This(), _: anytype) error{ QueueFull, QueueBudgetExceeded }!void {}
         };
 
-        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        started: bool = false,
+        detached: usize = 0,
         stopped: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         worker_storage: [1]Worker = .{.{}},
@@ -543,9 +570,15 @@ test "runtime.stream_runtime: runPollerPoolRuntime reports ready and stops on si
     };
 
     const Init = struct {
-        fn apply(pool: *FakePool, shared: *Shared) !void {
-            pool.* = .{ .shared = shared, .pollers = shared.worker_storage[0..] };
-            shared.started.store(true, .release);
+        shared: *Shared,
+
+        pub fn beforeStop(self: @This()) void {
+            self.shared.detached += 1;
+        }
+
+        fn apply(pool: *FakePool, init: @This()) !void {
+            pool.* = .{ .shared = init.shared, .pollers = &init.shared.worker_storage };
+            init.shared.started = true;
         }
     };
 
@@ -559,7 +592,7 @@ test "runtime.stream_runtime: runPollerPoolRuntime reports ready and stops on si
             };
             defer runtime.deinit();
             const addr = dns_resolve.initIp4(.{ 127, 0, 0, 1 }, 0);
-            stream_runtime.runPollerPoolRuntime(FakePool, &runtime, "test.stream_runtime", "tcp", addr, "listener", latch, shared, Init.apply) catch {
+            stream_runtime.runPollerPoolRuntime(FakePool, &runtime, "test.stream_runtime", "tcp", addr, "listener", latch, Init{ .shared = shared }, Init.apply) catch {
                 shared.failed.store(true, .release);
             };
         }
@@ -583,7 +616,8 @@ test "runtime.stream_runtime: runPollerPoolRuntime reports ready and stops on si
     thread.join();
     joined = true;
 
-    try std.testing.expect(shared.started.load(.acquire));
+    try std.testing.expect(shared.started);
+    try std.testing.expectEqual(1, shared.detached);
     try std.testing.expect(!shared.failed.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), shared.stopped.load(.monotonic));
 }

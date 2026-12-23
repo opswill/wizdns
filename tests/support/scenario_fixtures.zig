@@ -2,8 +2,6 @@
 
 const wizdns = @import("wizdns");
 
-// 中文说明：这是本地闭环场景测试的便捷聚合层，
-// 统一暴露 fake upstream、DNS/HTTP 客户端和常用断言，避免继续把这类能力误归到 network suite 专属目录名下。
 const counting_udp = @import("fakes/counting_udp_server.zig");
 const dns_packet_asserts = @import("asserts/dns_packet_asserts.zig");
 const metrics_asserts = @import("asserts/metrics_asserts.zig");

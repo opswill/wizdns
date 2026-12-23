@@ -8,7 +8,7 @@ const dns_framing = @import("../../../../wire/dns/mod.zig").framing;
 pub fn Handler(comptime Client: type, comptime StreamContext: type) type {
     return struct {
         pub fn isFinalHttpErrorStatus(status: i32) bool {
-            return status >= 200 and status != 200;
+            return status > 200;
         }
 
         pub fn makeNvNoCopy(name: []const u8, value: []const u8) nghttp2.nghttp2_nv {

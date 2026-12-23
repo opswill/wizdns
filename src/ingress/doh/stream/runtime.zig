@@ -88,12 +88,10 @@ const RouterConn = struct {
 
     fn handoffJob(self: *RouterConn) handoff.ConnectionJob {
         const job: handoff.ConnectionJob = .{
-            .allocator = self.allocator,
             .tls_session = self.tls_session.take(),
             .dispatcher = self.dispatcher,
             .listener_name = self.listener_name,
             .peer_addr = self.peer_addr,
-            .conn_buf = .empty,
             .admission = self.admission,
         };
         self.admission = null;
@@ -162,7 +160,7 @@ pub const StreamPoller = struct {
 
         if (h1_result_storage) |result_storage| {
             self.h1 = @as(doh_http1.Poller, undefined);
-            self.h1.?.init(allocator, runtime, poller_id, dispatcher, listener_name, &self.event_backend, result_storage) catch |err| {
+            self.h1.?.init(allocator, runtime, poller_id, &self.event_backend, result_storage) catch |err| {
                 self.h1 = null;
                 return err;
             };
@@ -284,20 +282,11 @@ pub const StreamPool = struct {
     pub fn queueStats(self: *StreamPool) QueueStatsPair {
         var stats: QueueStatsPair = .{};
         for (self.pollers) |*poller| {
-            const incoming = poller.incoming.queueStats();
-            stats.ingress.depth += incoming.depth;
-            stats.ingress.peak += incoming.peak;
-            stats.ingress.dropped += incoming.dropped;
-            stats.ingress.max_len = incoming.max_len;
-            if (poller.h1) |*h1| {
-                const res = h1.results.state();
-                stats.result.depth += res.pending;
-            }
-            if (poller.h2) |*h2| {
-                const res = h2.results.state();
-                stats.result.depth += res.pending;
-            }
+            stats.ingress.addActivity(poller.incoming.queueStats());
+            if (poller.h1) |*h1| stats.result.addActivity(h1.results.queueStats());
+            if (poller.h2) |*h2| stats.result.addActivity(h2.results.queueStats());
         }
+        stats.ingress.max_len = self.incoming_storage.slots.len;
         if (self.h1_result_storage) |*s| stats.result.max_len += s.slots.len;
         if (self.h2_result_storage) |*s| stats.result.max_len += s.slots.len;
         return stats;
@@ -378,7 +367,7 @@ fn expireAllDeadlines(loop: *StreamPoller, now_ns: u64) void {
                     };
                     continue;
                 }
-                stream_vtable_runtime.closeVTableConnection(RouterConn, loop, SCOPE, "DoH-stream", ROUTER_VTABLE, @ptrCast(loop), conn, timeoutReason(conn), timeoutLabel(conn));
+                stream_vtable_runtime.closeVTableConnection(RouterConn, loop, SCOPE, "DoH-stream", ROUTER_VTABLE, @ptrCast(loop), conn, .timeout, "TLS handshake timeout");
             },
             TAG_H1 => if (loop.h1) |*h1| doh_http1.handleExpired(h1, slot, now_ns),
             TAG_H2 => if (loop.h2) |*h2| doh_http2.handleExpired(h2, slot, now_ns),
@@ -416,11 +405,10 @@ fn pollerMain(loop: *StreamPoller) void {
         }.f,
         struct {
             fn f(poller: *StreamPoller) void {
-                if (poller.stopping.load(.seq_cst) and !poller.stop_closed_once) {
+                if (stream_acceptor_runtime.beginShutdown(poller)) {
                     stream_vtable_runtime.closeAllOpenVTableConnections(RouterConn, poller, SCOPE, "DoH-stream", ROUTER_VTABLE, @ptrCast(poller), .stopping, "listener stopping");
                     if (poller.h1) |*h1| doh_http1.closeAll(h1);
                     if (poller.h2) |*h2| doh_http2.closeAll(h2);
-                    poller.stop_closed_once = true;
                 }
                 if (poller.h2) |*h2| doh_http2.processWork(h2);
             }
@@ -442,11 +430,7 @@ fn pollerMain(loop: *StreamPoller) void {
                 return -1;
             }
         }.f,
-        struct {
-            fn f(poller: *StreamPoller) void {
-                handleAllReady(poller);
-            }
-        }.f,
+        handleAllReady,
         struct {
             fn f(poller: *StreamPoller) void {
                 stream_vtable_runtime.closeAllOpenVTableConnections(RouterConn, poller, SCOPE, "DoH-stream", ROUTER_VTABLE, @ptrCast(poller), .stopping, "listener stopping");
@@ -457,20 +441,16 @@ fn pollerMain(loop: *StreamPoller) void {
     ) catch platform.compat.process.terminateFailure();
 }
 
-fn timeoutReason(_: *RouterConn) stream_connection.StreamCloseReason {
-    return .timeout;
-}
-
-fn timeoutLabel(_: *RouterConn) []const u8 {
-    return "TLS handshake timeout";
-}
-
 fn driveErrorReason(err: anyerror) stream_connection.StreamCloseReason {
     return switch (err) {
         error.QueueFull, error.QueueBudgetExceeded => .queue_full,
         error.SSLReadFailed, error.SSLWriteFailed => .protocol_error,
         else => .internal_error,
     };
+}
+
+fn driveRouter(ctx: *anyopaque, conn: *anyopaque) !void {
+    try routeConnection(@ptrCast(@alignCast(ctx)), @ptrCast(@alignCast(conn)));
 }
 
 const ROUTER_VTABLE = stream_connection.StreamConnectionVTable{
@@ -497,20 +477,8 @@ const ROUTER_VTABLE = stream_connection.StreamConnectionVTable{
             };
         }
     }.f,
-    .drive_readable = struct {
-        fn f(ctx: *anyopaque, conn_ptr: *anyopaque) anyerror!void {
-            const loop: *StreamPoller = @ptrCast(@alignCast(ctx));
-            const conn: *RouterConn = @ptrCast(@alignCast(conn_ptr));
-            try routeConnection(loop, conn);
-        }
-    }.f,
-    .drive_writable = struct {
-        fn f(ctx: *anyopaque, conn_ptr: *anyopaque) anyerror!void {
-            const loop: *StreamPoller = @ptrCast(@alignCast(ctx));
-            const conn: *RouterConn = @ptrCast(@alignCast(conn_ptr));
-            try routeConnection(loop, conn);
-        }
-    }.f,
+    .drive_readable = driveRouter,
+    .drive_writable = driveRouter,
     .start_close = struct {
         fn f(_: *anyopaque, conn_ptr: *anyopaque, _: stream_connection.StreamCloseReason) void {
             const conn: *RouterConn = @ptrCast(@alignCast(conn_ptr));

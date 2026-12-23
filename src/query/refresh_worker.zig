@@ -118,18 +118,13 @@ fn onCompletion(ctx_ptr: *anyopaque, generation: u64, completion: upstream_async
     defer if (ctx.leaveCallback(completed)) ctx.destroy();
 
     const step = ctx.operation.resumeUpstream(generation, completion);
-    const result = ctx.operation.submitStep(step) catch |err| {
+    var result = ctx.operation.submitStep(step) catch |err| {
         logger.warnWithId(SCOPE, &ctx.request_id, "缓存刷新 continuation 提交失败: error={s}", .{@errorName(err)});
         return;
     };
     switch (result) {
-        .submitted => {
-            completed = false;
-        },
-        .ready => |ready_value| {
-            var ready = ready_value;
-            ready.deinit();
-        },
+        .submitted => completed = false,
+        .ready => |*ready| ready.deinit(),
     }
 }
 

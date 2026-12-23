@@ -70,10 +70,14 @@ pub fn SingleConsumerFreeListPool(comptime Node: type, comptime next_field_name:
         }
 
         pub fn release(self: *Self, buffer: *Node) void {
+            self.releaseList(buffer, buffer);
+        }
+
+        pub fn releaseList(self: *Self, first: *Node, last: *Node) void {
             while (true) {
                 const head = self.free_list.load(.acquire);
-                @field(buffer, next_field_name) = head;
-                if (self.free_list.cmpxchgWeak(head, buffer, .acq_rel, .acquire) == null) return;
+                @field(last, next_field_name) = head;
+                if (self.free_list.cmpxchgWeak(head, first, .acq_rel, .acquire) == null) return;
             }
         }
     };

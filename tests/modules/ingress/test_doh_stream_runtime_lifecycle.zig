@@ -8,7 +8,7 @@ const compat = wizdns.platform.compat;
 const tmpdir = @import("../../support/core/tmpdir.zig");
 const TcpPair = @import("../../support/core/tcp_pair.zig").TcpPair;
 
-fn exerciseInThreadRouting(alpn: []const u8, enable_target: bool) !void {
+fn exerciseInThreadRouting(alpn: []const u8, http: wizdns.wire.alpn.DohVersions, workers: usize) !void {
     const allocator = std.testing.allocator;
     var tmp = tmpdir.Tmp.init();
     defer tmp.deinit();
@@ -33,14 +33,8 @@ fn exerciseInThreadRouting(alpn: []const u8, enable_target: bool) !void {
     }, false);
     defer client_ctx.deinit();
 
-    const is_h2 = std.mem.eql(u8, alpn, "h2");
-    const http = wizdns.wire.alpn.DohVersions{
-        .http1 = if (enable_target) !is_h2 else is_h2,
-        .http2 = if (enable_target) is_h2 else !is_h2,
-    };
-
     var connections: wizdns.runtime.capacity.Capacity = .{ .limit = 4 };
-    var runtime = try wizdns.runtime.listener.stream_runtime.Runtime.init(allocator, .{ .poller_count = 1 }, &connections);
+    var runtime = try wizdns.runtime.listener.stream_runtime.Runtime.init(allocator, .{ .poller_count = workers }, &connections);
     defer runtime.deinit();
     var capacity: wizdns.runtime.capacity.Capacity = .{ .limit = 4 };
     runtime.configureAdmissionBudget(&capacity, 8);
@@ -53,7 +47,7 @@ fn exerciseInThreadRouting(alpn: []const u8, enable_target: bool) !void {
     try pool.init(
         allocator,
         &runtime,
-        1,
+        workers,
         http,
         &dispatcher,
         "stream-test",
@@ -63,6 +57,15 @@ fn exerciseInThreadRouting(alpn: []const u8, enable_target: bool) !void {
     );
     var stopped = false;
     defer if (!stopped) pool.stop();
+
+    try std.testing.expectEqual(workers, pool.pollers.len);
+    const queues = pool.queueStats();
+    try std.testing.expectEqual(connections.limit, queues.ingress.max_len);
+    try std.testing.expectEqual(@as(usize, if (http.http1 and http.http2) 16 else 8), queues.result.max_len);
+    for (pool.pollers) |*poller| {
+        try std.testing.expectEqual(http.http1, poller.h1 != null);
+        try std.testing.expectEqual(http.http2, poller.h2 != null);
+    }
 
     const pair = try TcpPair.init();
     defer compat.socket.close(pair.local);
@@ -83,6 +86,7 @@ fn exerciseInThreadRouting(alpn: []const u8, enable_target: bool) !void {
     try wizdns.internals.transport.io.stream.tlsHandshakeClient(&client, 2000);
     try std.testing.expectEqualStrings(alpn, client.getSelectedAlpn());
 
+    const enable_target = if (std.mem.eql(u8, alpn, "h2")) http.http2 else http.http1;
     if (!enable_target) {
         // Unsupported ALPN target must close the peer socket promptly.
         var buf: [256]u8 = undefined;
@@ -105,39 +109,17 @@ fn exerciseInThreadRouting(alpn: []const u8, enable_target: bool) !void {
 }
 
 test "ingress.doh.stream.runtime: in-thread routing adopts h2 and http1 without extra threads" {
-    for ([_][]const u8{ "h2", "http/1.1" }) |alpn| try exerciseInThreadRouting(alpn, true);
+    try exerciseInThreadRouting("http/1.1", .{ .http1 = true }, 4);
+    try exerciseInThreadRouting("h2", .{ .http2 = true }, 4);
 }
 
 test "ingress.doh.stream.runtime: disabled protocol target closes connection and releases admission" {
-    for ([_][]const u8{ "h2", "http/1.1" }) |alpn| try exerciseInThreadRouting(alpn, false);
+    try exerciseInThreadRouting("http/1.1", .{ .http2 = true }, 1);
+    try exerciseInThreadRouting("h2", .{ .http1 = true }, 1);
 }
 
-test "ingress.doh.listener: unified stream topology uses exactly worker_count pollers" {
-    const t1 = doh.listener.streamTopology(1, .{ .http1 = true, .http2 = true });
-    try std.testing.expectEqual(@as(usize, 1), t1.pollers);
-    try std.testing.expect(t1.http1);
-    try std.testing.expect(t1.http2);
-    try std.testing.expectEqual(@as(usize, 1), t1.total_pollers);
-
-    const t4_both = doh.listener.streamTopology(wizdns.runtime.limits.DEFAULT_DOH_STREAM_WORKER_COUNT, .{ .http1 = true, .http2 = true });
-    try std.testing.expectEqual(@as(usize, 4), t4_both.pollers);
-    try std.testing.expect(t4_both.http1);
-    try std.testing.expect(t4_both.http2);
-    try std.testing.expectEqual(@as(usize, 4), t4_both.total_pollers);
-
-    const t4_h1 = doh.listener.streamTopology(4, .{ .http1 = true, .http2 = false });
-    try std.testing.expectEqual(@as(usize, 4), t4_h1.pollers);
-    try std.testing.expect(t4_h1.http1);
-    try std.testing.expect(!t4_h1.http2);
-    try std.testing.expectEqual(@as(usize, 4), t4_h1.total_pollers);
-
-    const t4_h2 = doh.listener.streamTopology(4, .{ .http1 = false, .http2 = true });
-    try std.testing.expectEqual(@as(usize, 4), t4_h2.pollers);
-    try std.testing.expect(!t4_h2.http1);
-    try std.testing.expect(t4_h2.http2);
-    try std.testing.expectEqual(@as(usize, 4), t4_h2.total_pollers);
-
-    const t8 = doh.listener.streamTopology(8, .{ .http1 = true, .http2 = true });
-    try std.testing.expectEqual(@as(usize, 8), t8.pollers);
-    try std.testing.expectEqual(@as(usize, 8), t8.total_pollers);
+test "ingress.doh.listener: mixed protocols share the configured pollers" {
+    for ([_]usize{ 1, 4, 8 }) |workers| {
+        try exerciseInThreadRouting("h2", .{ .http1 = true, .http2 = true }, workers);
+    }
 }

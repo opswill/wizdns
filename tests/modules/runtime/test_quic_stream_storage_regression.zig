@@ -109,8 +109,8 @@ test "QUIC stream storage: HTTP request and response payloads are released befor
     var canceled: Cancel = .{ .storage = &storage };
     const flag = try state.ensureCancelFlag();
     flag.attachCancel(&canceled, Cancel.cancel, Cancel.retain, Cancel.drop);
-    state.resp_body = ResponseBody.allocatorOwned(a, try a.dupe(u8, "response"));
-    state.resp_ready = true;
+    try ti.ingress.doh.h3_response.setTextResponse(state, "response");
+    try std.testing.expectEqualStrings("8", state.respContentLength());
     try std.testing.expect(failing.allocated_bytes - failing.freed_bytes > prepared_bytes);
     failing.fail_index = failing.alloc_index;
     failing.resize_fail_index = failing.resize_index;
@@ -122,7 +122,7 @@ test "QUIC stream storage: HTTP request and response payloads are released befor
     try std.testing.expect(reused.pathSlice() == null and reused.contentTypeSlice() == null);
     try std.testing.expect(reused.cancel_requested == null and reused.resp_body == .empty);
     try std.testing.expectEqual(0, reused.bodySlice().len);
-    try std.testing.expect(!reused.processing and !reused.resp_ready);
+    try std.testing.expect(!reused.processing and reused.respContentLength().len == 0);
     try std.testing.expect(!failing.has_induced_failure);
 }
 

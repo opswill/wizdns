@@ -263,7 +263,7 @@ pub const Peer = struct {
         try self.flush();
     }
     fn flush(self: *Peer) !void {
-        if (self.http == null) return io.flushPendingPackets(self);
+        if (self.http == null) return udp.flushPendingPackets(self, self.conn.?);
         var view = self.httpView();
         try h3io.writeHttp3Frames(&view);
     }

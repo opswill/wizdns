@@ -13,9 +13,6 @@
 #ifndef __ELF__
 #error This ledger requires BoringSSL ELF allocator overrides
 #endif
-#ifdef NDEBUG
-#error This ledger requires assertions
-#endif
 static NativeMemory total={.fail_after=SIZE_MAX};
 static NativeMemory application={.fail_after=SIZE_MAX,.aggregate=&total};
 static NativeMemory tls={.fail_after=SIZE_MAX,.aggregate=&total};

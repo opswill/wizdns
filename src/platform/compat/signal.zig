@@ -1,4 +1,4 @@
-// src/platform/compat/signal.zig - POSIX 进程信号与停止唤醒封装
+// POSIX shutdown signals and failure reporting.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -29,16 +29,13 @@ const PosixStopWakeup = struct {
 
 var posix_stop_wakeup: ?PosixStopWakeup = null;
 
-var installed = false;
 var state_mutex: std.Io.Mutex = .init;
 var init_ref_count: usize = 0;
-var old_sigint: ?std.posix.Sigaction = null;
-var old_sigterm: ?std.posix.Sigaction = null;
-var old_sigalrm: ?std.posix.Sigaction = null;
+var old_sigint: std.posix.Sigaction = undefined;
+var old_sigterm: std.posix.Sigaction = undefined;
+var old_sigalrm: std.posix.Sigaction = undefined;
 
-// 首次收到退出信号后，给优雅退出一个有限窗口；
-// 若进程卡在不可中断阻塞（例如启动阶段某些库调用）超过该窗口，
-// 则由 SIGALRM 触发 _exit(1) 强制退出，避免 systemd 固定等待 90s。
+// Bound shutdown even when startup blocks before the main loop.
 const FORCE_EXIT_GRACE_SECONDS: u32 = 5;
 
 fn posixAlarmHandler(_: std.posix.SIG) callconv(.c) void {
@@ -62,37 +59,25 @@ fn triggerStopWakeupSignalSafe() void {
     }
 }
 
-/// 第一次收到信号时设置 stop_requested，触发优雅关闭；
-/// 第二次收到信号时直接强制退出（exit code 1），避免关闭流程卡住时用户无法脱困。
-/// 这是 Docker/systemd/nginx/CoreDNS 等广泛采用的惯例。
-///
-/// 重要：第二次信号必须使用 std.c._exit（即 POSIX _exit），而非 std.process.exit。
-/// 后者在 link_libc 模式下调用 libc exit()，会执行 atexit 清理、刷新 stdio 缓冲区等，
-/// 不是 async-signal-safe 的，在信号处理器中调用会导致死锁（主线程持有 libc 内部锁时）。
+/// The first signal requests shutdown. A second forces immediate exit.
+/// Use _exit because libc exit handlers are unsafe in signal context.
 fn posixSignalHandler(_: std.posix.SIG) callconv(.c) void {
     const errno = std.c._errno();
     const saved_errno = errno.*;
     defer errno.* = saved_errno;
     if (!enterCallback()) return;
     if (stop_requested.swap(true, .acq_rel)) {
-        // 第二次信号：使用 _exit(1) 强制退出（async-signal-safe，不执行清理，不会死锁）
         std.c._exit(1);
     }
     triggerStopWakeupSignalSafe();
-    // 首次信号后启动 alarm 兜底，确保最迟在 N 秒后强制退出。
     shutdown_alarm_armed.store(true, .release);
     _ = std.c.alarm(FORCE_EXIT_GRACE_SECONDS);
     leaveCallback();
-    // 使用 write(2, ...) 向 stderr 输出提示——write 是 async-signal-safe 的。
-    // 不能使用 std.debug.print / logger 等非信号安全的函数。
+    // Only async-signal-safe output is allowed here.
     const msg = "\n[signal] 收到退出信号，正在优雅关闭（再次按 Ctrl+C 或等待数秒将强制退出）\n";
     _ = std.c.write(2, msg.ptr, msg.len);
 }
 
-/// 初始化优雅退出信号处理。
-///
-/// - 上层模块不直接触碰平台信号 API，统一通过 compat 封装。
-/// - 当前在 POSIX 安装 SIGINT/SIGTERM/SIGALRM 处理。
 pub fn init() !void {
     state_mutex.lockUncancelable(std.Options.debug_io);
     defer state_mutex.unlock(std.Options.debug_io);
@@ -131,9 +116,7 @@ pub fn init() !void {
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    var prev_alarm: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.ALRM, &alarm_act, &prev_alarm);
-    old_sigalrm = prev_alarm;
+    std.posix.sigaction(.ALRM, &alarm_act, &old_sigalrm);
 
     // Admit callbacks before installing SIGINT/SIGTERM so early signals are never dropped.
     callback_state.store(1, .release);
@@ -144,52 +127,31 @@ pub fn init() !void {
         .flags = 0,
     };
 
-    var prev_int: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.INT, &act, &prev_int);
-    old_sigint = prev_int;
+    std.posix.sigaction(.INT, &act, &old_sigint);
+    std.posix.sigaction(.TERM, &act, &old_sigterm);
 
-    var prev_term: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.TERM, &act, &prev_term);
-    old_sigterm = prev_term;
-
-    installed = true;
     init_ref_count = 1;
 }
 
-/// 反初始化并恢复原始信号处理器。
 pub fn deinit() void {
     state_mutex.lockUncancelable(std.Options.debug_io);
     defer state_mutex.unlock(std.Options.debug_io);
 
-    if (init_ref_count > 1) {
-        init_ref_count -= 1;
-        return;
-    }
-    init_ref_count = 0;
-
-    if (!installed) return;
+    if (init_ref_count == 0) return;
+    init_ref_count -= 1;
+    if (init_ref_count != 0) return;
 
     _ = callback_state.fetchAnd(~@as(u32, 1), .acq_rel);
     // Only nonblocking pipe writes and alarm setup remain in admitted callbacks.
     while (callback_state.load(.acquire) != 0) std.atomic.spinLoopHint();
 
-    if (old_sigint) |old| {
-        std.posix.sigaction(.INT, &old, null);
-    }
-    if (old_sigterm) |old| {
-        std.posix.sigaction(.TERM, &old, null);
-    }
+    std.posix.sigaction(.INT, &old_sigint, null);
+    std.posix.sigaction(.TERM, &old_sigterm, null);
     if (shutdown_alarm_armed.swap(false, .acq_rel)) {
         _ = std.c.alarm(0);
     }
-    if (old_sigalrm) |old| {
-        std.posix.sigaction(.ALRM, &old, null);
-    }
+    std.posix.sigaction(.ALRM, &old_sigalrm, null);
 
-    installed = false;
-    old_sigint = null;
-    old_sigterm = null;
-    old_sigalrm = null;
     if (posix_stop_wakeup) |stop_wakeup| {
         socket.close(stop_wakeup.recv_fd);
         socket.close(stop_wakeup.send_fd);
@@ -199,15 +161,10 @@ pub fn deinit() void {
     failure_requested.store(false, .release);
 }
 
-/// 查询是否收到退出信号。
 pub fn shouldStop() bool {
     return stop_requested.load(.acquire);
 }
 
-/// 主动请求优雅停止。
-///
-/// 启动阶段若部分子线程已就绪、随后又发生致命错误，
-/// 应由应用层显式触发统一停机，避免后台线程继续运行并访问已回收状态。
 pub fn requestStop() void {
     stop_requested.store(true, .release);
     state_mutex.lockUncancelable(std.Options.debug_io);
@@ -215,14 +172,12 @@ pub fn requestStop() void {
     triggerStopWakeupSignalSafe();
 }
 
-/// 记录不可恢复的运行故障并请求停机；普通停止请求不能清除故障。
-/// 调用者必须在 signal 的初始化生命周期内，最终 deinit 前 join 所有使用者。
 pub fn requestFailure() void {
     failure_requested.store(true, .release);
     requestStop();
 }
 
-/// 应用在运行线程全部退出后、最终 deinit 前读取退出状态。
+/// Check after joining workers and before signal teardown.
 pub fn hasFailure() bool {
     return failure_requested.load(.acquire);
 }

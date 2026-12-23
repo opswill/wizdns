@@ -1,4 +1,4 @@
-// runtime/listener/stream_acceptor.zig - TCP/TLS stream accept 循环
+// Stream listener accept loop.
 
 const std = @import("std");
 const logger = @import("../../observability/logger.zig");
@@ -65,60 +65,6 @@ pub fn acceptIntoPollers(
     scope: []const u8,
     protocol_name: []const u8,
 ) ExitReason {
-    const PoolType = @TypeOf(poller_pool);
-    const RuntimeType = @TypeOf(runtime);
-    const SubmitCtx = struct {
-        runtime: RuntimeType,
-        poller_pool: PoolType,
-        scope: []const u8,
-        protocol_name: []const u8,
-    };
-
-    var submit_ctx = SubmitCtx{
-        .runtime = runtime,
-        .poller_pool = poller_pool,
-        .scope = scope,
-        .protocol_name = protocol_name,
-    };
-
-    return acceptConnectionsLoop(server_sock, @ptrCast(&submit_ctx), struct {
-        fn f(ctx_ptr: *anyopaque, client_sock: compat_socket.socket_t, peer_addr: dns_resolve.Address) void {
-            const ctx: *SubmitCtx = @ptrCast(@alignCast(ctx_ptr));
-            ctx.runtime.tryAdmitAcceptedConnection() catch |err| {
-                logger.warn(
-                    ctx.scope,
-                    "listener admission 拒绝新连接: protocol={s} reason={s} active={d}/{d}",
-                    .{
-                        ctx.protocol_name,
-                        @errorName(err),
-                        ctx.runtime.connections.active.load(.acquire),
-                        ctx.runtime.connections.limit,
-                    },
-                );
-                compat_socket.close(client_sock);
-                return;
-            };
-
-            const job: AcceptedConnectionJob = .{ .sock = client_sock, .peer_addr = peer_addr, .accepted_at_ns = platform.compat.time.monotonicNs(), .admission = ctx.runtime.connections };
-            runtime_poller_pool.submitRoundRobinJob(ctx.poller_pool, job) catch |err| {
-                if (err == error.QueueFull or err == error.QueueBudgetExceeded) {
-                    ctx.runtime.runtime_metrics.noteAdmissionRejectedIngressQueue();
-                    logger.warn(ctx.scope, "poller 注册队列回压: protocol={s} reason={s} action=close_connection", .{ ctx.protocol_name, @errorName(err) });
-                } else {
-                    logger.err(ctx.scope, "提交连接到 poller 失败: protocol={s} error={s}", .{ ctx.protocol_name, @errorName(err) });
-                }
-                compat_socket.close(client_sock);
-                ctx.runtime.connections.release();
-            };
-        }
-    }.f);
-}
-
-fn acceptConnectionsLoop(
-    server_sock: compat_socket.socket_t,
-    submit_ctx: *anyopaque,
-    submit_fn: AcceptedConnectionSubmitFn,
-) ExitReason {
     var backoff_accept = false;
     while (!compat_signal.shouldStop()) {
         const stop_fd = compat_signal.stopWakeupFd();
@@ -153,60 +99,34 @@ fn acceptConnectionsLoop(
             continue;
         }
 
-        var server_only = [_]compat_poll.pollfd{.{
-            .fd = server_sock,
-            .events = @intCast(compat_poll.POLL.IN),
-            .revents = 0,
-        }};
-        var with_stop = [_]compat_poll.pollfd{
-            .{
-                .fd = server_sock,
-                .events = @intCast(compat_poll.POLL.IN),
-                .revents = 0,
-            },
-            .{
-                .fd = stop_fd orelse compat_poll.INVALID_FD,
-                .events = @intCast(compat_poll.POLL.IN),
-                .revents = 0,
-            },
+        var fds = [_]compat_poll.pollfd{
+            .{ .fd = server_sock, .events = @intCast(compat_poll.POLL.IN), .revents = 0 },
+            .{ .fd = stop_fd orelse compat_poll.INVALID_FD, .events = @intCast(compat_poll.POLL.IN), .revents = 0 },
         };
-
-        if (stop_fd) |_| {
-            _ = compat_poll.poll(&with_stop, -1) catch |err| {
-                if (err == error.Interrupted) continue;
-                logger.err("listener.accept", "poll 监听 socket 失败: error={s}", .{@errorName(err)});
-                return .failed;
-            };
-            if (compat_poll.hasError(with_stop[0].revents)) {
-                logger.err("listener.accept", "poll 返回监听 socket 错误事件: revents={d}", .{with_stop[0].revents});
-                return .failed;
-            }
-            if (compat_poll.hasError(with_stop[1].revents)) {
-                logger.err("listener.accept", "poll 返回 stop wakeup 错误事件: revents={d}", .{with_stop[1].revents});
-                return .failed;
-            }
-            if ((with_stop[1].revents & compat_poll.POLL.IN) != 0) {
-                continue;
-            }
-        } else {
-            // 正常运行时 signal compat 会提供 stop wakeup fd；若早期启动路径没有初始化，
-            // 使用短超时兜底，避免 Manager.deinit() 设置 stop flag 后 accept 线程永久停在 poll(-1)。
-            _ = compat_poll.poll(&server_only, STOPLESS_POLL_TIMEOUT_MS) catch |err| {
-                if (err == error.Interrupted) continue;
-                logger.err("listener.accept", "poll 监听 socket 失败: error={s}", .{@errorName(err)});
-                return .failed;
-            };
-            if (compat_poll.hasError(server_only[0].revents)) {
-                logger.err("listener.accept", "poll 返回监听 socket 错误事件: revents={d}", .{server_only[0].revents});
+        // Bound shutdown latency when no stop wakeup is available.
+        const watched: []compat_poll.pollfd = if (stop_fd != null) fds[0..] else fds[0..1];
+        const timeout: i32 = if (stop_fd != null) -1 else STOPLESS_POLL_TIMEOUT_MS;
+        _ = compat_poll.poll(watched, timeout) catch |err| {
+            if (err == error.Interrupted) continue;
+            logger.err("listener.accept", "poll 监听 socket 失败: error={s}", .{@errorName(err)});
+            return .failed;
+        };
+        if (compat_poll.hasError(fds[0].revents)) {
+            logger.err("listener.accept", "poll 返回监听 socket 错误事件: revents={d}", .{fds[0].revents});
+            return .failed;
+        }
+        if (stop_fd != null) {
+            if (compat_poll.hasError(fds[1].revents)) {
+                logger.err("listener.accept", "poll 返回 stop wakeup 错误事件: revents={d}", .{fds[1].revents});
                 return .failed;
             }
+            if ((fds[1].revents & compat_poll.POLL.IN) != 0) continue;
         }
 
         var peer_storage: compat_socket.sockaddr_storage = std.mem.zeroes(compat_socket.sockaddr_storage);
-        var peer_len: compat_socket.socklen_t = @sizeOf(compat_socket.sockaddr_storage);
 
         while (!compat_signal.shouldStop()) {
-            peer_len = @sizeOf(compat_socket.sockaddr_storage);
+            var peer_len: compat_socket.socklen_t = @sizeOf(compat_socket.sockaddr_storage);
             const client_sock = compat_socket.acceptNonBlockingCloseOnExec(server_sock, @ptrCast(&peer_storage), &peer_len) catch |err| {
                 if (err == error.WouldBlock) break;
                 if (err == error.Interrupted) continue;
@@ -221,10 +141,46 @@ fn acceptConnectionsLoop(
             compat_socket.setTcpNoDelay(client_sock, true) catch {};
 
             const peer_addr: dns_resolve.Address = .{ .storage = peer_storage, .len = peer_len };
-            submit_fn(submit_ctx, client_sock, peer_addr);
+            submitAccepted(runtime, poller_pool, scope, protocol_name, client_sock, peer_addr);
         }
     }
     return .stopping;
+}
+
+fn submitAccepted(
+    runtime: anytype,
+    poller_pool: anytype,
+    scope: []const u8,
+    protocol_name: []const u8,
+    client_sock: compat_socket.socket_t,
+    peer_addr: dns_resolve.Address,
+) void {
+    runtime.tryAdmitAcceptedConnection() catch |err| {
+        logger.warn(
+            scope,
+            "listener admission 拒绝新连接: protocol={s} reason={s} active={d}/{d}",
+            .{
+                protocol_name,
+                @errorName(err),
+                runtime.connections.active.load(.acquire),
+                runtime.connections.limit,
+            },
+        );
+        compat_socket.close(client_sock);
+        return;
+    };
+
+    const job: AcceptedConnectionJob = .{ .sock = client_sock, .peer_addr = peer_addr, .accepted_at_ns = platform.compat.time.monotonicNs(), .admission = runtime.connections };
+    runtime_poller_pool.submitRoundRobinJob(poller_pool, job) catch |err| {
+        if (err == error.QueueFull or err == error.QueueBudgetExceeded) {
+            runtime.runtime_metrics.noteAdmissionRejectedIngressQueue();
+            logger.warn(scope, "poller 注册队列回压: protocol={s} reason={s} action=close_connection", .{ protocol_name, @errorName(err) });
+        } else {
+            logger.err(scope, "提交连接到 poller 失败: protocol={s} error={s}", .{ protocol_name, @errorName(err) });
+        }
+        compat_socket.close(client_sock);
+        runtime.connections.release();
+    };
 }
 
 /// Init closes failed sockets; this consumer releases their credit. Success transfers both to conn.
@@ -249,6 +205,14 @@ pub fn processIncomingAccepted(
             continue;
         };
     }
+}
+
+/// Stop follows the last publication. No later batch may create new connections.
+pub fn beginShutdown(poller: anytype) bool {
+    if (!poller.stopping.load(.seq_cst) or poller.stop_closed_once) return false;
+    poller.stop_closed_once = true;
+    drainAcceptedQueue(&poller.incoming);
+    return true;
 }
 
 /// Publishers must have stopped before final cleanup. Socket ownership is consumed here.

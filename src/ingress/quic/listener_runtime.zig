@@ -33,8 +33,25 @@ pub const RunArgs = struct {
 };
 
 const owners = @import("connection_owner.zig");
+const tls = @import("tls.zig");
 const SendQueue = @import("send_queue.zig").Queue;
 const packet_router = @import("packet_router.zig");
+
+fn initMailboxes(queues: anytype, storage: anytype, waker: *owners.Loop) !void {
+    var prepared: usize = 0;
+    errdefer deinitMailboxes(queues[0..prepared], waker);
+    for (queues) |*queue| {
+        queue.* = try @TypeOf(queue.*).initShared(storage, try owner_mailbox.nextIncarnation());
+        prepared += 1;
+    }
+}
+
+fn deinitMailboxes(queues: anytype, waker: *owners.Loop) void {
+    for (queues) |*queue| {
+        if (!queue.state().stopping) queue.requestStop(waker) catch platform.compat.process.terminateFailure();
+        queue.deinit();
+    }
+}
 
 pub fn run(comptime Params: type, args: RunArgs) !void {
     const sock = try compat_socket.socketNonBlockingCloseOnExec(args.addr.family(), compat_socket.SOCK.DGRAM, compat_socket.IPPROTO.UDP);
@@ -42,7 +59,7 @@ pub fn run(comptime Params: type, args: RunArgs) !void {
     defer if (owns_sock) compat_socket.close(sock);
     try datagram_socket.configureBoundDatagramSocket(sock, args.addr, Params.scope, Params.display_protocol);
     const local_bind = try dns_resolve.Address.fromSocket(sock);
-    const ssl_ctx = try Params.makeServerSslCtx(args.allocator, args.tls_config);
+    const ssl_ctx = try tls.makeServerSslCtx(args.allocator, args.tls_config, Params.matchesAlpn);
     defer boringssl.SSL_CTX_free(ssl_ctx);
     var runtime = datagram_runtime.Runtime.init(args.allocator, args.connections);
     const storage_capacity = try std.math.mul(usize, args.runtime_budget.capacity, 2);
@@ -75,26 +92,14 @@ pub fn run(comptime Params: type, args: RunArgs) !void {
     output.waker = &socket_owner.loop;
     const results = try args.allocator.alloc(Params.ResultQueue, count);
     defer args.allocator.free(results);
-    var prepared_results: usize = 0;
-    defer for (results[0..prepared_results]) |*result| {
-        if (!result.state().stopping) result.requestStop(&socket_owner.loop) catch platform.compat.process.terminateFailure();
-        result.deinit();
-    };
-    for (results) |*result| {
-        result.* = try Params.ResultQueue.initShared(&completions, try owner_mailbox.nextIncarnation());
-        prepared_results += 1;
-    }
+    try initMailboxes(results, &completions, &socket_owner.loop);
+    defer deinitMailboxes(results, &socket_owner.loop);
+
     const inputs = try args.allocator.alloc(owners.Packets, count);
     defer args.allocator.free(inputs);
-    var prepared_inputs: usize = 0;
-    defer for (inputs[0..prepared_inputs]) |*input| {
-        if (!input.state().stopping) input.requestStop(&socket_owner.loop) catch platform.compat.process.terminateFailure();
-        input.deinit();
-    };
-    for (inputs) |*input| {
-        input.* = try owners.Packets.initShared(&incoming, try owner_mailbox.nextIncarnation());
-        prepared_inputs += 1;
-    }
+    try initMailboxes(inputs, &incoming, &socket_owner.loop);
+    defer deinitMailboxes(inputs, &socket_owner.loop);
+
     const Worker = owners.Owner(Params);
     var notifications: datagram_socket.ReceiveNotifications = .{};
     const workers = try args.allocator.alloc(Worker, count);

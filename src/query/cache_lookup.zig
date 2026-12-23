@@ -14,14 +14,13 @@ pub const Hit = struct {
     key: []const u8,
 };
 
-pub fn packet(
-    dispatcher: anytype,
+pub fn lookup(
+    store: *cache.packet_store.PacketStore,
     key: []const u8,
     request: []const u8,
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!?Hit {
-    const packet_cache = dispatcher.packet_cache orelse return null;
-    const result = try packet_cache.lookup(key, request, cache.policy_epoch.current(), allocator) orelse return null;
+    const result = try store.lookup(key, request, cache.policy_epoch.current(), allocator) orelse return null;
     const header = dns.parseHeader(result.packet) catch unreachable;
     return .{
         .response = .{ .body = ResponseBody.allocatorOwned(allocator, result.packet), .effective_rcode = header.rcode },
@@ -43,11 +42,10 @@ pub const ResponseInput = struct {
 };
 
 pub fn response(
-    dispatcher: anytype,
+    response_cache: *cache.ResponseCache,
     input: ResponseInput,
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!?Hit {
-    const response_cache = dispatcher.response_cache orelse return null;
     const key = cache_key.response(
         input.normalized_qname,
         input.qtype,
@@ -58,12 +56,5 @@ pub fn response(
         input.query_packet,
         input.transport_profile,
     ) catch return null;
-    const result = try response_cache.lookup(key, input.query_packet, cache.policy_epoch.current(), allocator) orelse return null;
-    const header = dns.parseHeader(result.packet) catch unreachable;
-    return .{
-        .response = .{ .body = ResponseBody.allocatorOwned(allocator, result.packet), .effective_rcode = header.rcode },
-        .needs_refresh = result.is_stale or result.needs_prefetch,
-        .refresh_timeout_ms = result.refresh_timeout_ms,
-        .key = key,
-    };
+    return lookup(response_cache, key, input.query_packet, allocator);
 }

@@ -88,7 +88,6 @@ test "protocol.dns: buildHostsResponse(A) roundtrip via parseResourceRecord/extr
     defer allocator.free(qi.name);
     try std.testing.expectEqualStrings("example.com", qi.name);
 
-    // parseQuery 已把 pos 留在 QTYPE/QCLASS 之前，这里重新从 12 走一遍更直观：
     pos = 12;
     const qname = try dns.reconstructName(resp, &pos, allocator);
     defer allocator.free(qname);

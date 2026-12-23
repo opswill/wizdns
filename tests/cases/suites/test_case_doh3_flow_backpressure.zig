@@ -81,7 +81,7 @@ fn run(force_poll: bool) !void {
             \\{{"global":{{"log":{{"level":"info","output":"dns.log"}}}},
             \\"listeners":[{{"name":"h3","protocol":"doh","address":"127.0.0.1","port":{d},"tls":{{"cert_file":"server.crt","key_file":"server.key","alpn_protocols":["h3"]}}}}],
             \\"upstreams":[{{"server":{{"name":"unused","protocol":"udp","address":"127.0.0.1","port":9}}}}],
-            \\"rules":[{{"name":"health","request":[{{"match":{{"qname":{{"full":["health.owner.test"]}}}},"actions":[{{"reject":{{"rcode":"NXDOMAIN"}}}}]}}]}}]}}
+            \\"rules":[{{"name":"health","request":[{{"match":{{"qname":{{"full":["drop.owner.test"]}}}},"actions":[{{"reject":{{"drop":true}}}}]}},{{"match":{{"qname":{{"full":["health.owner.test"]}}}},"actions":[{{"reject":{{"rcode":"NXDOMAIN"}}}}]}}]}}]}}
         , .{port});
         defer allocator.free(cfg);
         var child = try spawn(&tmp, "config.json", cfg);
@@ -122,6 +122,15 @@ fn run(force_poll: bool) !void {
             try std.testing.expectEqual(@as(u16, 0), header.id);
             try std.testing.expectEqual(@as(u4, 3), header.rcode);
         }
+        const drop = try runtime.buildDnsQuery(allocator, 0, "drop.owner.test", 1);
+        defer allocator.free(drop);
+        var dropped: flow.Stream = .{};
+        try peer.submit(&dropped, drop);
+        deadline = runtime.time.monotonicNs() + 5 * std.time.ns_per_s;
+        while (dropped.closes == 0) try peer.drive(deadline);
+        try std.testing.expectEqual(1, dropped.closes);
+        try std.testing.expectEqual(0, dropped.wire_len);
+
         // A reused connection still gives a new stream only its initial 8-byte credit.
         try peer.submit(&streams[2], packet);
         deadline = runtime.time.monotonicNs() + 5 * std.time.ns_per_s;

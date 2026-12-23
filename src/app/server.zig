@@ -46,16 +46,12 @@ fn deinitUpstreamMap(
 }
 
 pub fn start(io: std.Io, allocator: std.mem.Allocator, config_path: []const u8) !void {
-    // 1. Load and validate configuration before initializing the logger so config errors
-    // do not create log files and always report structured console diagnostics.
-    var parsed_cfg = config.loader.load(io, allocator, config_path) catch |err| {
-        return err;
-    };
+    // Report configuration errors before creating any log files.
+    var parsed_cfg = try config.loader.load(io, allocator, config_path);
     defer parsed_cfg.deinit();
 
     try config.validator.validate(&parsed_cfg.value, allocator);
 
-    // 2. Initialize logging, platform networking, and graceful shutdown signals.
     const log_settings = try log_settings_mod.resolveLogSettings(parsed_cfg.value.global);
 
     if (log_settings.enabled) {
@@ -74,7 +70,6 @@ pub fn start(io: std.Io, allocator: std.mem.Allocator, config_path: []const u8) 
         logger.debug(SCOPE, "日志配置: level={s} output={s}", .{ @tagName(log_settings.level), if (log_settings.output) |o| o else "console" });
     }
 
-    // 3. Enter runtime initialization and service loop.
     logger.info(SCOPE, "配置验证通过", .{});
 
     try runService(io, allocator, parsed_cfg.value);
@@ -138,7 +133,7 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
         logger.info(SCOPE, "未配置 bootstrap_upstream，使用第一个直连 server: name={s}", .{bootstrap_server_cfg.name});
     }
 
-    // 4. Build upstream map (bootstrap server -> remaining servers -> groups).
+    // Build the bootstrap server before its dependents and groups last.
     logger.info(SCOPE, "开始构建上游映射表", .{});
     var upstream_map = std.StringHashMap(upstream.Upstream).init(allocator);
     defer {
@@ -162,14 +157,7 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
             null,
             &process_stop,
         );
-        errdefer {
-            serv.deinit();
-            allocator.destroy(serv);
-        }
-        try upstream_map.put(bootstrap_server_cfg.name, .{ .server = serv });
-        if (metrics_collector) |collector| {
-            try collector.attachUpstream(serv, metrics_sources.snapshotUpstreamMetrics);
-        }
+        try upstream_factory.registerOwned(&upstream_map, .{ .server = serv }, metrics_collector);
         break :blk serv;
     };
     logger.info(SCOPE, "bootstrap 上游已初始化: name={s} protocol={s} addr={s}:{d}", .{ bootstrap_server_cfg.name, bootstrap_server_cfg.protocol, bootstrap_server_cfg.address, bootstrap_server_cfg.port });
@@ -199,14 +187,7 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
             bootstrap_proxy_resolver,
             &process_stop,
         );
-        errdefer {
-            serv.deinit();
-            allocator.destroy(serv);
-        }
-        try upstream_map.put(name, .{ .server = serv });
-        if (metrics_collector) |collector| {
-            try collector.attachUpstream(serv, metrics_sources.snapshotUpstreamMetrics);
-        }
+        try upstream_factory.registerOwned(&upstream_map, .{ .server = serv }, metrics_collector);
         logger.info(SCOPE, "server 上游已初始化: name={s} protocol={s} addr={s}:{d}", .{ name, s.protocol, s.address, s.port });
     }
 
@@ -244,18 +225,15 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
         }
 
         const grp = try allocator.create(upstream.Group);
-        errdefer allocator.destroy(grp);
-        grp.* = try upstream.Group.init(io, g_cfg.name, allocator, member_instances, strat);
-        errdefer grp.deinit();
-        try upstream_map.put(g_cfg.name, .{ .group = grp });
-        if (metrics_collector) |collector| {
-            try collector.attachUpstreamGroup(grp, metrics_sources.snapshotUpstreamGroupMetrics);
-        }
+        grp.* = upstream.Group.init(io, g_cfg.name, allocator, member_instances, strat) catch |err| {
+            allocator.destroy(grp);
+            return err;
+        };
+        try upstream_factory.registerOwned(&upstream_map, .{ .group = grp }, metrics_collector);
         logger.info(SCOPE, "group 已初始化: name={s} strategy={s} members={d}", .{ g_cfg.name, g_cfg.strategy, g_cfg.members.len });
     }
 
-    // 5. 确定默认上游。default upstream 属于规则/query 层，可引用 server 或 group；
-    // bootstrap upstream 属于传输自举层，只允许直连 server。
+    // The default route may use a group, but bootstrap requires a direct server.
     logger.info(SCOPE, "确定默认上游", .{});
     const default_up: upstream.Upstream = upstream_map.get(default_upstream_name) orelse {
         logger.err(SCOPE, "默认上游不存在: name={s}", .{default_upstream_name});
@@ -267,13 +245,11 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
     defer resource_runtime_state.deinit();
     const resource_mgr = resource_runtime_state.manager;
 
-    // 7. 初始化规则引擎
     var rules_engine: ?rules.RuleEngine = null;
     if (cfg.rules.len > 0) {
         logger.info(SCOPE, "初始化规则引擎: rules={d}", .{cfg.rules.len});
         rules_engine = try rules.RuleEngine.init(cfg.rules, resource_mgr, allocator);
 
-        // 输出规则摘要
         for (cfg.rules, 0..) |rule, i| {
             const has_request = if (rule.request) |_| "请求" else "";
             const has_response = if (rule.response) |_| "响应" else "";
@@ -286,7 +262,6 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
         engine.deinit();
     };
 
-    // 7.5 初始化全局缓存系统
     var caches = try cache_runtime.CacheRuntime.init(allocator, cfg.global, metrics_collector);
     defer caches.deinit();
 
@@ -314,7 +289,6 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
         dispatcher.refresh_queue.deinit();
     }
 
-    // 8. 启动 Listener 管理器
     logger.info(SCOPE, "启动监听器管理器: listeners={d}", .{cfg.listeners.len});
     const listener_plans = try @import("listener_plan.zig").create(allocator, cfg.listeners);
     defer allocator.free(listener_plans);
@@ -354,11 +328,9 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
 
     logger.info(SCOPE, "服务已启动", .{});
 
-    // 9. 主循环
     logger.debug(SCOPE, "进入主事件循环", .{});
     var exit_reason: []const u8 = "signal.stop_requested";
     while (!platform.compat.signal.shouldStop()) {
-        // 处理 DNS 缓存刷新队列（stale/prefetch）
         if (caches.refresh_concurrency != 0) {
             query_mod.processRefreshQueue(&dispatcher);
         }

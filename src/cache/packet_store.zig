@@ -48,16 +48,16 @@ pub const Stats = struct {
 };
 
 const AtomicStats = struct {
-    hits: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    misses: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    policy_invalid_misses: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    expired_misses: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    stale_hits: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    prefetch_hits: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    uncacheable: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    evictions: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    entries: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
-    total_bytes: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
+    hits: compat_atomic.Value(u64) = .init(0),
+    misses: compat_atomic.Value(u64) = .init(0),
+    policy_invalid_misses: compat_atomic.Value(u64) = .init(0),
+    expired_misses: compat_atomic.Value(u64) = .init(0),
+    stale_hits: compat_atomic.Value(u64) = .init(0),
+    prefetch_hits: compat_atomic.Value(u64) = .init(0),
+    uncacheable: compat_atomic.Value(u64) = .init(0),
+    evictions: compat_atomic.Value(u64) = .init(0),
+    entries: compat_atomic.Value(u64) = .init(0),
+    total_bytes: compat_atomic.Value(u64) = .init(0),
 };
 
 const Entry = struct {
@@ -264,18 +264,9 @@ const Shard = struct {
         entry.clock_next = null;
     }
 
-    fn removeWithAdapter(self: *Shard, entry: *Entry, adapter: anytype) usize {
+    fn remove(self: *Shard, entry: *Entry, adapter: anytype) usize {
         const owned_len = entry.allocation.len;
         _ = self.map.removeAdapted(entry.keyBytes(), adapter);
-        self.unlink(entry);
-        self.bytes -= owned_len;
-        entry.destroy(self.allocator);
-        return owned_len;
-    }
-
-    fn remove(self: *Shard, entry: *Entry, map_ctx: SeededStringContext) usize {
-        const owned_len = entry.allocation.len;
-        _ = self.map.removeContext(entry.keyBytes(), map_ctx);
         self.unlink(entry);
         self.bytes -= owned_len;
         entry.destroy(self.allocator);
@@ -443,7 +434,7 @@ pub const PacketStore = struct {
         shard.lock.lockUncancelable(std.Options.debug_io);
         defer shard.lock.unlock(std.Options.debug_io);
         if (shard.map.getAdapted(key, adapter)) |old| {
-            const removed_bytes = shard.removeWithAdapter(old, adapter);
+            const removed_bytes = shard.remove(old, adapter);
             _ = self.stats_atomic.entries.fetchSub(1, .monotonic);
             _ = self.stats_atomic.total_bytes.fetchSub(removed_bytes, .monotonic);
         } else if (shard.map.count() < shard.max_entries and entry.allocation.len <= shard.max_bytes - shard.bytes) {

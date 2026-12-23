@@ -69,12 +69,6 @@ pub const Context = struct {
     }
 };
 
-fn drainPipe(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, max_bytes: usize) ![]u8 {
-    var reader_buf: [8192]u8 = undefined;
-    var reader = file.readerStreaming(io, &reader_buf);
-    return reader.interface.allocRemaining(allocator, .limited(max_bytes));
-}
-
 fn spawnCollect(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -92,15 +86,25 @@ fn spawnCollect(
     });
     errdefer child.kill(io);
 
-    var stdout_future = try std.Io.concurrent(io, drainPipe, .{ allocator, io, child.stdout.?, stdout_limit });
-    errdefer _ = stdout_future.cancel(io) catch {};
-    var stderr_future = try std.Io.concurrent(io, drainPipe, .{ allocator, io, child.stderr.?, 16 * 1024 * 1024 });
-    errdefer _ = stderr_future.cancel(io) catch {};
+    // Observe both limits while the child can still block on either pipe.
+    var storage: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var output: std.Io.File.MultiReader = undefined;
+    output.init(allocator, io, storage.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer output.deinit();
+    try output.checkAnyError();
+    while (output.fill(8192, .none)) |_| {
+        try output.checkAnyError();
+        if (output.reader(0).bufferedLen() > stdout_limit or
+            output.reader(1).bufferedLen() > 16 * 1024 * 1024) return error.StreamTooLong;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => return err,
+    }
 
-    const stdout = try stdout_future.await(io);
-    const stderr = try stderr_future.await(io);
     const term = try child.wait(io);
-    return .{ .term = term, .stdout = stdout, .stderr = stderr };
+    const stdout = try output.toOwnedSlice(0);
+    errdefer allocator.free(stdout);
+    return .{ .term = term, .stdout = stdout, .stderr = try output.toOwnedSlice(1) };
 }
 
 fn printTail(label: []const u8, bytes: []const u8) void {

@@ -3,7 +3,8 @@
 const std = @import("std");
 const candidates_fixture = @import("../../../support/dns/doh_candidates.zig");
 const lane_fixture = @import("../../../support/upstream/runtime_lane.zig");
-const ti = @import("wizdns").internals;
+const wizdns = @import("wizdns");
+const ti = wizdns.internals;
 
 const test_clients = ti.outbound.dns_client;
 const udp_driver = test_clients.udp;
@@ -79,6 +80,7 @@ const NegotiationFallbackDriver = struct {
         if (self.ready_response) |response| {
             try out.append(allocator, response);
             self.ready_response = null;
+            if (response.err) |err| return err;
             return;
         }
         if (self.ready_token) |token| {
@@ -207,6 +209,20 @@ test "outbound.dns_client QUIC TLS rejects malformed ALPN wire data" {
         .{ .insecure_skip_verify = true },
         &.{0},
     ));
+}
+
+test "outbound.dns_client QUIC TLS uses the default ALPN only for an absent or empty list" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.SSLSetALPNFailed, quic_tls.initClientSslCtx(
+        allocator,
+        .{ .insecure_skip_verify = true, .alpn_protocols = &.{} },
+        &.{0},
+    ));
+    const ctx = try quic_tls.initClientSslCtx(allocator, .{
+        .insecure_skip_verify = true,
+        .alpn_protocols = &.{"h3"},
+    }, &.{0});
+    defer wizdns.platform.bindings.ssl.SSL_CTX_free(ctx);
 }
 
 test "outbound.dns_client driver: udp reports full internal id capacity" {
@@ -890,20 +906,38 @@ test "outbound.dns_client driver: active dot polls only the TLS requested direct
     });
     defer driver.asDriver().deinit();
 
+    var pair = try @import("../../../support/tls/nonblocking_pair.zig").Pair.init();
+    defer pair.deinit();
+    driver.socket_fd = pair.takeServerSocket();
+    driver.tls_session = pair.server.take();
     driver.phase = .active;
-    driver.socket_fd = 0;
-    defer driver.socket_fd = null;
+    const now = compat_time.monotonicNs();
+    try driver.asDriver().submit(makeQueryRequest(27, now + std.time.ns_per_s), allocator);
+    try std.testing.expect(try driver.requests.moveNext());
 
-    driver.want_read = true;
-    var fd_info = driver.asDriver().pollFd() orelse return error.TestExpectedPollFd;
-    try std.testing.expect(fd_info.interest.read);
-    try std.testing.expect(!fd_info.interest.write);
+    driver.write_needs_read = true;
+    const read = driver.asDriver().pollFd().?;
+    try std.testing.expect(read.interest.read);
+    try std.testing.expect(!read.interest.write);
 
-    driver.want_read = false;
-    driver.want_write = true;
-    fd_info = driver.asDriver().pollFd() orelse return error.TestExpectedPollFd;
-    try std.testing.expect(!fd_info.interest.read);
-    try std.testing.expect(fd_info.interest.write);
+    const req = driver.requests.inflight.head.?;
+    req.send_off = req.framed_query.len;
+    driver.write_needs_read = false;
+    driver.read_needs_write = true;
+    const write = driver.asDriver().pollFd().?;
+    try std.testing.expect(!write.interest.read);
+    try std.testing.expect(write.interest.write);
+
+    try std.testing.expectEqual(1, try pair.client.write("\x00"));
+    try wizdns.platform.compat.net.waitReadable(driver.socket_fd.?, 1000);
+    var out: std.ArrayList(async_driver.QueryResponse) = .empty;
+    defer out.deinit(allocator);
+    try driver.asDriver().onTimeout(now, allocator, &out);
+    try std.testing.expect(driver.asDriver().pollFd().?.interest.write);
+    try driver.asDriver().onEvent(now, .{ .writable = true }, allocator, &out);
+    try std.testing.expectEqual(1, req.response_len_read);
+    try std.testing.expect(driver.asDriver().pollFd().?.interest.read);
+    try std.testing.expect(!driver.asDriver().pollFd().?.interest.write);
 }
 
 test "outbound.dns_client driver: doh2 socks5 submit does not start proxy connect" {
@@ -1202,7 +1236,7 @@ test "outbound.dns_client driver: doh2 submit queues request without requiring a
     try std.testing.expect(driver.client.ready_streams.head.?.canceled);
 }
 
-test "outbound.dns_client driver: doh2 metrics observe owner connection and peer settings" {
+test "outbound.dns_client driver: doh2 metrics and pending work follow the connection lifetime" {
     const allocator = std.testing.allocator;
     const driver = try doh2_driver.DohAsyncDriver.init(std.testing.io, allocator, .{
         .protocol = .doh2,
@@ -1227,6 +1261,12 @@ test "outbound.dns_client driver: doh2 metrics observe owner connection and peer
     try std.testing.expect(snapshot.multiplexed_peer_capacity_known);
     try std.testing.expect(snapshot.multiplexed_peer_stream_capacity > 0);
     try std.testing.expectEqual(@as(u64, 7), snapshot.connection_reuse_total);
+
+    driver.client.io_continuation = true;
+    try std.testing.expect(driver.asDriver().hasWork());
+    try driver.client.drive(driver.asDriver().nextDeadlineNs().?, false, false);
+    try std.testing.expect(!driver.asDriver().metrics().multiplexed_connection_active);
+    try std.testing.expect(!driver.asDriver().hasWork());
 }
 
 test "outbound.dns_client driver: doh3 drainReady cancels expired pending request" {
@@ -1659,7 +1699,7 @@ test "outbound DoH auto: candidate activation failure preserves prepared objects
         .port = 443,
         .tls_config = .{ .server_name = "localhost", .alpn_protocols = &.{ "http/1.1", "h2", "h3" } },
     });
-    var inner = NegotiationFallbackDriver{};
+    var inner = NegotiationFallbackDriver{ .ready_response = .{ .token = 701, .err = error.AlpnNegotiatedH2 } };
     candidates_fixture.replaceActive(driver, inner.asDriver());
     defer driver.asDriver().deinit();
     const now = compat_time.monotonicNs();
@@ -1667,7 +1707,10 @@ test "outbound DoH auto: candidate activation failure preserves prepared objects
     failing.fail_index = failing.alloc_index;
     var out: std.ArrayList(async_driver.QueryResponse) = .empty;
     defer out.deinit(std.testing.allocator);
+    try out.append(std.testing.allocator, .{ .token = 700, .err = error.Timeout });
     try std.testing.expectError(error.OutOfMemory, driver.asDriver().onEvent(now, .{ .readable = true, .writable = true }, std.testing.allocator, &out));
+    try std.testing.expectEqual(1, out.items.len);
+    try std.testing.expectEqual(700, out.items[0].token);
     try std.testing.expectEqual(1, inner.reset_count);
     try std.testing.expect(!inner.deinitialized);
     try std.testing.expectEqual(@as(usize, 1), driver.current_candidate_index);
@@ -1719,7 +1762,7 @@ test "outbound DoH auto: untracked results release through the declared body all
 
 test "outbound DoH1: TLS wait direction overrides HTTP request progress" {
     const allocator = std.testing.allocator;
-    const pair = try @import("../../../support/core/tcp_pair.zig").TcpPair.init();
+    var pair = try @import("../../../support/tls/nonblocking_pair.zig").Pair.init();
     defer pair.deinit();
     const driver = try doh1_driver.Doh1AsyncDriver.init(std.testing.io, allocator, .{
         .protocol = .doh1,
@@ -1728,8 +1771,8 @@ test "outbound DoH1: TLS wait direction overrides HTTP request progress" {
         .tls_config = tlsConfig(),
     });
     defer driver.asDriver().deinit();
-    driver.client.socket_fd = pair.local;
-    defer driver.client.socket_fd = null;
+    driver.client.socket_fd = pair.takeServerSocket();
+    driver.client.tls_session = pair.server.take();
     driver.client.phase = .active;
     driver.client.connected = true;
     driver.client.last_used_ns = compat_time.monotonicNs();
@@ -1748,6 +1791,26 @@ test "outbound DoH1: TLS wait direction overrides HTTP request progress" {
     try std.testing.expect(!write.interest.read);
     driver.client.pending_io_wait = .none;
     try std.testing.expect(driver.asDriver().pollFd().?.interest.read);
+
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\x00\x00";
+    try std.testing.expectEqual(reply.len, try pair.client.write(reply));
+    try wizdns.platform.compat.net.waitReadable(driver.client.socket_fd.?, 1000);
+    // Resume a TLS read that previously requested write readiness.
+    driver.client.pending_io_wait = .write;
+    try driver.client.drive(compat_time.monotonicNs(), false, false);
+    try std.testing.expect(driver.asDriver().pollFd().?.interest.write);
+    try driver.client.drive(compat_time.monotonicNs(), false, true);
+    try std.testing.expect(req.response_complete);
+    var out: std.ArrayList(async_driver.QueryResponse) = .empty;
+    defer {
+        for (out.items) |*item| item.body.deinit();
+        out.deinit(allocator);
+    }
+    try driver.drainReady(compat_time.monotonicNs(), allocator, &out);
+    try std.testing.expectEqual(1, out.items.len);
+    try std.testing.expectEqual(801, out.items[0].token);
+    try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x34 }, out.items[0].body.slice());
+    try std.testing.expectEqual(0, driver.requests.count);
 }
 
 test "outbound DoH1: ready connection exposes one HTTP transaction slot" {
@@ -2099,8 +2162,7 @@ test "outbound DoT: handshake snapshots retain empty and independent TLS directi
     driver.phase = .handshaking;
     for ([_]bool{ false, true }) |read| {
         for ([_]bool{ false, true }) |write| {
-            driver.want_read = read;
-            driver.want_write = write;
+            driver.handshake_interest = .{ .read = read, .write = write };
             const watch = driver.asDriver().pollFd() orelse return error.MissingHandshakeWatch;
             try std.testing.expectEqual(pair.local, watch.fd);
             try std.testing.expectEqual(read, watch.interest.read);

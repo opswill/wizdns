@@ -3,11 +3,8 @@
 const std = @import("std");
 const platform = @import("../platform/mod.zig");
 
-/// 配置路径缓冲区最大长度
 pub const MAX_PATH_BUF = 320;
 
-/// 格式化配置路径（点分隔）：base.suffix
-/// 示例：formatPath(buf, "rules[0]", "request.match", .{}) → "rules[0].request.match"
 pub fn formatPath(
     buf: []u8,
     base: []const u8,
@@ -20,8 +17,6 @@ pub fn formatPath(
     return std.mem.print(buf, "{s}." ++ suffix_fmt, .{base} ++ suffix_args) catch base;
 }
 
-/// 格式化配置索引路径：base[index] 或 base.field[index]
-/// 示例：formatIndexPath(buf, "rules", "[{d}]", .{0}) → "rules[0]"
 pub fn formatIndexPath(
     buf: []u8,
     base: []const u8,
@@ -34,7 +29,7 @@ pub fn formatIndexPath(
     return std.mem.print(buf, "{s}" ++ suffix_fmt, .{base} ++ suffix_args) catch base;
 }
 
-/// 加载阶段的错误报告（logger 尚未初始化，走 compat.console）
+/// Configuration errors occur before logger startup.
 pub fn reportLoadError(
     comptime scope: []const u8,
     path: []const u8,
@@ -131,7 +126,6 @@ pub fn parseStringArray(
     return result;
 }
 
-/// 加载阶段的信息输出
 pub fn reportLoadInfo(
     comptime scope: []const u8,
     comptime fmt: []const u8,
@@ -140,8 +134,6 @@ pub fn reportLoadInfo(
     platform.compat.console.print("[{s}] INFO: " ++ fmt ++ "\n", .{scope} ++ args);
 }
 
-/// 检查 JSON 对象中是否存在目标结构体未定义的字段。
-/// 破坏性模式下，未知字段直接视为配置错误，不再静默忽略或降级为 warning。
 pub fn requireKnownFields(
     comptime T: type,
     comptime scope: []const u8,
@@ -167,8 +159,6 @@ pub fn requireKnownFields(
         }
     }
 
-    // 递归检查嵌套的 struct / ?struct 类型字段。
-    // 若该字段在 JSON 中存在且为 object，则对其嵌套字段做同样的未知字段检查。
     inline for (field_names, @typeInfo(T).@"struct".field_types) |field_name, field_type| {
         const NestedStruct = comptime extractNestedStruct(field_type);
         if (NestedStruct != void) {
@@ -183,11 +173,6 @@ pub fn requireKnownFields(
     }
 }
 
-/// 编译期辅助函数，从类型中提取可递归检查的 struct 类型。
-/// - 如果 T 是 struct，返回 T
-/// - 如果 T 是 ?SomeStruct（optional struct），返回 SomeStruct
-/// - 否则返回 void（表示不可递归）
-///
 fn extractNestedStruct(comptime T: type) type {
     return switch (@typeInfo(T)) {
         .@"struct" => T,

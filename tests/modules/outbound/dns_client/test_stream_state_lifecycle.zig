@@ -51,10 +51,9 @@ const doh3_request = dns_client.doh3_request;
 const doh3_response = dns_client.doh3_response;
 const doh3_stream = dns_client.doh3_stream;
 const doh3_stream_flow = dns_client.doh3_stream_flow;
-const doh3_stream_state = dns_client.doh3_stream_state;
+const quic_stream_state = dns_client.quic_stream_state;
 const doq_stream = dns_client.doq_stream;
 const doq_stream_flow = dns_client.doq_stream_flow;
-const doq_stream_state = dns_client.doq_stream_state;
 
 const ObjectStorage = dns_client.request_objects.Storage;
 
@@ -257,8 +256,6 @@ const H2StateCtx = struct {
         token: usize,
         result: AsyncPollResult,
     };
-    pub const pooled_request_buffer_retain_limit_bytes = 8;
-    pub const pooled_response_buffer_retain_limit_bytes = 8;
 };
 
 const H2State = doh2_stream_state.Handler(H2StateCtx);
@@ -337,7 +334,6 @@ test "outbound.dns_client.doh2: ready response uses caller allocator" {
 test "outbound.dns_client.doh2: stream state ignores canceled deadlines and marks ready once" {
     var client = H2Client{ .allocator = std.testing.allocator, .objects = try ObjectStorage.create(std.testing.allocator, 8) };
     defer client.objects.destroy();
-    defer {}
 
     var pending = doh2_stream.StreamContext{ .deadline_ns = 300 };
     var canceled = doh2_stream.StreamContext{ .deadline_ns = 100, .canceled = true };
@@ -355,7 +351,6 @@ test "outbound.dns_client.doh2: stream state ignores canceled deadlines and mark
 
     H2State.markReady(&client, &active);
     H2State.markReady(&client, &active);
-    try std.testing.expectEqual(@as(usize, 1), client.ready_streams.len);
     try std.testing.expectEqual(@as(usize, 1), client.ready_streams.len);
 }
 
@@ -408,7 +403,6 @@ test "outbound.dns_client.doh2: response data is capped to dns message size" {
     const allocator = std.testing.allocator;
     var client = H2Client{ .allocator = allocator, .objects = try ObjectStorage.create(allocator, 8) };
     defer client.objects.destroy();
-    defer {}
 
     var ctx = doh2_stream.StreamContext{};
     defer ctx.response_data.deinit(allocator);
@@ -454,7 +448,6 @@ test "outbound.dns_client.doh2: peer capacity becomes known after initial settin
 test "outbound.dns_client.doh2: flow cancels active stream into ready queue" {
     var client = H2Client{ .allocator = std.testing.allocator, .objects = try ObjectStorage.create(std.testing.allocator, 8) };
     defer client.objects.destroy();
-    defer {}
 
     var ctx = doh2_stream.StreamContext{
         .stream_id = 7,
@@ -465,10 +458,10 @@ test "outbound.dns_client.doh2: flow cancels active stream into ready queue" {
     client.schedule.mark(&ctx);
     client.active_streams.push(&ctx);
 
-    try std.testing.expect(try H2Flow.cancelCanceledStreams(&client));
+    try H2Flow.cancelCanceledStreams(&client);
+    try std.testing.expectEqual(error.Timeout, ctx.failed.?);
     H2State.reapFinished(&client);
     try std.testing.expectEqual(@as(usize, 0), client.active_streams.len);
-    try std.testing.expectEqual(@as(usize, 1), client.ready_streams.len);
     try std.testing.expectEqual(@as(usize, 1), client.ready_streams.len);
     try std.testing.expectEqual(error.Timeout, ctx.failed.?);
     try std.testing.expect(client.schedule.nextDeadline() == null);
@@ -482,7 +475,6 @@ test "outbound.dns_client.doh2: flow keeps pending streams above peer capacity" 
         .outgoing_stream_capacity = 0,
     };
     defer client.objects.destroy();
-    defer {}
 
     var ctx = doh2_stream.StreamContext{};
     client.pending_streams.push(&ctx);
@@ -650,7 +642,7 @@ const H3StateCtx = struct {
     };
 };
 
-const H3State = doh3_stream_state.Handler(H3StateCtx);
+const H3State = quic_stream_state.Handler(.doh3, H3StateCtx);
 const H3FakeConn = struct {
     callback_error: ?anyerror = null,
     ngtcp2_conn: ?*ngtcp2.Connection = null,
@@ -881,7 +873,9 @@ test "outbound.dns_client.doq: stream prepare frames query and reuses the reques
     try std.testing.expectEqual(@as(u16, 0x1234), ctx.original_dns_id);
 
     const buffer = ctx.request_data.ptr;
+    ctx.response_consumed = true;
     try ctx.prepare(&.{ 0xaa, 0xbb, 0x01 }, 600);
+    try std.testing.expect(!ctx.response_consumed);
     try std.testing.expectEqual(buffer, ctx.request_data.ptr);
     try ctx.prepare(&.{ 0xaa, 0xbb }, 700);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 2, 0x00, 0x00 }, ctx.request_data);
@@ -987,7 +981,7 @@ const DoqStateCtx = struct {
     };
 };
 
-const DoqState = doq_stream_state.Handler(DoqStateCtx);
+const DoqState = quic_stream_state.Handler(.doq, DoqStateCtx);
 const DoqFlow = doq_stream_flow.Handler(struct {
     pub fn markStreamReady(client: anytype, ctx: *doq_stream.StreamContext) void {
         DoqState.markReady(client, ctx);

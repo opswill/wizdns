@@ -57,7 +57,7 @@ python3 -B tests/bench/report.py compare .zig-cache/before.jsonl .zig-cache/afte
 
 ## 2. 可选开发与内存账本工具
 
-仓库 `tests/tools/` 提供若干不纳入默认测试套件的手动诊断与向量工具（内存账本工具面向 Linux x86_64 GNU，需先运行 `zig build deps-verify` 准备受管理静态库）：
+`tests/tools/` 下的工具需要手动运行。内存计量工具面向 Linux x86_64 GNU。使用 `zig build deps-verify` 校验依赖。若受管理的静态库缺失或已过期，在同步依赖源码后运行 `zig build deps`。
 
 | 工具 | 用途 |
 | --- | --- |
@@ -70,7 +70,12 @@ python3 -B tests/bench/report.py compare .zig-cache/before.jsonl .zig-cache/afte
 | `tests/tools/qpack_memory_ledger.c` | 测量 `nghttp3` QPACK 编码器/解码器与控制压力的内存上限 |
 | `tests/tools/http2_memory_ledger.c` | 测量 `nghttp2` session 与 HPACK 编解码器的原生请求字节 |
 
-各工具的编译参数与使用说明见对应源码头部注释（位于 `tests/tools/`）。
+从仓库根目录运行以下示例。两个脚本都会覆盖指定的输出文件，并在同一目录保存日志。它们依赖 Python 断言校验计量结果，请关闭 `-O` 和 `PYTHONOPTIMIZE`。编译 C 和 C++ 计量工具时也要保留断言，不要定义 `NDEBUG`。
+
+```sh
+python3 tests/tools/quic_native_memory.py --output .zig-cache/quic.jsonl
+python3 tests/tools/listener_memory_ledger.py --output .zig-cache/listener.jsonl --test-filter=udp_basic_reply_rcode
+```
 
 ---
 

@@ -20,7 +20,7 @@ pub const Native = struct {
         try socket.setCloseOnExec(fd, true);
         var self: Native = .{ .fd = fd, .events = try allocator.alloc(std.c.Kevent, @min(capacity, api.MAX_BATCH_EVENTS)) };
         errdefer allocator.free(self.events);
-        try self.applyChanges(&.{make(0, 0, std.c.EVFILT.USER, std.c.EV.ADD | std.c.EV.CLEAR)});
+        try self.applyChanges(&.{make(0, 0, std.c.EVFILT.USER, std.c.EV.ADD | std.c.EV.CLEAR)}, null);
         return self;
     }
     pub fn deinit(self: *Native, allocator: std.mem.Allocator) void {
@@ -56,27 +56,13 @@ pub const Native = struct {
             changes[count] = make(@intCast(fd), key, std.c.EVFILT.WRITE, if (want_write_filter) std.c.EV.ADD else std.c.EV.DELETE);
             count += 1;
         }
-        if (count != 0) try self.applyChanges(changes[0..count]);
-        if (want_read_filter) state.* |= bit_read_filter else state.* &= ~bit_read_filter;
-        if (want_write_filter) state.* |= bit_write_filter else state.* &= ~bit_write_filter;
-        if (interest.read) state.* |= bit_read_interest else state.* &= ~bit_read_interest;
+        if (count != 0) try self.applyChanges(changes[0..count], state);
     }
     pub fn remove(self: *Native, fd: socket.socket_t, key: usize, state: *usize) !bool {
-        var changes: [2]std.c.Kevent = undefined;
-        var count: usize = 0;
-        if (state.* & bit_read_filter != 0) {
-            changes[count] = make(@intCast(fd), key, std.c.EVFILT.READ, std.c.EV.DELETE);
-            count += 1;
-        }
-        if (state.* & bit_write_filter != 0) {
-            changes[count] = make(@intCast(fd), key, std.c.EVFILT.WRITE, std.c.EV.DELETE);
-            count += 1;
-        }
-        if (count != 0) try self.applyChanges(changes[0..count]);
-        state.* = 0;
+        if (state.* != 0) try self.update(fd, key, .{ .terminal = false }, state);
         return true;
     }
-    fn applyChanges(self: *Native, inputs: []const std.c.Kevent) !void {
+    fn applyChanges(self: *Native, inputs: []const std.c.Kevent, state: ?*usize) !void {
         var events: [2]std.c.Kevent = undefined;
         var receipts: [2]std.c.Kevent = undefined;
         for (inputs, 0..) |input, i| {
@@ -89,20 +75,43 @@ pub const Native = struct {
                 if (std.posix.errno(rc) == .INTR) continue;
                 return error.EventRegistrationFailed;
             }
-            if (rc != @as(c_int, @intCast(inputs.len))) return error.EventRegistrationFailed;
-            for (inputs, receipts[0..inputs.len]) |event, receipt| {
-                if (receipt.ident != event.ident or receipt.filter != event.filter or receipt.flags & std.c.EV.ERROR == 0) {
-                    return error.EventRegistrationFailed;
-                }
-                if (receipt.data != 0) {
-                    if (event.filter == std.c.EVFILT.USER and
-                        (receipt.data == @backingInt(std.posix.E.INVAL) or receipt.data == @backingInt(std.posix.E.NOSYS)))
-                        return error.UnsupportedEventBackend;
-                    return error.EventRegistrationFailed;
-                }
-            }
+            if (rc > inputs.len) return error.EventRegistrationFailed;
+            const results = receipts[0..@intCast(rc)];
+            if (state) |filters| return applyReceipts(std.c, inputs, results, filters);
+
+            const event = inputs[0];
+            if (results.len != 1 or !matches(std.c, event, results[0])) return error.EventRegistrationFailed;
+            const code = results[0].data;
+            if (code == @backingInt(std.posix.E.INVAL) or code == @backingInt(std.posix.E.NOSYS)) return error.UnsupportedEventBackend;
+            if (code != 0) return error.EventRegistrationFailed;
             return;
         }
+    }
+
+    fn matches(comptime K: type, event: K.Kevent, receipt: K.Kevent) bool {
+        return receipt.ident == event.ident and receipt.filter == event.filter and receipt.flags & K.EV.ERROR != 0;
+    }
+
+    // A failed batch can still install or remove individual filters needed for retirement.
+    pub fn applyReceipts(comptime K: type, inputs: []const K.Kevent, receipts: []const K.Kevent, state: *usize) !void {
+        var failed = inputs.len != receipts.len;
+        for (receipts, 0..) |receipt, i| {
+            if (i >= inputs.len) break;
+            const event = inputs[i];
+            if (!matches(K, event, receipt) or receipt.data != 0) {
+                failed = true;
+                continue;
+            }
+            const deleting = event.flags & K.EV.DELETE != 0;
+            if (event.filter == K.EVFILT.READ) {
+                state.* &= ~(bit_read_filter | bit_read_interest);
+                if (!deleting) {
+                    state.* |= bit_read_filter;
+                    if (event.flags & K.EV.CLEAR == 0) state.* |= bit_read_interest;
+                }
+            } else if (deleting) state.* &= ~bit_write_filter else state.* |= bit_write_filter;
+        }
+        if (failed) return error.EventRegistrationFailed;
     }
     pub fn wait(self: *Native, output: []api.NativeEvent, timeout_ms: i32) !usize {
         const capacity = @min(output.len, self.events.len);
@@ -133,7 +142,7 @@ pub const Native = struct {
     pub fn wake(self: *Native) !void {
         var event = make(0, 0, std.c.EVFILT.USER, 0);
         event.fflags = std.c.NOTE.TRIGGER;
-        self.applyChanges(&.{event}) catch return error.EventWakeFailed;
+        self.applyChanges(&.{event}, null) catch return error.EventWakeFailed;
     }
     fn make(fd: usize, key: usize, filter_kind: i16, flags: u16) std.c.Kevent {
         return .{ .ident = fd, .filter = filter_kind, .flags = flags, .fflags = 0, .data = 0, .udata = key };

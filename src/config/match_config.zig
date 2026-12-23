@@ -18,7 +18,6 @@ const parseRRMatch = match_primitives.parseRRMatch;
 const freeRequestMatch = match_primitives.freeRequestMatch;
 const freeResponseMatch = match_primitives.freeResponseMatch;
 
-/// 解析 RequestMatch 条件（递归）
 pub fn parseRequestMatch(val: std.json.Value, allocator: std.mem.Allocator, path: []const u8) !types.RequestMatch {
     return parseRequestMatchWithDepth(val, allocator, path, 0);
 }

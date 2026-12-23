@@ -12,10 +12,8 @@ const validator_proxy = @import("validator_proxy.zig");
 
 const SCOPE = "config.validator";
 
-const UpstreamInfo = struct {
-    kind: enum { server, group },
-    is_direct_server: bool,
-};
+const UpstreamKind = enum { direct, proxied, group };
+pub const UpstreamIndex = std.StringHashMap(UpstreamKind);
 
 fn reportError(path: []const u8, comptime fmt: []const u8, args: anytype) void {
     common.reportLoadError(SCOPE, path, fmt, args);
@@ -47,11 +45,9 @@ fn validateNonEmptyOptionalPath(value_opt: ?[]const u8, index: usize, comptime f
 }
 
 fn validateServerTlsConfig(protocol_type: dns_transport.Protocol, tls: types.TLSConfig, index: usize) !void {
-    try validateNonEmptyOptionalPath(tls.server_name, index, "server_name");
-    try validateNonEmptyOptionalPath(tls.ca_file, index, "ca_file");
-    try validateNonEmptyOptionalPath(tls.ca_path, index, "ca_path");
-    try validateNonEmptyOptionalPath(tls.cert_file, index, "cert_file");
-    try validateNonEmptyOptionalPath(tls.key_file, index, "key_file");
+    inline for (.{ "server_name", "ca_file", "ca_path", "cert_file", "key_file" }) |field| {
+        try validateNonEmptyOptionalPath(@field(tls, field), index, field);
+    }
 
     if ((tls.cert_file != null) != (tls.key_file != null)) {
         var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
@@ -110,14 +106,11 @@ fn validateServerTlsConfig(protocol_type: dns_transport.Protocol, tls: types.TLS
     }
 }
 
-pub fn validateUpstreams(cfg: *const types.Config, allocator: std.mem.Allocator, name_set: *std.StringHashMap(void)) !void {
-    var upstream_info_map = std.StringHashMap(UpstreamInfo).init(allocator);
-    defer upstream_info_map.deinit();
-
-    const has_direct_server = try validateNames(cfg, name_set, &upstream_info_map);
+pub fn validateUpstreams(cfg: *const types.Config, index: *UpstreamIndex) !void {
+    const has_direct_server = try validateNames(cfg, index);
     try validateServers(cfg);
-    try validateGroups(cfg, &upstream_info_map);
-    try validateDefaultAndBootstrap(cfg, &upstream_info_map);
+    try validateGroups(cfg, index);
+    try validateDefaultAndBootstrap(cfg, index);
 
     if (!has_direct_server) {
         reportError("upstreams", "必须至少配置一个不使用 proxy 的 upstream.server，作为 bootstrap 上游", .{});
@@ -125,34 +118,30 @@ pub fn validateUpstreams(cfg: *const types.Config, allocator: std.mem.Allocator,
     }
 }
 
-fn validateDefaultAndBootstrap(cfg: *const types.Config, upstream_info_map: *const std.StringHashMap(UpstreamInfo)) !void {
+fn validateDefaultAndBootstrap(cfg: *const types.Config, index: *const UpstreamIndex) !void {
     if (cfg.default_upstream) |name| {
-        if (!upstream_info_map.contains(name)) {
+        if (!index.contains(name)) {
             reportError("default_upstream", "引用的 upstream 不存在: {s}", .{name});
             return error.UpstreamNotFound;
         }
     }
 
     const bootstrap_name = cfg.bootstrap_upstream orelse return;
-    const bootstrap_info = upstream_info_map.get(bootstrap_name) orelse {
+    const bootstrap_info = index.get(bootstrap_name) orelse {
         reportError("bootstrap_upstream", "引用的 upstream 不存在: {s}", .{bootstrap_name});
         return error.UpstreamNotFound;
     };
-    if (bootstrap_info.kind == .group) {
+    if (bootstrap_info == .group) {
         reportError("bootstrap_upstream", "bootstrap_upstream 必须引用 upstream.server，不能引用 group: {s}", .{bootstrap_name});
         return error.InvalidBootstrapUpstream;
     }
-    if (!bootstrap_info.is_direct_server) {
+    if (bootstrap_info != .direct) {
         reportError("bootstrap_upstream", "bootstrap_upstream 必须引用不使用 proxy 的 upstream.server: {s}", .{bootstrap_name});
         return error.InvalidBootstrapUpstream;
     }
 }
 
-fn validateNames(
-    cfg: *const types.Config,
-    name_set: *std.StringHashMap(void),
-    upstream_info_map: *std.StringHashMap(UpstreamInfo),
-) !bool {
+fn validateNames(cfg: *const types.Config, index: *UpstreamIndex) !bool {
     var has_direct_server = false;
     for (cfg.upstreams, 0..) |up, i| {
         const name = switch (up) {
@@ -166,19 +155,18 @@ fn validateNames(
             reportError(up_path, "upstream 名称不能为空", .{});
             return error.EmptyUpstreamName;
         }
-        if (name_set.contains(name)) {
+        if (index.contains(name)) {
             var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
             const up_path = std.mem.print(&pbuf, "upstreams[{d}]", .{i}) catch "upstreams";
             reportError(up_path, "重复的 upstream 名称: {s}", .{name});
             return error.DuplicateName;
         }
-        try name_set.put(name, {});
-        const info: UpstreamInfo = switch (up) {
-            .server => |s| .{ .kind = .server, .is_direct_server = s.proxy == null },
-            .group => .{ .kind = .group, .is_direct_server = false },
+        const kind: UpstreamKind = switch (up) {
+            .server => |server| if (server.proxy == null) .direct else .proxied,
+            .group => .group,
         };
-        if (info.is_direct_server) has_direct_server = true;
-        try upstream_info_map.put(name, info);
+        if (kind == .direct) has_direct_server = true;
+        try index.put(name, kind);
     }
     return has_direct_server;
 }
@@ -261,7 +249,7 @@ fn validateServerProxy(proxy_opt: ?types.ProxyConfig, index: usize) !void {
     try validator_proxy.validate(proxy, path);
 }
 
-fn validateGroups(cfg: *const types.Config, upstream_info_map: *const std.StringHashMap(UpstreamInfo)) !void {
+fn validateGroups(cfg: *const types.Config, index: *const UpstreamIndex) !void {
     for (cfg.upstreams, 0..) |up, i| {
         if (up != .group) continue;
 
@@ -285,28 +273,22 @@ fn validateGroups(cfg: *const types.Config, upstream_info_map: *const std.String
         for (up.group.members, 0..) |m_name, mi| {
             for (up.group.members[0..mi]) |previous_name| {
                 if (std.mem.eql(u8, previous_name, m_name)) {
-                    var pbuf2: [common.MAX_PATH_BUF]u8 = undefined;
-                    var pbuf3: [common.MAX_PATH_BUF]u8 = undefined;
-                    const base = common.formatPath(&pbuf2, group_path, "members", .{});
-                    const p = common.formatIndexPath(&pbuf3, base, "[{d}]", .{mi});
+                    var buf: [common.MAX_PATH_BUF]u8 = undefined;
+                    const p = common.formatPath(&buf, group_path, "members[{d}]", .{mi});
                     reportError(p, "Group '{s}' 包含重复的 upstream.server: {s}", .{ up.group.name, m_name });
                     return error.InvalidGroupMembers;
                 }
             }
-            const member_info = upstream_info_map.get(m_name) orelse {
-                var pbuf2: [common.MAX_PATH_BUF]u8 = undefined;
-                var pbuf3: [common.MAX_PATH_BUF]u8 = undefined;
-                const base = common.formatPath(&pbuf2, group_path, "members", .{});
-                const p = common.formatIndexPath(&pbuf3, base, "[{d}]", .{mi});
+            const member_info = index.get(m_name) orelse {
+                var buf: [common.MAX_PATH_BUF]u8 = undefined;
+                const p = common.formatPath(&buf, group_path, "members[{d}]", .{mi});
                 reportError(p, "Group '{s}' 引用了不存在的上游: {s}", .{ up.group.name, m_name });
                 return error.InvalidReference;
             };
 
-            if (member_info.kind == .group) {
-                var pbuf2: [common.MAX_PATH_BUF]u8 = undefined;
-                var pbuf3: [common.MAX_PATH_BUF]u8 = undefined;
-                const base = common.formatPath(&pbuf2, group_path, "members", .{});
-                const p = common.formatIndexPath(&pbuf3, base, "[{d}]", .{mi});
+            if (member_info == .group) {
+                var buf: [common.MAX_PATH_BUF]u8 = undefined;
+                const p = common.formatPath(&buf, group_path, "members[{d}]", .{mi});
                 reportError(p, "Group '{s}' 的 members 只能引用 upstream.server，不能引用 group: {s}", .{ up.group.name, m_name });
                 return error.InvalidReference;
             }

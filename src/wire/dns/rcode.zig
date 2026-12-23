@@ -28,43 +28,14 @@ pub const ResponseCode = enum(u8) {
 
     pub fn fromString(value: []const u8) ?ResponseCode {
         const trimmed = std.mem.trim(u8, value, " \t\r\n");
-        const map = std.StaticStringMap(ResponseCode).initComptime(.{
-            .{ "NOERROR", .NOERROR },
-            .{ "FORMERR", .FORMERR },
-            .{ "SERVFAIL", .SERVFAIL },
-            .{ "NXDOMAIN", .NXDOMAIN },
-            .{ "NOTIMP", .NOTIMP },
-            .{ "REFUSED", .REFUSED },
-            .{ "YXDOMAIN", .YXDOMAIN },
-            .{ "YXRRSET", .YXRRSET },
-            .{ "NXRRSET", .NXRRSET },
-            .{ "NOTAUTH", .NOTAUTH },
-            .{ "NOTZONE", .NOTZONE },
-            .{ "DSOTYPENI", .DSOTYPENI },
-        });
-
         var upper_buf: [32]u8 = undefined;
         if (trimmed.len > upper_buf.len) return null;
         _ = std.ascii.upperString(upper_buf[0..trimmed.len], trimmed);
-        return map.get(upper_buf[0..trimmed.len]);
+        return std.meta.stringToEnum(ResponseCode, upper_buf[0..trimmed.len]);
     }
 
     pub fn toString(self: ResponseCode) []const u8 {
-        return switch (self) {
-            .NOERROR => "NOERROR",
-            .FORMERR => "FORMERR",
-            .SERVFAIL => "SERVFAIL",
-            .NXDOMAIN => "NXDOMAIN",
-            .NOTIMP => "NOTIMP",
-            .REFUSED => "REFUSED",
-            .YXDOMAIN => "YXDOMAIN",
-            .YXRRSET => "YXRRSET",
-            .NXRRSET => "NXRRSET",
-            .NOTAUTH => "NOTAUTH",
-            .NOTZONE => "NOTZONE",
-            .DSOTYPENI => "DSOTYPENI",
-            _ => "UNKNOWN",
-        };
+        return std.enums.tagName(ResponseCode, self) orelse "UNKNOWN";
     }
 };
 

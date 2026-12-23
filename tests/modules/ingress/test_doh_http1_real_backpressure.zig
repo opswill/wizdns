@@ -4,7 +4,7 @@ const wizdns = @import("wizdns");
 const compat = wizdns.platform.compat;
 const Body = wizdns.runtime.response_body.ResponseBody;
 const Pair = @import("../../support/tls/nonblocking_pair.zig").Pair;
-const writer = wizdns.internals.ingress.doh.h1_response_writer;
+const writer = wizdns.internals.ingress.doh.h1_response;
 const owner = wizdns.runtime.owner_loop;
 const Poll = compat.events.EventBackend(wizdns.internals.platform.events_poll.Native);
 const Resources = wizdns.internals.ingress.doh.h1_connection_resources.Handler(struct {
@@ -21,7 +21,7 @@ const Conn = struct {
 };
 
 // A real owner may resume through a different call stack after a TLS WANT_WRITE.
-fn resumeWrite(conn: *Conn) !bool {
+fn resumeWrite(conn: *Conn) !void {
     return @call(.never_inline, writer.writeResponseNonBlocking, .{conn});
 }
 
@@ -74,11 +74,11 @@ test "HTTP1 real TLS small and large responses resume across stacks or close und
                     try std.testing.expectEqual(@as(usize, 0), body.slice().len);
                     try expected.appendSlice(std.testing.allocator, conn.response_bytes.items);
                     if (expected.items.len > 16 * 1024 * 1024) return error.SendDidNotBlock;
-                    const done = @call(.never_inline, writer.writeResponseNonBlocking, .{&conn}) catch |err| switch (err) {
+                    @call(.never_inline, writer.writeResponseNonBlocking, .{&conn}) catch |err| switch (err) {
                         error.WouldBlockWrite => break,
                         else => return err,
                     };
-                    try std.testing.expect(done);
+                    try std.testing.expectEqual(conn.response_bytes.items.len, conn.response_offset);
                 }
                 try loop.setInterest(watch, .{ .write = true });
                 try loop.setDeadline(object, compat.time.monotonicNs());
@@ -120,11 +120,12 @@ test "HTTP1 real TLS small and large responses resume across stacks or close und
                     }
                     if (writable and !completed) {
                         writable = false;
-                        completed = @call(.never_inline, resumeWrite, .{&conn}) catch |err| switch (err) {
-                            error.WouldBlockWrite => false,
+                        @call(.never_inline, resumeWrite, .{&conn}) catch |err| switch (err) {
+                            error.WouldBlockWrite => continue,
                             else => return err,
                         };
-                        if (completed) try loop.setInterest(watch, .{});
+                        completed = true;
+                        try loop.setInterest(watch, .{});
                     }
                 }
                 try std.testing.expectEqual(conn.response_bytes.items.len, conn.response_offset);

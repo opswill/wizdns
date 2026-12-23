@@ -1,4 +1,4 @@
-// src/platform/compat/process.zig - 进程 CPU、内存、fd 与线程统计读取
+// Process resource usage and limits.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -169,7 +169,7 @@ const linux_process = if (builtin.os.tag == .linux)
     struct {
         extern "c" fn sysconf(name: c_int) c_long;
 
-        // POSIX _SC_CLK_TCK 在 Linux/glibc/musl 上恒为 2。
+        // Linux uses 2 for _SC_CLK_TCK in glibc and musl.
         pub const SC_CLK_TCK: c_int = 2;
     }
 else
@@ -192,13 +192,12 @@ pub const ProcessStatus = struct {
 pub fn readProcessStatus(io: std.Io) !ProcessStatus {
     return switch (builtin.os.tag) {
         .linux => readProcessStatusLinux(io),
-        .windows => .{ .memory = readProcessMemoryWindows(io), .threads = readProcessThreadsWindows() },
-        .macos => .{ .memory = readProcessMemoryMacos(io), .threads = readProcessThreadsMacos() },
+        .windows => .{ .memory = readProcessMemoryWindows(), .threads = readProcessThreadsWindows() },
+        .macos => .{ .memory = readProcessMemoryMacos(), .threads = readProcessThreadsMacos() },
         else => error.UnsupportedPlatform,
     };
 }
 
-/// 采样当前进程 fd 数量。Linux 实现会遍历 `/proc/self/fd`，复杂度随打开 fd 数线性增长。
 pub fn readProcessFd(io: std.Io) !ProcessFdStats {
     return switch (builtin.os.tag) {
         .linux => readProcessFdLinux(io),
@@ -209,31 +208,25 @@ pub fn readProcessFd(io: std.Io) !ProcessFdStats {
 pub fn readProcessCpu(io: std.Io) !ProcessCpuStats {
     return switch (builtin.os.tag) {
         .linux => readProcessCpuLinux(io),
-        .windows => readProcessCpuWindows(io),
-        .macos => readProcessCpuMacos(io),
+        .windows => readProcessCpuWindows(),
+        .macos => readProcessCpuMacos(),
         else => error.UnsupportedPlatform,
     };
 }
 
 fn readProcessStatusLinux(io: std.Io) !ProcessStatus {
-    var file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/status", .{});
-    defer file.close(io);
-
     var buf: [8192]u8 = undefined;
-    const used = try readSmallFile(io, &file, &buf);
+    const status = try readSmallFile(io, "/proc/self/status", &buf);
     return .{
-        .memory = parseProcStatus(buf[0..used]),
-        .threads = parseProcThreads(buf[0..used]),
+        .memory = parseProcStatus(status),
+        .threads = parseProcThreads(status),
     };
 }
 
 fn readProcessCpuLinux(io: std.Io) !ProcessCpuStats {
-    var file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/stat", .{});
-    defer file.close(io);
-
     var buf: [4096]u8 = undefined;
-    const used = try readSmallFile(io, &file, &buf);
-    return parseProcStat(buf[0..used]);
+    const stat = try readSmallFile(io, "/proc/self/stat", &buf);
+    return parseProcStatWithClockTicks(stat, try clockTicksPerSecond());
 }
 
 fn readProcessFdLinux(io: std.Io) !ProcessFdStats {
@@ -247,7 +240,7 @@ fn readProcessFdLinux(io: std.Io) !ProcessFdStats {
         open_count += 1;
     }
 
-    // 采样时打开 /proc/self/fd 会额外引入一个目录 fd，这里扣回去，避免把观测器本身计入结果。
+    // Exclude the descriptor opened to enumerate /proc/self/fd.
     if (open_count != 0) open_count -= 1;
 
     return .{
@@ -257,29 +250,14 @@ fn readProcessFdLinux(io: std.Io) !ProcessFdStats {
     };
 }
 
-fn readProcessMemoryWindows(io: std.Io) !ProcessMemoryStats {
-    _ = io;
-
-    var counters = windows_process.PROCESS_MEMORY_COUNTERS_EX{
-        .cb = @sizeOf(windows_process.PROCESS_MEMORY_COUNTERS_EX),
-        .PageFaultCount = 0,
-        .PeakWorkingSetSize = 0,
-        .WorkingSetSize = 0,
-        .QuotaPeakPagedPoolUsage = 0,
-        .QuotaPagedPoolUsage = 0,
-        .QuotaPeakNonPagedPoolUsage = 0,
-        .QuotaNonPagedPoolUsage = 0,
-        .PagefileUsage = 0,
-        .PeakPagefileUsage = 0,
-        .PrivateUsage = 0,
-    };
-
+fn readProcessMemoryWindows() !ProcessMemoryStats {
+    var counters = std.mem.zeroes(windows_process.PROCESS_MEMORY_COUNTERS_EX);
+    counters.cb = @sizeOf(windows_process.PROCESS_MEMORY_COUNTERS_EX);
     const handle = windows_process.GetCurrentProcess();
     if (windows_process.K32GetProcessMemoryInfo(handle, &counters, @sizeOf(windows_process.PROCESS_MEMORY_COUNTERS_EX)) == .FALSE) {
         return error.ProcessQueryFailed;
     }
 
-    // Windows 没有与 Linux VmSize 完全等价的轻量接口；这里使用 PrivateUsage 作为近似的进程虚拟/私有占用观测值。
     return .{
         .resident_bytes = counters.WorkingSetSize,
         .peak_resident_bytes = counters.PeakWorkingSetSize,
@@ -303,9 +281,7 @@ fn readProcessThreadsWindows() !ProcessThreadStats {
     return error.ProcessQueryFailed;
 }
 
-fn readProcessCpuWindows(io: std.Io) !ProcessCpuStats {
-    _ = io;
-
+fn readProcessCpuWindows() !ProcessCpuStats {
     var creation: windows_process.FILETIME = undefined;
     var exit: windows_process.FILETIME = undefined;
     var kernel: windows_process.FILETIME = undefined;
@@ -322,9 +298,7 @@ fn readProcessCpuWindows(io: std.Io) !ProcessCpuStats {
     };
 }
 
-fn readProcessMemoryMacos(io: std.Io) !ProcessMemoryStats {
-    _ = io;
-
+fn readProcessMemoryMacos() !ProcessMemoryStats {
     const info = try readMachTaskBasicInfo();
     return .{
         .resident_bytes = info.resident_size,
@@ -340,9 +314,7 @@ fn readProcessThreadsMacos() !ProcessThreadStats {
     return .{ .thread_count = @intCast(info.pti_threadnum) };
 }
 
-fn readProcessCpuMacos(io: std.Io) !ProcessCpuStats {
-    _ = io;
-
+fn readProcessCpuMacos() !ProcessCpuStats {
     // MACH_TASK_BASIC_INFO accounts only for terminated threads' CPU time.
     var usage: std.posix.rusage = undefined;
     if (std.posix.system.getrusage(std.posix.rusage.SELF, &usage) != 0) return error.ProcessQueryFailed;
@@ -352,13 +324,15 @@ fn readProcessCpuMacos(io: std.Io) !ProcessCpuStats {
     };
 }
 
-fn readSmallFile(io: std.Io, file: *std.Io.File, buf: []u8) !usize {
+fn readSmallFile(io: std.Io, path: []const u8, buf: []u8) ![]const u8 {
+    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    defer file.close(io);
     const used = try file.readPositionalAll(io, buf, 0);
     if (used == buf.len) {
         var extra: [1]u8 = undefined;
         if (try file.readPositionalAll(io, &extra, @intCast(used)) != 0) return error.FileTooBig;
     }
-    return used;
+    return buf[0..used];
 }
 
 pub fn parseProcStatus(content: []const u8) !ProcessMemoryStats {
@@ -421,36 +395,15 @@ fn normalizeRlimit(limit: std.posix.rlim_t) u64 {
     return @intCast(limit);
 }
 
-fn parseProcStat(content: []const u8) !ProcessCpuStats {
-    return parseProcStatWithClockTicks(content, try clockTicksPerSecond());
-}
-
 pub fn parseProcStatWithClockTicks(content: []const u8, hz: u64) !ProcessCpuStats {
     if (hz == 0) return error.InvalidClockFrequency;
     const close_paren = std.mem.findScalarLast(u8, content, ')') orelse return error.InvalidProcStat;
-    const tail = std.mem.trim(u8, content[close_paren + 1 ..], " \t");
-
-    var token_index: usize = 0;
-    var utime_ticks: ?u64 = null;
-    var stime_ticks: ?u64 = null;
-    var it = std.mem.splitAny(u8, tail, " \t\n");
-    while (it.next()) |token| {
-        if (token.len == 0) continue;
-
-        if (token_index == 11) {
-            utime_ticks = try std.fmt.parseUnsigned(u64, token, 10);
-        } else if (token_index == 12) {
-            stime_ticks = try std.fmt.parseUnsigned(u64, token, 10);
-            break;
-        }
-
-        token_index += 1;
-    }
-
-    return .{
-        .user_ns = ticksToNs(utime_ticks orelse return error.InvalidProcStat, hz),
-        .system_ns = ticksToNs(stime_ticks orelse return error.InvalidProcStat, hz),
-    };
+    var fields = std.mem.tokenizeAny(u8, content[close_paren + 1 ..], " \t\n");
+    // Fields 14 and 15 follow the process name (field 2) and eleven other fields.
+    for (0..11) |_| _ = fields.next() orelse return error.InvalidProcStat;
+    const user = try std.fmt.parseUnsigned(u64, fields.next() orelse return error.InvalidProcStat, 10);
+    const system = try std.fmt.parseUnsigned(u64, fields.next() orelse return error.InvalidProcStat, 10);
+    return .{ .user_ns = ticksToNs(user, hz), .system_ns = ticksToNs(system, hz) };
 }
 
 fn ticksToNs(ticks: u64, hz: u64) u64 {

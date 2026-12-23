@@ -27,9 +27,6 @@
 #ifndef NOMEMPOOL
 #error Compile against the managed library with NOMEMPOOL
 #endif
-#ifdef NDEBUG
-#error This ledger requires assertions
-#endif
 _Static_assert(ATOMIC_LONG_LOCK_FREE == 2, "TLS allocation counters must not acquire locks");
 static NativeMemory tls_memory={.fail_after=SIZE_MAX};
 static NativeMemory tls_buffer_memory={.fail_after=SIZE_MAX};

@@ -26,7 +26,6 @@ pub fn beginResponseBody(
     deadline_ns: u64,
 ) !void {
     try conn.prepareResponseBody(status, reason, content_type, keep_alive, body);
-    errdefer conn.cleanupResponseBody();
     conn.wait_io = .write;
     conn.phase = .writing;
     conn.deadline_ns = deadline_ns;
@@ -48,4 +47,12 @@ pub fn reasonPhrase(status: u16) []const u8 {
         503 => "Service Unavailable",
         else => "Error",
     };
+}
+
+pub fn writeResponseNonBlocking(conn: anytype) !void {
+    while (conn.response_offset < conn.response_bytes.items.len) {
+        const n = try conn.tls_session.write(conn.response_bytes.items[conn.response_offset..]);
+        if (n == 0) return error.BrokenPipe;
+        conn.response_offset += n;
+    }
 }

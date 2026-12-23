@@ -53,7 +53,7 @@ test "adaptive score distinguishes submillisecond latencies" {
 
 test "owner histogram batches publish complete counters including the final partial batch" {
     var local: metrics.DurationBatch = .{};
-    var counts = metrics.initAtomicArray(metrics.DURATION_BUCKET_COUNT);
+    var counts: [metrics.DURATION_BUCKET_COUNT]compat_atomic.Value(u64) = @splat(.init(0));
     var sum: compat_atomic.Value(u64) = .init(0);
     var count: compat_atomic.Value(u64) = .init(0);
     local.observe(100_000);

@@ -16,8 +16,7 @@ test "config.loader: can parse doh h3/doq listeners with tls" {
     var t = tmpdir.Tmp.init();
     defer t.deinit();
 
-    // 中文说明：这里只验证 loader 能正确解析协议字段与 TLS 字段；
-    // 证书文件是否存在由运行时/启动阶段负责（单测不依赖真实文件）。
+    // Certificate files are opened at runtime.
     try tmpdir.writeFile(t.dir(), "config.json",
         \\
         \\{

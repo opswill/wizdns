@@ -33,11 +33,14 @@ fn compactConnBuf(conn: anytype) void {
     conn.conn_buf_head = 0;
 }
 
-fn ensureConnBufAppendCapacity(conn: anytype, min_extra: usize) !void {
-    if (conn.conn_buf.unusedCapacitySlice().len < min_extra and conn.conn_buf_head != 0) {
+fn readChunk(conn: anytype, eof: anyerror) !void {
+    if (conn.conn_buf.unusedCapacitySlice().len < READ_CHUNK_BYTES and conn.conn_buf_head != 0) {
         compactConnBuf(conn);
     }
-    try conn.conn_buf.ensureUnusedCapacity(conn.allocator, min_extra);
+    try conn.conn_buf.ensureUnusedCapacity(conn.allocator, READ_CHUNK_BYTES);
+    const n = try conn.tls_session.read(conn.conn_buf.unusedCapacitySlice()[0..READ_CHUNK_BYTES]);
+    if (n == 0) return eof;
+    conn.conn_buf.items.len += n;
 }
 
 pub fn consumeRequest(conn: anytype, consumed_len: usize) void {
@@ -49,12 +52,12 @@ pub fn consumeRequest(conn: anytype, consumed_len: usize) void {
     }
 }
 
-pub fn tryReadRequestNonBlocking(conn: anytype) !?adapter.Request {
+pub fn tryReadRequestNonBlocking(conn: anytype) !adapter.Request {
     var scan_offset = conn.header_scan_offset;
     var header_end: ?usize = null;
     while (header_end == null) {
         const buffered = connBufferedBytes(conn);
-        const scan_start = if (scan_offset >= 3) scan_offset - 3 else 0;
+        const scan_start = scan_offset -| 3;
         if (std.mem.find(u8, buffered[scan_start..], "\r\n\r\n")) |idx| {
             header_end = scan_start + idx + 4;
             break;
@@ -63,11 +66,7 @@ pub fn tryReadRequestNonBlocking(conn: anytype) !?adapter.Request {
         scan_offset = buffered.len;
         conn.header_scan_offset = scan_offset;
 
-        try ensureConnBufAppendCapacity(conn, READ_CHUNK_BYTES);
-        const read_buf = conn.conn_buf.unusedCapacitySlice();
-        const n = try conn.tls_session.read(read_buf[0..@min(read_buf.len, READ_CHUNK_BYTES)]);
-        if (n == 0) return error.EndOfStream;
-        conn.conn_buf.items.len += n;
+        try readChunk(conn, error.EndOfStream);
     }
 
     const hdr_end = header_end.?;
@@ -85,11 +84,7 @@ pub fn tryReadRequestNonBlocking(conn: anytype) !?adapter.Request {
     const total_len = hdr_end + content_length;
     var body_was_read = false;
     while (connBufferedLen(conn) < total_len) {
-        try ensureConnBufAppendCapacity(conn, READ_CHUNK_BYTES);
-        const read_buf = conn.conn_buf.unusedCapacitySlice();
-        const n = try conn.tls_session.read(read_buf[0..@min(read_buf.len, READ_CHUNK_BYTES)]);
-        if (n == 0) return error.BodyIncomplete;
-        conn.conn_buf.items.len += n;
+        try readChunk(conn, error.BodyIncomplete);
         body_was_read = true;
     }
 

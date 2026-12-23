@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const types = @import("../config/mod.zig").types;
-const edns_mod = @import("../wire/dns/edns/mod.zig");
 const ResourceManager = @import("../resources/mod.zig").ResourceManager;
 const logger = @import("../observability/logger.zig");
 const action_mod = @import("action.zig");
@@ -20,63 +19,25 @@ pub fn process(
     context: *const request_match.RequestMatchContext,
 ) !eval_types.RequestActionOutcome {
     const request_id = context.request_id orelse "";
-    var modified_packet: ?[]u8 = null;
-    errdefer if (modified_packet) |pkt| result_allocator.free(pkt);
-    var current_edns_opt = context.request_edns;
-    var current_packet = context.request_packet;
-
-    var owned_parsed_edns: ?edns_mod.EdnsOpt = null;
-    defer if (owned_parsed_edns) |*opt| opt.deinitView(result_allocator);
+    var edits: action_mod.PacketEdits = .{};
+    defer edits.deinit(result_allocator);
 
     for (actions) |action| {
         switch (action) {
             .modify => |modify_action| {
-                const pkt = current_packet orelse return error.NoDnsPacket;
-                var modify_context = action_mod.ModifyContext{
-                    .dns_packet = pkt,
-                    .edns_opt = current_edns_opt,
+                if (try edits.apply(&modify_action, .{
+                    .dns_packet = context.request_packet orelse return error.NoDnsPacket,
+                    .edns_opt = context.request_edns,
                     .allocator = result_allocator,
                     .request_id = request_id,
-                };
-
-                const new_packet = try action_mod.executeModifyAction(&modify_action, &modify_context);
-                if (new_packet) |pkt_new| {
-                    const parsed_edns = edns_mod.parseEdnsFromPacket(pkt_new, result_allocator) catch |err| {
-                        result_allocator.free(pkt_new);
-                        return err;
-                    };
-                    if (owned_parsed_edns) |*opt| opt.deinitView(result_allocator);
-                    if (modified_packet) |old| {
-                        result_allocator.free(old);
-                    }
-                    modified_packet = pkt_new;
-                    current_packet = pkt_new;
-                    owned_parsed_edns = parsed_edns;
-                    current_edns_opt = owned_parsed_edns;
-                    metrics_observe.noteAction(.modify);
-                }
+                })) metrics_observe.noteAction(.modify);
             },
             .@"continue" => |cont| {
-                if (cont.mark) |m| {
-                    if (context.marks) |marks_ptr| {
-                        var exists = false;
-                        for (marks_ptr.items) |existing| {
-                            if (std.mem.eql(u8, existing, m)) {
-                                exists = true;
-                                break;
-                            }
-                        }
-                        if (!exists) {
-                            try marks_ptr.append(result_allocator, m);
-                        }
-                    }
-                }
-
-                if (modified_packet) |pkt| {
-                    result_allocator.free(pkt);
+                if (cont.mark) |mark| {
+                    if (context.marks) |marks| try request_match.appendMark(marks, result_allocator, mark);
                 }
                 metrics_observe.noteAction(.continue_kind);
-                return .{ .continue_rule = true, .modified_packet = null };
+                return .{ .continue_rule = true };
             },
             .forward => |fwd| {
                 logger.debugWithId(SCOPE, request_id, "执行动作: type=forward upstream={s}", .{fwd.upstream});
@@ -84,7 +45,7 @@ pub fn process(
                 metrics_observe.noteForwardAction(fwd.upstream);
                 return .{
                     .action = .{ .forward = .{ .named = fwd.upstream } },
-                    .modified_packet = modified_packet,
+                    .modified_packet = edits.takePacket(),
                 };
             },
             .reply => |rep| {
@@ -97,27 +58,15 @@ pub fn process(
                         logger.errWithId(SCOPE, request_id, "reply(resource) 缺少查询类型", .{});
                         return error.MissingQueryType;
                     };
-                    const query_packet = current_packet orelse {
+                    const query_packet = edits.packet orelse context.request_packet orelse {
                         logger.errWithId(SCOPE, request_id, "缺少 DNS 查询包", .{});
                         return error.NoDnsPacket;
                     };
 
-                    switch (try reply_mod.buildFromResource(resource_manager, rep, res_name, query_domain, qtype, query_packet, context.request_id, result_allocator)) {
-                        .response => |response| {
-                            if (modified_packet) |pkt| result_allocator.free(pkt);
-                            metrics_observe.noteAction(.reply);
-                            return .{ .action = .{ .reply_response = response } };
-                        },
-                        .nxdomain => {
-                            if (modified_packet) |pkt| result_allocator.free(pkt);
-                            metrics_observe.noteAction(.reject);
-                            metrics_observe.noteRejectAction(3);
-                            return .{ .action = .{ .reject_rcode = 3 } };
-                        },
-                    }
+                    return .{ .action = try reply_mod.buildFromResource(resource_manager, rep, res_name, query_domain, qtype, query_packet, context.request_id, result_allocator) };
                 }
 
-                const query_packet = current_packet orelse {
+                const query_packet = edits.packet orelse context.request_packet orelse {
                     logger.errWithId(SCOPE, request_id, "reply 缺少 DNS 查询包", .{});
                     return error.NoDnsPacket;
                 };
@@ -131,20 +80,14 @@ pub fn process(
                     return err;
                 };
 
-                if (modified_packet) |pkt| result_allocator.free(pkt);
                 metrics_observe.noteAction(.reply);
                 return .{ .action = .{ .reply_response = response } };
             },
             .reject => |rej| {
-                if (rej.drop) |should_drop| {
-                    if (should_drop) {
-                        logger.debugWithId(SCOPE, request_id, "执行动作: type=reject_drop", .{});
-                        if (modified_packet) |pkt| {
-                            result_allocator.free(pkt);
-                        }
-                        metrics_observe.noteAction(.drop);
-                        return .{ .action = .{ .reject_drop = {} } };
-                    }
+                if (rej.drop orelse false) {
+                    logger.debugWithId(SCOPE, request_id, "执行动作: type=reject_drop", .{});
+                    metrics_observe.noteAction(.drop);
+                    return .{ .action = .reject_drop };
                 }
                 if (rej.rcode) |rcode_str| {
                     const rcode = action_mod.parseRcode(rcode_str) catch |err| {
@@ -152,9 +95,6 @@ pub fn process(
                         return err;
                     };
                     logger.debugWithId(SCOPE, request_id, "执行动作: type=reject_rcode value={s} numeric={d}", .{ rcode_str, rcode });
-                    if (modified_packet) |pkt| {
-                        result_allocator.free(pkt);
-                    }
                     metrics_observe.noteAction(.reject);
                     metrics_observe.noteRejectAction(rcode);
                     return .{ .action = .{ .reject_rcode = rcode } };

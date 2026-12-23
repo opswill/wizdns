@@ -193,7 +193,7 @@ fn scan(
         if (rr.rtype == TYPE_OPT) {
             if (!owner_is_root or facts.has_opt) return error.UncacheableResponse;
             facts.has_opt = true;
-            const ttl = std.mem.readInt(u32, response[rr.ttl_offset..][0..4], .big);
+            const ttl = rr.ttl;
             facts.extended_rcode = @intCast(ttl >> 24);
             var options = dns.edns.parser.OptionIterator.init(response[rr.rdata_start..rr.rdata_end]);
             while (try options.next()) |option| {

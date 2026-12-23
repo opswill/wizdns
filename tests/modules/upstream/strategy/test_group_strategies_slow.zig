@@ -160,7 +160,7 @@ test "slow: random distribution stays loose but non-degenerate" {
         }
     }
 
-    // 中文说明：这里故意使用宽松分布约束，避免把概率策略写成脆弱测试。
+    // Allow sampling variance in the probabilistic strategy.
     try std.testing.expect(counts[0] > 20);
     try std.testing.expect(counts[1] > 20);
     try std.testing.expect(counts[0] < 108);

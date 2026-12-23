@@ -2,7 +2,7 @@
 const std = @import("std");
 const wizdns = @import("wizdns");
 const Body = wizdns.runtime.response_body.ResponseBody;
-const writer = wizdns.internals.ingress.doh.h1_response_writer;
+const writer = wizdns.internals.ingress.doh.h1_response;
 const Resources = wizdns.internals.ingress.doh.h1_connection_resources.Handler(struct {
     pub const ResponseBody = Body;
     pub const formatConnectionHeaderValue = wizdns.internals.ingress.doh.h1_state.formatConnectionHeaderValue;
@@ -59,7 +59,7 @@ test "HTTP1 encodes all body sizes together and preserves the TLS retry buffer" 
         conn.tls_session = .{ .expected = expected, .block_next = true };
         try std.testing.expectError(error.WouldBlockWrite, writer.writeResponseNonBlocking(&conn));
         try std.testing.expectEqual(@as(usize, 0), conn.response_offset);
-        try std.testing.expect(try writer.writeResponseNonBlocking(&conn));
+        try writer.writeResponseNonBlocking(&conn);
         try std.testing.expectEqual(@as(usize, 2), conn.tls_session.writes);
         try std.testing.expectEqual(expected.len, conn.tls_session.received);
         Resources.cleanupResponseBody(&conn);

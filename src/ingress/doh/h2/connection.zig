@@ -29,7 +29,6 @@ const policy_mod = @import("policy.zig");
 const poller_state = @import("poller_state.zig");
 const result_processor = @import("result_processor.zig");
 const query_context = @import("query_context.zig");
-const preface_mod = @import("preface.zig");
 const request_flow = @import("request_flow.zig");
 const response_submit = @import("response_submit.zig");
 const send_mod = @import("send.zig");
@@ -86,8 +85,6 @@ const QueryAsyncState = query_context.QueryAsyncState;
 const QueryContext = query_context.QueryContext;
 const ConnContext = context_mod.ConnContext;
 const http2DestroyStream = context_mod.destroyStream;
-
-const validateInitialHttp2Preface = preface_mod.validateInitialHttp2Preface;
 
 const ResultDelivery = struct {
     pub fn appendResult(result: QueryResult) void {
@@ -167,61 +164,25 @@ const AsyncSubmitCtx = struct {
     }
 
     pub fn resultFrom(conn: *ConnectionState, state: *StreamState, request_id: [8]u8, stream_id: i32, result: *async_query_types.AsyncQueryResult) QueryResult {
-        switch (result.kind) {
-            .ok => return .{
-                .conn = conn,
-                .stream_state = state,
-                .stream_id = stream_id,
-                .request_id = request_id,
-                .kind = .response,
-                .status = 200,
-                .content_type = response_headers.DNS_MESSAGE_CONTENT_TYPE,
-                .body = result.moveBody(),
-            },
-            .drop => return .{
-                .conn = conn,
-                .stream_state = state,
-                .stream_id = stream_id,
-                .request_id = request_id,
-                .kind = .drop,
-            },
-            .failed => {
-                if (result.err) |err| {
-                    if (err == error.Canceled) {
-                        return .{
-                            .conn = conn,
-                            .stream_state = state,
-                            .stream_id = stream_id,
-                            .request_id = request_id,
-                            .kind = .drop,
-                        };
-                    }
-                }
-                if (runtime_common.query_result.buildServfailBody(conn.allocator, result.input_query)) |body| {
-                    return .{
-                        .conn = conn,
-                        .stream_state = state,
-                        .stream_id = stream_id,
-                        .request_id = request_id,
-                        .kind = .response,
-                        .status = 200,
-                        .content_type = response_headers.DNS_MESSAGE_CONTENT_TYPE,
-                        .body = body,
-                    };
-                }
-                var response = response_types.upstreamFailure();
-                return .{
-                    .conn = conn,
-                    .stream_state = state,
-                    .stream_id = stream_id,
-                    .request_id = request_id,
-                    .kind = .@"error",
-                    .status = response.status,
-                    .content_type = response.content_type,
-                    .body = ResponseBody.moveFrom(&response.body),
-                };
-            },
+        var response = QueryResult{
+            .conn = conn,
+            .stream_state = state,
+            .stream_id = stream_id,
+            .request_id = request_id,
+            .kind = .response,
+        };
+        var outcome = response_types.takeDnsResult(conn.allocator, result, null);
+        if (outcome) |*dns| {
+            if (dns.drop) response.kind = .drop;
+            response.body = dns.moveBody();
+        } else {
+            var failure = response_types.upstreamFailure();
+            response.kind = .@"error";
+            response.status = failure.status;
+            response.content_type = failure.content_type;
+            response.body = ResponseBody.moveFrom(&failure.body);
         }
+        return response;
     }
 };
 const ConnectionIo = connection_io.Handler(struct {
@@ -269,7 +230,7 @@ const ConnectionState = struct {
     socket_owned: bool = true,
     admission: ?*@import("../../../runtime/capacity.zig").Capacity = null,
     graceful_shutdown: bool = false,
-    request_count: usize = 0,
+    request_count: u64 = 0,
     idle_deadline_ns: u64,
     closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     reaped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -308,15 +269,12 @@ const ConnectionState = struct {
         if (nghttp2.nghttp2_session_server_new2(&self.session, callbacks, &self.conn_ctx, options) != 0) return error.Http2SessionInitFailed;
         errdefer nghttp2.nghttp2_session_del(self.session);
 
-        try validateInitialHttp2Preface(job.conn_buf.items);
         const settings = [_]nghttp2.nghttp2_settings_entry{
             .{
                 .settings_id = nghttp2.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS,
                 .value = max_concurrent_streams,
             },
         };
-        // 这里按 listener runtime 预算宣告高水位，不用固定小值限制压测吞吐。
-        // H2 单连接仍只能由所属 poller 推进，真正的多核扩展依赖客户端建立更多连接。
         if (nghttp2.nghttp2_submit_settings(self.session, nghttp2.NGHTTP2_FLAG_NONE, &settings, settings.len) != 0) {
             return error.Http2SubmitSettingsFailed;
         }
@@ -359,7 +317,9 @@ const ConnectionState = struct {
     }
 
     pub fn wantWrite(self: *ConnectionState) bool {
-        return self.hasPendingSend() or (nghttp2.nghttp2_session_want_write(self.session) != 0) or self.pending_send_wait == .write or self.read_wait_io == .write;
+        if (self.read_wait_io == .write) return true;
+        if (self.pending_send_wait == .read and !self.peer_closed) return false;
+        return self.hasPendingSend() or nghttp2.nghttp2_session_want_write(self.session) != 0;
     }
 
     pub fn refreshIdleDeadline(self: *ConnectionState) void {
@@ -374,17 +334,13 @@ const ConnectionState = struct {
     }
 };
 
-const PollerStats = struct {
-    base: runtime_common.stream_stats.StreamPollerStats = .{},
-};
-
 pub const Poller = poller_state.Poller(struct {
     pub const StreamRuntime = stream_runtime.Runtime;
     pub const StreamStorage = @import("stream_storage.zig").Storage;
     pub const ConnState = ConnectionState;
     pub const ResQueue = ResultQueue;
     pub const MboxEvent = ResultQueue.Message;
-    pub const Stats = PollerStats;
+    pub const Stats = runtime_common.stream_stats.StreamPollerStats;
 
     pub fn installCallbacks(callbacks: ?*nghttp2.nghttp2_session_callbacks) void {
         adapter_mod.install(callbacks, SCOPE, processRequest, submitError, resetStream);
@@ -407,10 +363,6 @@ fn http2MaybeCloseConnection(loop: *Poller, conn: *ConnectionState) bool {
     return ConnectionIo.maybeCloseConnection(loop, conn);
 }
 
-fn driveBufferedPlaintext(loop: *Poller, conn: *ConnectionState, initial_data: []const u8) !void {
-    try ConnectionIo.driveBufferedPlaintext(loop, conn, initial_data);
-}
-
 fn driveReadable(loop: *Poller, conn: *ConnectionState) !void {
     try ConnectionIo.driveReadable(loop, conn);
 }
@@ -426,41 +378,27 @@ pub fn adoptRouted(loop: *Poller, slot: usize, tag_value: u8, job: ConnectionJob
         logger.err(SCOPE, "初始化共享连接失败: protocol=http2 error={s}", .{@errorName(err)});
         return;
     };
-    var initial_buffer = job.conn_buf;
-    defer initial_buffer.deinit(job.allocator);
     conn.admission = job.admission;
-    conn.owner_poller = loop;
-    conn.socket_owned = false;
-
-    loop.connections_index.add(conn) catch {
-        loop.event_backend.unregister(slot);
+    stream_handoff.rebind(loop, conn, slot, tag_value) catch {
         stream_connection.destroy(conn);
         return;
     };
-    loop.event_backend.rebind(slot, conn.tls_session.socket_fd, conn, tag_value) catch {
-        _ = loop.connections_index.remove(conn);
-        loop.event_backend.unregister(slot);
-        stream_connection.destroy(conn);
-        return;
-    };
-    conn.slot_index = slot;
-    loop.all_conns.push(conn);
-    loop.stats.base.noteAccepted(loop.all_conns.len);
+    loop.stats.noteAccepted(loop.all_conns.len);
     if (metrics_registry.metricsCollector()) |collector| {
         collector.noteConnectionAccepted(conn.conn_ctx.query_ctx.listener_name);
     }
-    driveBufferedPlaintext(loop, conn, initial_buffer.items) catch |err| {
-        stream_vtable_runtime.closeVTableConnection(ConnectionState, loop, SCOPE, "HTTP/2", HTTP2_STREAM_VTABLE, @ptrCast(loop), conn, http2DriveErrorReason(err), @errorName(err));
+    ConnectionIo.driveBufferedPlaintext(loop, conn) catch |err| {
+        http2CloseConnection(loop, conn, http2DriveErrorReason(err), @errorName(err));
         return;
     };
     if (!loop.connections_index.contains(conn)) return;
-    stream_vtable_runtime.refreshVTablePollRegistration(ConnectionState, loop, HTTP2_STREAM_VTABLE, @ptrCast(loop), conn) catch {
-        stream_vtable_runtime.closeVTableConnection(ConnectionState, loop, SCOPE, "HTTP/2", HTTP2_STREAM_VTABLE, @ptrCast(loop), conn, .internal_error, "更新 HTTP/2 事件失败");
+    http2UpdatePollRegistration(loop, conn) catch {
+        http2CloseConnection(loop, conn, .internal_error, "更新 HTTP/2 事件失败");
         return;
     };
     // Schedule an immediate drive after handshake handoff so data already queued in TLS or the socket is read.
     loop.event_backend.requestWork(slot) catch {
-        stream_vtable_runtime.closeVTableConnection(ConnectionState, loop, SCOPE, "HTTP/2", HTTP2_STREAM_VTABLE, @ptrCast(loop), conn, .internal_error, "调度 HTTP/2 待读事件失败");
+        http2CloseConnection(loop, conn, .internal_error, "调度 HTTP/2 待读事件失败");
     };
 }
 
@@ -494,7 +432,7 @@ pub fn closeAll(loop: *Poller) void {
 
 pub fn finish(loop: *Poller) void {
     closeAll(loop);
-    runtime_common.stream_stats.logStreamPollerStats(SCOPE, "HTTP/2", loop.poller_id, &loop.stats.base);
+    runtime_common.stream_stats.logStreamPollerStats(SCOPE, "HTTP/2", loop.poller_id, &loop.stats);
 }
 
 pub fn hasPendingWork(loop: *const Poller) bool {
@@ -524,7 +462,7 @@ fn timeoutLabel(_: *ConnectionState) []const u8 {
 fn http2DriveErrorReason(err: anyerror) stream_connection.StreamCloseReason {
     return switch (err) {
         error.EndOfStream => .peer_eof,
-        error.Http2RecvFailed, error.Http2ProtocolMismatch => .protocol_error,
+        error.Http2RecvFailed => .protocol_error,
         error.BrokenPipe => .write_error,
         else => .internal_error,
     };
@@ -561,7 +499,7 @@ const HTTP2_STREAM_VTABLE = vtable_mod.make(struct {
 
     pub fn startClose(loop: *Http2Poller, conn: *ConnectionState, reason: stream_connection.StreamCloseReason) void {
         if (!conn.closed.swap(true, .acq_rel)) {
-            loop.stats.base.noteClose(reason, conn.request_count);
+            loop.stats.noteClose(reason, conn.request_count);
             if (metrics_registry.metricsCollector()) |collector| {
                 collector.noteConnectionClosed(conn.conn_ctx.query_ctx.listener_name, metrics_lib.ListenerCloseReason.fromStreamReason(reason));
             }

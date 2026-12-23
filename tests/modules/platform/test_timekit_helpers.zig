@@ -27,10 +27,8 @@ test "timekit.isLeapYear basic cases" {
 }
 
 test "timekit.getWeekday known dates" {
-    // 1970-01-01 是周四；约定：1=周一 ... 7=周日。
     try std.testing.expectEqual(@as(u8, 4), timekit.getWeekday(1970, 1, 1));
 
-    // 2024-02-29 是周四。
     try std.testing.expectEqual(@as(u8, 4), timekit.getWeekday(2024, 2, 29));
 }
 

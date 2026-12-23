@@ -172,3 +172,36 @@ test "resource.manager: permanent remote response errors skip configured retries
     try std.testing.expectError(error.ResponseBodyTooLarge, mgr.addResource(cfg));
     try std.testing.expectEqual(@as(usize, 1), attempts.load(.monotonic));
 }
+
+test "resource.remote: logs identify the resource without exposing request or redirect URLs" {
+    const tmpdir = @import("../../support/core/tmpdir.zig");
+    const logger = wizdns.observability.logger;
+    const allocator = std.testing.allocator;
+    var dir = tmpdir.Tmp.init();
+    defer dir.deinit();
+    const path = try dir.pathAlloc(allocator, "remote.log");
+    defer allocator.free(path);
+
+    var attempts = std.atomic.Value(usize).init(0);
+    const responses = [_][]const u8{
+        "HTTP/1.1 302 Found\r\nLocation: /redirect-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    };
+    var server = try ResponseServer.init(allocator, &responses, &.{ 0, 0 }, &attempts);
+    defer server.deinit() catch |err| std.debug.panic("resource HTTP fixture failed: {t}", .{err});
+    const url = try allocator.print("http://127.0.0.1:{d}/list?key=request-token", .{server.port});
+    defer allocator.free(url);
+    {
+        try logger.init(std.testing.io, allocator, .debug, path, null);
+        defer logger.deinit();
+        const result = try wizdns.internals.resources.source.remote.load(std.testing.io, allocator, .{ .url = url }, 2000, "sample-list", null);
+        defer result.deinit(allocator);
+        try std.testing.expectEqualStrings("ok", result.content);
+    }
+    const log = try dir.dir().readFileAlloc(std.testing.io, "remote.log", allocator, .limited(16384));
+    defer allocator.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "request-token") == null);
+    try std.testing.expect(std.mem.find(u8, log, "redirect-token") == null);
+    try std.testing.expect(std.mem.find(u8, log, "sample-list") != null);
+    try std.testing.expect(std.mem.find(u8, log, "status=302") != null);
+}

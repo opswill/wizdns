@@ -106,9 +106,9 @@ test "ingress.doh.request.execute: direct submit failure releases initialized co
     }
 }
 
-test "ingress.doh.request.execute: decode allocation failure returns server busy" {
-    for ([_]bool{ false, true }) |is_get| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+test "ingress.doh.request.execute: query or context allocation failure returns server busy" {
+    for ([_]bool{ false, true }) |is_get| for (0..2) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
         var callback_token: u8 = 0;
         var result = request_execute.execute(.{
             .allocator = failing.allocator(),
@@ -129,6 +129,7 @@ test "ingress.doh.request.execute: decode allocation failure returns server busy
             .inline_callback_context = &callback_token,
             .inline_result_callback = unexpectedResult,
         });
+        try std.testing.expect(failing.has_induced_failure);
         switch (result) {
             .submitted => return error.UnexpectedSubmission,
             .local_response => |*response| {
@@ -137,5 +138,5 @@ test "ingress.doh.request.execute: decode allocation failure returns server busy
             },
         }
         try std.testing.expect(failing.has_induced_failure);
-    }
+    };
 }

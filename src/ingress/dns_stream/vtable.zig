@@ -7,7 +7,7 @@ pub fn make(comptime Ctx: type) stream_connection.StreamConnectionVTable {
         .deinit = struct {
             fn f(_: *anyopaque, conn_ptr: *anyopaque) void {
                 const conn: *Ctx.Conn = @ptrCast(@alignCast(conn_ptr));
-                Ctx.deinitConnection(conn);
+                stream_connection.destroy(conn);
             }
         }.f,
         .current_state = struct {
@@ -40,7 +40,7 @@ pub fn make(comptime Ctx: type) stream_connection.StreamConnectionVTable {
         .is_fully_drained = struct {
             fn f(_: *anyopaque, conn_ptr: *anyopaque) bool {
                 const conn: *Ctx.Conn = @ptrCast(@alignCast(conn_ptr));
-                return Ctx.isFullyDrained(conn);
+                return conn.closed.load(.acquire) and conn.query_refs.load(.acquire) == 0;
             }
         }.f,
     };

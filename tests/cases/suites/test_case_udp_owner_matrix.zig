@@ -86,15 +86,20 @@ test "case: UDP shared Q rejects local replies while forwarding is pending and d
     var upstream: fixtures.CountingUdpServer = .{};
     try upstream.init(0, .no_response);
     defer upstream.deinit();
-    for ([_]usize{ 1, 4 }) |workers| {
+    const Case = struct { workers: usize, capacity: usize };
+    for ([_]Case{
+        .{ .workers = 1, .capacity = 1 },
+        .{ .workers = 4, .capacity = 1 },
+        .{ .workers = 4, .capacity = 32 },
+    }) |case| {
         var tmp = tmpdir.Tmp.init();
         defer tmp.deinit();
         const cfg = try a.print(
             \\{{"global":{{"log":{{"level":"info","output":"dns.log"}}}},
-            \\"listeners":[{{"name":"udp","protocol":"udp","address":"127.0.0.1","port":0,"worker_count":{d},"query_concurrency":1}}],
+            \\"listeners":[{{"name":"udp","protocol":"udp","address":"127.0.0.1","port":0,"worker_count":{d},"query_concurrency":{d}}}],
             \\"upstreams":[{{"server":{{"name":"pending","protocol":"udp","address":"127.0.0.1","port":{d},"timeout":60000}}}}],
             \\"rules":[{{"name":"local","request":[{{"match":{{"qname":{{"full":["local.owner.test"]}}}},"actions":[{{"reject":{{"rcode":"NXDOMAIN"}}}}]}}]}}]}}
-        , .{ workers, upstream.port });
+        , .{ case.workers, case.capacity, upstream.port });
         defer a.free(cfg);
         var child = try process.spawnWithConfig(&tmp, "config.json", cfg);
         defer process.cleanupChild(&child);
@@ -108,7 +113,8 @@ test "case: UDP shared Q rejects local replies while forwarding is pending and d
         defer a.free(pending);
         const local = try runtime.buildDnsQuery(a, 7, "local.owner.test", 1);
         defer a.free(local);
-        try std.testing.expectEqual(pending.len, try compat.net.send(fd, pending, 0));
+        // A single source maps to one reuseport socket and must be able to use all Q.
+        for (0..case.capacity) |_| try std.testing.expectEqual(pending.len, try compat.net.send(fd, pending, 0));
         try std.testing.expectEqual(local.len, try compat.net.send(fd, local, 0));
         try compat.net.waitSocketUntil(fd, @intCast(compat.poll.POLL.IN), compat.net.makeDeadlineNs(5000));
         var bytes: [4096]u8 = undefined;

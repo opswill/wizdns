@@ -44,10 +44,8 @@ pub const Compiler = struct {
     build_options: *std.Build.Step.Options,
 
     test_public_root: ?std.Build.LazyPath = null,
-    bindings_debug: ?TranslatedBindingModules = null,
-    bindings_selected: ?TranslatedBindingModules = null,
-    windows_events_debug: ?*std.Build.Module = null,
-    windows_events_selected: ?*std.Build.Module = null,
+    bindings: std.EnumArray(std.lang.Optimize, ?TranslatedBindingModules) = .initFill(null),
+    windows_events: std.EnumArray(std.lang.Optimize, ?*std.Build.Module) = .initFill(null),
 
     pub fn init(
         b: *std.Build,
@@ -191,49 +189,26 @@ pub const Compiler = struct {
     }
 
     fn getTranslatedBindings(self: *Compiler, optimize: std.lang.Optimize) TranslatedBindingModules {
-        if (optimize == .debug) {
-            if (self.bindings_debug) |cached| return cached;
-            const created = self.createTranslatedBindingModules(.debug);
-            self.bindings_debug = created;
-            if (self.selected_optimize == .debug) self.bindings_selected = created;
-            return created;
-        }
-        if (self.bindings_selected) |cached| return cached;
-        const created = self.createTranslatedBindingModules(optimize);
-        self.bindings_selected = created;
-        return created;
+        const cached = self.bindings.getPtr(optimize);
+        if (cached.* == null) cached.* = .{
+            .pcre2 = self.createTranslatedBindingModule(optimize, .pcre2),
+            .nghttp3 = self.createTranslatedBindingModule(optimize, .nghttp3),
+            .ngtcp2 = self.createTranslatedBindingModule(optimize, .ngtcp2),
+        };
+        return cached.*.?;
     }
 
     fn getWindowsEventBindings(self: *Compiler, optimize: std.lang.Optimize) ?*std.Build.Module {
         if (self.target.result.os.tag != .windows) return null;
-        if (optimize == .debug) {
-            if (self.windows_events_debug) |cached| return cached;
-            const created = self.createWindowsEventBindings(.debug);
-            self.windows_events_debug = created;
-            if (self.selected_optimize == .debug) self.windows_events_selected = created;
-            return created;
-        }
-        if (self.windows_events_selected) |cached| return cached;
-        const created = self.createWindowsEventBindings(optimize);
-        self.windows_events_selected = created;
-        return created;
-    }
-
-    fn createWindowsEventBindings(self: *Compiler, optimize: std.lang.Optimize) *std.Build.Module {
+        const cached = self.windows_events.getPtr(optimize);
+        if (cached.*) |module| return module;
         const translate = self.b.addTranslateC(.{
             .root_source_file = self.b.path("src/platform/bindings/translate_c/windows_events.h"),
             .target = self.target,
             .optimize = optimize,
         });
-        return translate.createModule();
-    }
-
-    fn createTranslatedBindingModules(self: *Compiler, optimize: std.lang.Optimize) TranslatedBindingModules {
-        return .{
-            .pcre2 = self.createTranslatedBindingModule(optimize, .pcre2),
-            .nghttp3 = self.createTranslatedBindingModule(optimize, .nghttp3),
-            .ngtcp2 = self.createTranslatedBindingModule(optimize, .ngtcp2),
-        };
+        cached.* = translate.createModule();
+        return cached.*;
     }
 
     fn createTranslatedBindingModule(self: *Compiler, optimize: std.lang.Optimize, binding: TranslatedBinding) *std.Build.Module {
@@ -371,10 +346,11 @@ fn linkPlatformLibraries(module: *std.Build.Module, target: std.Target) void {
 
 fn linkDependencies(b: *std.Build, module: *std.Build.Module, target: std.Target, config: BuildConfig) void {
     linkPlatformLibraries(module, target);
+    const libraries = [_][]const u8{ "ssl", "crypto", "nghttp2", "ngtcp2", "ngtcp2_crypto_boringssl", "nghttp3", "pcre2-8" };
 
     if (config.use_local_deps) {
         const lib_path = b.pathJoin(&.{ config.local_deps_path, "lib" });
-        for ([_][]const u8{ "ssl", "crypto", "nghttp2", "ngtcp2", "ngtcp2_crypto_boringssl", "nghttp3", "pcre2-8" }) |name| {
+        for (libraries) |name| {
             module.addObjectFile(b.path(b.fmt("{s}/lib{s}.a", .{ lib_path, name })));
         }
     } else {
@@ -382,7 +358,7 @@ fn linkDependencies(b: *std.Build, module: *std.Build.Module, target: std.Target
             addNativeHomebrewPaths(b, module, target.cpu.arch);
         }
         // The translated headers and QUIC callers require the BoringSSL ABI.
-        for ([_][]const u8{ "ssl", "crypto", "nghttp2", "ngtcp2", "ngtcp2_crypto_boringssl", "nghttp3", "pcre2-8" }) |name| {
+        for (libraries) |name| {
             linkSystemLibrary(module, name);
         }
     }

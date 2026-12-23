@@ -5,7 +5,6 @@ const builtin = @import("builtin");
 const socket = @import("socket.zig");
 const wsa = @import("winsock.zig");
 
-/// IPv4/IPv6 原始地址字节，不携带端口。
 pub const IpBytes = union(enum) {
     ip4: [4]u8,
     ip6: [16]u8,
@@ -59,29 +58,25 @@ pub const Address = struct {
     }
 
     pub fn getPort(self: *const Address) u16 {
-        const fam = self.family();
-        if (fam == socket.AF.INET) {
-            const sin: *const socket.sockaddr_in = @ptrCast(@alignCast(self.sockaddrConst()));
-            return std.mem.bigToNative(u16, sin.port);
-        }
-        if (fam == socket.AF.INET6) {
-            const sin6: *const socket.sockaddr_in6 = @ptrCast(@alignCast(self.sockaddrConst()));
-            return std.mem.bigToNative(u16, sin6.port);
-        }
-        return 0;
+        return std.mem.bigToNative(u16, self.networkPort() catch return 0);
     }
 
     pub fn getPortNetworkBytes(self: *const Address) ![2]u8 {
-        const fam = self.family();
-        if (fam == socket.AF.INET) {
-            const sin: *const socket.sockaddr_in = @ptrCast(@alignCast(self.sockaddrConst()));
-            return @bitCast(sin.port);
+        return @bitCast(try self.networkPort());
+    }
+
+    fn networkPort(self: *const Address) !u16 {
+        switch (self.family()) {
+            socket.AF.INET => {
+                const sin: *const socket.sockaddr_in = @ptrCast(@alignCast(self.sockaddrConst()));
+                return sin.port;
+            },
+            socket.AF.INET6 => {
+                const sin6: *const socket.sockaddr_in6 = @ptrCast(@alignCast(self.sockaddrConst()));
+                return sin6.port;
+            },
+            else => return error.UnsupportedAddressFamily,
         }
-        if (fam == socket.AF.INET6) {
-            const sin6: *const socket.sockaddr_in6 = @ptrCast(@alignCast(self.sockaddrConst()));
-            return @bitCast(sin6.port);
-        }
-        return error.UnsupportedAddressFamily;
     }
 
     pub fn setPort(self: *Address, port: u16) !void {
@@ -116,20 +111,14 @@ pub const Address = struct {
     pub fn isUnspecified(self: *const Address) bool {
         const ip = self.getIpBytes() catch return false;
         return switch (ip) {
-            .ip4 => |bytes| std.mem.eql(u8, &bytes, &[_]u8{ 0, 0, 0, 0 }),
-            .ip6 => |bytes| blk: {
-                for (bytes) |b| {
-                    if (b != 0) break :blk false;
-                }
-                break :blk true;
-            },
+            .ip4 => |bytes| std.mem.allEqual(u8, &bytes, 0),
+            .ip6 => |bytes| std.mem.allEqual(u8, &bytes, 0),
         };
     }
 };
 
 pub const address_text_max_len: usize = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535".len;
 
-/// 将地址格式化为给定 writer（零分配输出）。
 pub fn writeAddress(addr: *const Address, writer: anytype) @TypeOf(writer.*).Error!void {
     const fam = addr.family();
     if (fam == socket.AF.INET) {
@@ -156,18 +145,15 @@ pub fn writeAddress(addr: *const Address, writer: anytype) @TypeOf(writer.*).Err
         return;
     }
 
-    // 兜底：未知地址族
     try writer.print("<unknown address family={d}>", .{fam});
 }
 
-/// 将地址格式化到调用方提供的缓冲区中，返回已写入的切片。
 pub fn formatAddress(buf: []u8, addr: *const Address) ![]const u8 {
     var fbs = std.Io.Writer.fixed(buf);
     try writeAddress(addr, &fbs);
     return fbs.buffered();
 }
 
-/// 从 IPv4 字节直接构造 Address（不做解析/分配）。
 pub fn initIp4(bytes: [4]u8, port: u16) Address {
     var storage: socket.sockaddr_storage = std.mem.zeroes(socket.sockaddr_storage);
     const sin: *socket.sockaddr_in = @ptrCast(@alignCast(&storage));
@@ -179,7 +165,6 @@ pub fn initIp4(bytes: [4]u8, port: u16) Address {
     return .{ .storage = storage, .len = @sizeOf(socket.sockaddr_in) };
 }
 
-/// 从 IPv6 字节直接构造 Address（不做解析/分配）。
 pub fn initIp6(bytes: [16]u8, port: u16, flowinfo: u32, scope_id: u32) Address {
     var storage: socket.sockaddr_storage = std.mem.zeroes(socket.sockaddr_storage);
     const sin6: *socket.sockaddr_in6 = @ptrCast(@alignCast(&storage));
@@ -201,11 +186,7 @@ fn addressFromIpLiteral(ip: std.Io.net.IpAddress) Address {
 
 fn addressFromSockaddr(addr: *const socket.sockaddr, addr_len: usize) !Address {
     const family = @as(u32, @intCast(addr.family));
-    const min_len: usize = switch (family) {
-        socket.AF.INET => @sizeOf(socket.sockaddr_in),
-        socket.AF.INET6 => @sizeOf(socket.sockaddr_in6),
-        else => return error.AddressFamilyUnsupported,
-    };
+    const min_len = Address.normalizedSockLenForFamily(family) catch return error.AddressFamilyUnsupported;
     if (addr_len < min_len) return error.InvalidIpAddress;
     if (addr_len > @sizeOf(socket.sockaddr_storage)) return error.AddressTooLarge;
 
@@ -229,64 +210,29 @@ fn resolveHostName(address_str: []const u8, port: u16) !Address {
     var port_buffer: [16]u8 = undefined;
     const port_c = std.mem.printSentinel(&port_buffer, "{d}", .{port}, 0) catch return error.InvalidPort;
 
-    if (builtin.os.tag == .windows) {
-        const hints: wsa.addrinfo = std.mem.zeroInit(wsa.addrinfo, .{
-            .flags = wsa.AI.NUMERICSERV,
-            .family = 0,
-            .socktype = 0,
-            .protocol = 0,
-            .addrlen = 0,
-            .canonname = null,
-            .addr = null,
-            .next = null,
-        });
+    const api = if (builtin.os.tag == .windows) wsa else std.c;
+    var hints = std.mem.zeroes(api.addrinfo);
+    hints.flags = if (builtin.os.tag == .windows) wsa.AI.NUMERICSERV else .{ .NUMERICSERV = true };
 
-        var results: ?*wsa.addrinfo = null;
-        const rc = wsa.getaddrinfo(name_c.ptr, port_c.ptr, &hints, &results);
+    var results: ?*api.addrinfo = null;
+    const rc = api.getaddrinfo(name_c.ptr, port_c.ptr, &hints, &results);
+    if (builtin.os.tag == .windows) {
         switch (rc) {
             0 => {},
             wsa.EAI.AGAIN, wsa.EAI.FAIL => return error.NameServerFailure,
             wsa.EAI.FAMILY => return error.AddressFamilyUnsupported,
             wsa.EAI.MEMORY => return error.SystemResources,
-            wsa.EAI.NODATA, wsa.EAI.NONAME => return error.UnknownHostName,
             else => return error.UnknownHostName,
         }
-        defer if (results) |res| wsa.freeaddrinfo(res);
-
-        var it = results;
-        while (it) |info| : (it = info.next) {
-            const addr = info.addr orelse continue;
-            const family = @as(u32, @intCast(addr.family));
-            if (family != socket.AF.INET and family != socket.AF.INET6) continue;
-            return addressFromSockaddr(addr, info.addrlen);
-        }
-
-        return error.NoAddressReturned;
-    }
-
-    const hints: std.c.addrinfo = std.mem.zeroInit(std.c.addrinfo, .{
-        .flags = .{ .NUMERICSERV = true },
-        .family = 0,
-        .socktype = 0,
-        .protocol = 0,
-        .addrlen = 0,
-        .canonname = null,
-        .addr = null,
-        .next = null,
-    });
-
-    var results: ?*std.c.addrinfo = null;
-    const rc = std.c.getaddrinfo(name_c.ptr, port_c.ptr, &hints, &results);
-    switch (rc) {
-        @as(std.c.EAI, @fromBackingInt(@intCast(0))) => {},
+    } else switch (rc) {
+        @as(std.c.EAI, @fromBackingInt(0)) => {},
         .AGAIN, .FAIL => return error.NameServerFailure,
         .ADDRFAMILY, .FAMILY => return error.AddressFamilyUnsupported,
         .MEMORY => return error.SystemResources,
-        .NODATA, .NONAME => return error.UnknownHostName,
         .SYSTEM => return error.LookupSystemFailed,
         else => return error.UnknownHostName,
     }
-    defer if (results) |res| std.c.freeaddrinfo(res);
+    defer if (results) |res| api.freeaddrinfo(res);
 
     var it = results;
     while (it) |info| : (it = info.next) {
@@ -299,19 +245,12 @@ fn resolveHostName(address_str: []const u8, port: u16) !Address {
     return error.NoAddressReturned;
 }
 
-/// 仅解析 IP 字面量（IPv4/IPv6），不做域名解析。
-///
-/// resources/formats 等纯文本格式解析时需要“零容忍”校验 IP，
-/// 这里提供一个不依赖 std.net 的统一入口。
+/// Parse literals without invoking the system resolver.
 pub fn parseIpLiteral(address_str: []const u8, port: u16) !Address {
-    if (std.Io.net.IpAddress.parse(address_str, port)) |ip| {
-        return addressFromIpLiteral(ip);
-    } else |_| {
-        return error.InvalidIpAddress;
-    }
+    const ip = std.Io.net.IpAddress.parse(address_str, port) catch return error.InvalidIpAddress;
+    return addressFromIpLiteral(ip);
 }
 
-/// 仅解析 IP 字面量并返回原始字节（不做域名解析、不分配内存）。
 pub fn parseIpLiteralBytes(address_str: []const u8) !IpBytes {
     const ip = std.Io.net.IpAddress.parse(address_str, 0) catch return error.InvalidIpAddress;
     return switch (ip) {
@@ -320,10 +259,7 @@ pub fn parseIpLiteralBytes(address_str: []const u8) !IpBytes {
     };
 }
 
-/// 阻塞解析地址字符串为 Address。
-/// - 若是 IPv4/IPv6 字面量，则走纯解析路径。
-/// - 否则调用系统 getaddrinfo 做同步主机名解析，返回首个 IPv4/IPv6 结果。
-/// 请求热路径不要调用此函数；需要可控超时/停机响应时应通过 upstream bootstrap 解析。
+/// Hostnames may block in getaddrinfo. Keep this off the query path.
 pub fn resolveAddressBlocking(
     address_str: []const u8,
     port: u16,
@@ -331,7 +267,6 @@ pub fn resolveAddressBlocking(
     return parseIpLiteral(address_str, port) catch resolveHostName(address_str, port);
 }
 
-/// 判断字符串是否为 IP 地址（而非域名）
 pub fn isIpAddress(address_str: []const u8) bool {
     if (std.Io.net.IpAddress.parse(address_str, 0)) |_| return true else |_| return false;
 }

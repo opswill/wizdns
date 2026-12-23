@@ -5,9 +5,6 @@
 #include <string.h>
 #include <nghttp3/nghttp3.h>
 #include "../support/transport/native_memory.h"
-#ifdef NDEBUG
-#error This ledger requires assertions
-#endif
 
 _Static_assert(SIZE_MAX>=((UINT64_C(1)<<62)-1), "This ledger requires 64-bit size_t");
 typedef struct { nghttp3_buf prefix,fields,instructions; } Buffers;

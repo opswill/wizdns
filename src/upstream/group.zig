@@ -292,8 +292,7 @@ pub const Group = struct {
             selection.finish(.canceled);
             return err;
         };
-        var ctx_registered = false;
-        errdefer if (!ctx_registered) self.allocator.destroy(ctx);
+        errdefer self.allocator.destroy(ctx);
 
         var child_req = req;
         child_req.completion_ctx = ctx;
@@ -305,12 +304,9 @@ pub const Group = struct {
             .completion_fn = req.completion_fn,
             .selection = selection,
         };
-        const child = server.submitAsync(child_req) catch |err| {
+        return server.submitAsync(child_req) catch |err| {
             selection.finish(.canceled);
             return err;
         };
-        ctx_registered = true;
-
-        return child;
     }
 };

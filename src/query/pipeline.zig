@@ -1,4 +1,4 @@
-// query/pipeline.zig
+// Dispatches request rules and resolves forwarding targets.
 const std = @import("std");
 const Upstream = @import("../upstream/mod.zig").Upstream;
 const logger = @import("../observability/logger.zig");

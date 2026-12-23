@@ -7,26 +7,7 @@ const platform = @import("../../platform/mod.zig");
 const dns_name = @import("../../wire/dns/mod.zig").name;
 
 const dns_resolve = platform.compat.dns_resolve;
-const socket = platform.compat.socket;
 const SCOPE = "resource.format.zone_file";
-
-fn ipv4Bytes(addr: dns_resolve.Address) ![4]u8 {
-    if (addr.family() != socket.AF.INET) return error.InvalidAddressFamily;
-    const ip = try addr.getIpBytes();
-    return switch (ip) {
-        .ip4 => |bytes| bytes,
-        else => error.InvalidAddressFamily,
-    };
-}
-
-fn ipv6Bytes(addr: dns_resolve.Address) ![16]u8 {
-    if (addr.family() != socket.AF.INET6) return error.InvalidAddressFamily;
-    const ip = try addr.getIpBytes();
-    return switch (ip) {
-        .ip6 => |bytes| bytes,
-        else => error.InvalidAddressFamily,
-    };
-}
 
 pub fn parse(
     allocator: std.mem.Allocator,
@@ -45,11 +26,12 @@ pub fn parse(
                 logger.err(SCOPE, "第 {d} 行：无效的 IPv4 地址 '{s}'：{}", .{ line_num, ip_str, err });
                 return error.InvalidRdata;
             };
-            if (addr.family() != socket.AF.INET) {
+            const ip = try addr.getIpBytes();
+            if (ip != .ip4) {
                 logger.err(SCOPE, "第 {d} 行：A 记录要求 IPv4，但得到非 IPv4 地址 '{s}'", .{ line_num, ip_str });
                 return error.InvalidRdata;
             }
-            break :blk types.ZoneRecordData{ .A = try ipv4Bytes(addr) };
+            break :blk types.ZoneRecordData{ .A = ip.ip4 };
         },
         .AAAA => blk: {
             const ip_str = parts.next() orelse {
@@ -60,18 +42,19 @@ pub fn parse(
                 logger.err(SCOPE, "第 {d} 行：无效的 IPv6 地址 '{s}'：{}", .{ line_num, ip_str, err });
                 return error.InvalidRdata;
             };
-            if (addr.family() != socket.AF.INET6) {
+            const ip = try addr.getIpBytes();
+            if (ip != .ip6) {
                 logger.err(SCOPE, "第 {d} 行：AAAA 记录要求 IPv6，但得到非 IPv6 地址 '{s}'", .{ line_num, ip_str });
                 return error.InvalidRdata;
             }
-            break :blk types.ZoneRecordData{ .AAAA = try ipv6Bytes(addr) };
+            break :blk types.ZoneRecordData{ .AAAA = ip.ip6 };
         },
         .CNAME => blk: {
             const target = parts.next() orelse {
                 logger.err(SCOPE, "第 {d} 行：CNAME 记录缺少目标域名", .{line_num});
                 return error.InvalidRdata;
             };
-            const normalized = try normalizeName(allocator, origin, target);
+            const normalized = try dns_name.normalizeWithOriginAlloc(allocator, target, origin);
             break :blk types.ZoneRecordData{ .CNAME = normalized };
         },
         .NS => blk: {
@@ -79,7 +62,7 @@ pub fn parse(
                 logger.err(SCOPE, "第 {d} 行：NS 记录缺少域名服务器", .{line_num});
                 return error.InvalidRdata;
             };
-            const normalized = try normalizeName(allocator, origin, nsdname);
+            const normalized = try dns_name.normalizeWithOriginAlloc(allocator, nsdname, origin);
             break :blk types.ZoneRecordData{ .NS = normalized };
         },
         .MX => blk: {
@@ -95,7 +78,7 @@ pub fn parse(
                 logger.err(SCOPE, "第 {d} 行：MX 记录缺少邮件交换服务器", .{line_num});
                 return error.InvalidRdata;
             };
-            const normalized = try normalizeName(allocator, origin, exchange);
+            const normalized = try dns_name.normalizeWithOriginAlloc(allocator, exchange, origin);
             break :blk types.ZoneRecordData{
                 .MX = .{
                     .priority = priority,
@@ -157,27 +140,27 @@ pub fn parse(
             break :blk types.ZoneRecordData{ .TXT = try txt_parts.toOwnedSlice(allocator) };
         },
         .SOA => blk: {
-            const mname_raw = nextNonParen(parts) orelse return error.InvalidRdata;
-            const mname = try normalizeName(allocator, origin, mname_raw);
+            const mname_raw = parts.next() orelse return error.InvalidRdata;
+            const mname = try dns_name.normalizeWithOriginAlloc(allocator, mname_raw, origin);
             errdefer allocator.free(mname);
 
-            const rname_raw = nextNonParen(parts) orelse return error.InvalidRdata;
-            const rname = try normalizeName(allocator, origin, rname_raw);
+            const rname_raw = parts.next() orelse return error.InvalidRdata;
+            const rname = try dns_name.normalizeWithOriginAlloc(allocator, rname_raw, origin);
             errdefer allocator.free(rname);
 
-            const serial_str = nextNonParen(parts) orelse return error.InvalidRdata;
+            const serial_str = parts.next() orelse return error.InvalidRdata;
             const serial = std.fmt.parseInt(u32, serial_str, 10) catch return error.InvalidRdata;
 
-            const refresh_str = nextNonParen(parts) orelse return error.InvalidRdata;
+            const refresh_str = parts.next() orelse return error.InvalidRdata;
             const refresh = std.fmt.parseInt(u32, refresh_str, 10) catch return error.InvalidRdata;
 
-            const retry_str = nextNonParen(parts) orelse return error.InvalidRdata;
+            const retry_str = parts.next() orelse return error.InvalidRdata;
             const retry = std.fmt.parseInt(u32, retry_str, 10) catch return error.InvalidRdata;
 
-            const expire_str = nextNonParen(parts) orelse return error.InvalidRdata;
+            const expire_str = parts.next() orelse return error.InvalidRdata;
             const expire = std.fmt.parseInt(u32, expire_str, 10) catch return error.InvalidRdata;
 
-            const minimum_str = nextNonParen(parts) orelse return error.InvalidRdata;
+            const minimum_str = parts.next() orelse return error.InvalidRdata;
             const minimum = std.fmt.parseInt(u32, minimum_str, 10) catch return error.InvalidRdata;
 
             break :blk types.ZoneRecordData{
@@ -197,7 +180,7 @@ pub fn parse(
                 logger.err(SCOPE, "第 {d} 行：PTR 记录缺少目标域名", .{line_num});
                 return error.InvalidRdata;
             };
-            const normalized = try normalizeName(allocator, origin, target);
+            const normalized = try dns_name.normalizeWithOriginAlloc(allocator, target, origin);
             break :blk types.ZoneRecordData{ .PTR = normalized };
         },
         .HINFO => blk: {
@@ -216,9 +199,9 @@ pub fn parse(
         .RP => blk: {
             const mbox = parts.next() orelse return error.InvalidRdata;
             const txt = parts.next() orelse return error.InvalidRdata;
-            const mbox_owned = try normalizeName(allocator, origin, mbox);
+            const mbox_owned = try dns_name.normalizeWithOriginAlloc(allocator, mbox, origin);
             errdefer allocator.free(mbox_owned);
-            const txt_owned = try normalizeName(allocator, origin, txt);
+            const txt_owned = try dns_name.normalizeWithOriginAlloc(allocator, txt, origin);
             errdefer allocator.free(txt_owned);
 
             break :blk types.ZoneRecordData{
@@ -260,7 +243,7 @@ pub fn parse(
                 logger.err(SCOPE, "第 {d} 行：SRV 记录缺少 target", .{line_num});
                 return error.InvalidRdata;
             };
-            const normalized = try normalizeName(allocator, origin, target);
+            const normalized = try dns_name.normalizeWithOriginAlloc(allocator, target, origin);
 
             break :blk types.ZoneRecordData{
                 .SRV = .{
@@ -280,7 +263,7 @@ pub fn parse(
             errdefer allocator.free(service);
             const regexp = try nextCharString(parts, allocator);
             errdefer allocator.free(regexp);
-            const replacement = try normalizeName(allocator, origin, parts.next() orelse return error.InvalidRdata);
+            const replacement = try dns_name.normalizeWithOriginAlloc(allocator, parts.next() orelse return error.InvalidRdata, origin);
             errdefer allocator.free(replacement);
 
             break :blk types.ZoneRecordData{
@@ -296,7 +279,7 @@ pub fn parse(
         },
         .DNAME => blk: {
             const target = parts.next() orelse return error.InvalidRdata;
-            const normalized = try normalizeName(allocator, origin, target);
+            const normalized = try dns_name.normalizeWithOriginAlloc(allocator, target, origin);
             break :blk types.ZoneRecordData{ .DNAME = normalized };
         },
         .DS, .CDS => blk: {
@@ -382,10 +365,6 @@ pub fn parse(
     };
 }
 
-fn normalizeName(allocator: std.mem.Allocator, origin: []const u8, name: []const u8) ![]u8 {
-    return dns_name.normalizeWithOriginAlloc(allocator, name, origin);
-}
-
 fn decodeEscape(text: []const u8, idx: *usize) !u8 {
     idx.* += 1;
     if (idx.* >= text.len) return error.InvalidRdata;
@@ -443,8 +422,4 @@ fn nextCharString(parts: anytype, allocator: std.mem.Allocator) ![]u8 {
 
     parts.index = i;
     return out.toOwnedSlice(allocator);
-}
-
-fn nextNonParen(parts: anytype) ?[]const u8 {
-    return parts.next();
 }

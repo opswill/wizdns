@@ -86,3 +86,17 @@ pub fn breakStopNotification() !void {
     std.posix.sigaction(.PIPE, &ignore, null);
     compat.socket.close(compat.signal.stopWakeupFd() orelse return error.MissingWakeup);
 }
+
+pub const WindowsAbort = struct {
+    const Handler = ?*align(1) const fn (c_int) callconv(.c) void;
+    extern "c" fn signal(sig: c_int, func: Handler) Handler;
+
+    pub fn marker(_: c_int) callconv(.c) void {}
+
+    pub fn replace(handler: Handler) !Handler {
+        if (builtin.os.tag != .windows) return skip.withReason("requires Windows CRT signals");
+        const old = signal(22, handler);
+        if (@intFromPtr(old) == std.math.maxInt(usize)) return error.SignalHandlerInstallFailed;
+        return old;
+    }
+};

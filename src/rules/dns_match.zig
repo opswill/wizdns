@@ -1,4 +1,4 @@
-// rules/dns_match.zig - DNS header predicates used by rule matching
+// DNS header and EDNS predicates shared by request and response rules.
 const std = @import("std");
 
 const types = @import("../config/mod.zig").types;
@@ -24,33 +24,40 @@ pub fn matchRcodeList(rcodes: []const []const u8, header: packet.DnsHeader, resp
 }
 
 pub fn matchRequestFlags(flags: types.RequestFlags, header: packet.DnsHeader) bool {
-    if (flags.tc) |expected_tc| {
-        if (header.tc != @as(u1, if (expected_tc) 1 else 0)) return false;
-    }
-    if (flags.rd) |expected_rd| {
-        if (header.rd != @as(u1, if (expected_rd) 1 else 0)) return false;
-    }
-    if (flags.ad) |expected_ad| {
-        if (header.ad != @as(u1, if (expected_ad) 1 else 0)) return false;
-    }
-    if (flags.cd) |expected_cd| {
-        if (header.cd != @as(u1, if (expected_cd) 1 else 0)) return false;
-    }
-    return true;
+    return matchesFlag(flags.tc, header.tc) and
+        matchesFlag(flags.rd, header.rd) and
+        matchesFlag(flags.ad, header.ad) and
+        matchesFlag(flags.cd, header.cd);
 }
 
 pub fn matchResponseFlags(flags: types.ResponseFlags, header: packet.DnsHeader) bool {
-    if (flags.tc) |expected_tc| {
-        if (header.tc != @as(u1, if (expected_tc) 1 else 0)) return false;
+    return matchesFlag(flags.tc, header.tc) and
+        matchesFlag(flags.ra, header.ra) and
+        matchesFlag(flags.ad, header.ad) and
+        matchesFlag(flags.cd, header.cd);
+}
+
+fn matchesFlag(expected: ?bool, actual: u1) bool {
+    const value = expected orelse return true;
+    return actual == @intFromBool(value);
+}
+
+pub fn matchEdnsExists(expected: types.EdnsExists, opt: ?packet.edns.EdnsOpt) bool {
+    switch (expected) {
+        .present => |present| return (opt != null) == present,
+        .fields => |fields| {
+            // Even a negative option check requires an OPT record.
+            const record = opt orelse return false;
+            if (fields.ecs) |ecs| {
+                if (packet.edns.hasEdnsOption(&record, .CLIENT_SUBNET) != ecs) return false;
+            }
+            if (fields.cookie) |cookie| {
+                if (packet.edns.hasEdnsOption(&record, .COOKIE) != cookie) return false;
+            }
+            if (fields.padding) |padding| {
+                if (packet.edns.hasEdnsOption(&record, .PADDING) != padding) return false;
+            }
+            return true;
+        },
     }
-    if (flags.ra) |expected_ra| {
-        if (header.ra != @as(u1, if (expected_ra) 1 else 0)) return false;
-    }
-    if (flags.ad) |expected_ad| {
-        if (header.ad != @as(u1, if (expected_ad) 1 else 0)) return false;
-    }
-    if (flags.cd) |expected_cd| {
-        if (header.cd != @as(u1, if (expected_cd) 1 else 0)) return false;
-    }
-    return true;
 }

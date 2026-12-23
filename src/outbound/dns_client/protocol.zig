@@ -1,4 +1,4 @@
-// outbound/dns_client/protocol.zig - 出站 DNS client 协议类型与配置
+// Protocol selection and outbound DNS configuration.
 
 const request_tracker = @import("async_request_tracker.zig");
 const socks5 = @import("../../transport/socks5/mod.zig");

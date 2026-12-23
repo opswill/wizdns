@@ -339,18 +339,40 @@ test "runtime.stream_acceptor: acceptIntoPollers exits on closed listen socket" 
 
 test "runtime.stream_acceptor: shutdown drains multiple fixed batches under allocator exhaustion" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var queue = try wizdns.runtime.queue.ResultQueue(stream_acceptor.AcceptedConnectionJob).init(failing.allocator(), 40);
+    const Queue = wizdns.runtime.shared_queue.Queue(stream_acceptor.AcceptedConnectionJob);
+    const count = wizdns.platform.compat.events.MAX_BATCH_EVENTS + 1;
+    var storage = try Queue.Storage.init(failing.allocator(), count);
+    defer storage.deinit();
+    var admission = wizdns.runtime.capacity.Capacity{ .limit = count };
+    var poller = struct {
+        stopping: std.atomic.Value(bool) = .init(false),
+        stop_closed_once: bool = false,
+        incoming: Queue,
+    }{ .incoming = Queue.init(&storage) };
+    const queue = &poller.incoming;
     defer queue.deinit();
-    defer stream_acceptor.drainAcceptedQueue(&queue);
-    var fds: [40]compat_socket.socket_t = undefined;
+    defer stream_acceptor.drainAcceptedQueue(queue);
+    var fds: [count]compat_socket.socket_t = undefined;
     for (&fds) |*fd| {
         fd.* = try compat_socket.socket(compat_socket.AF.INET, compat_socket.SOCK.DGRAM, compat_socket.IPPROTO.UDP);
-        try std.testing.expectEqual(.queued, queue.push(.{ .sock = fd.*, .peer_addr = dns_resolve.initIp4(.{ 127, 0, 0, 1 }, 1), .accepted_at_ns = 0 }));
+        try std.testing.expect(admission.tryAcquire());
+        try std.testing.expectEqual(.queued, queue.push(.{
+            .sock = fd.*,
+            .peer_addr = dns_resolve.initIp4(.{ 127, 0, 0, 1 }, 1),
+            .accepted_at_ns = 0,
+            .admission = &admission,
+        }));
     }
     failing.fail_index = failing.alloc_index;
     failing.resize_fail_index = failing.resize_index;
-    stream_acceptor.drainAcceptedQueue(&queue);
+    try std.testing.expect(!stream_acceptor.beginShutdown(&poller));
+    try std.testing.expectEqual(count, queue.len());
+    poller.stopping.store(true, .seq_cst);
+    try std.testing.expect(stream_acceptor.beginShutdown(&poller));
+    try std.testing.expect(!stream_acceptor.beginShutdown(&poller));
     try std.testing.expectEqual(@as(usize, 0), queue.len());
+    try std.testing.expectEqual(0, storage.used);
+    try std.testing.expectEqual(0, admission.active.load(.acquire));
     for (fds) |fd| {
         if (compat_socket.setNonBlocking(fd, true)) |_| return error.SocketStillOpen else |_| {}
     }

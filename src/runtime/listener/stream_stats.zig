@@ -3,21 +3,21 @@ const logger = @import("../../observability/logger.zig");
 const stream_connection = @import("stream_connection.zig");
 
 pub const StreamPollerStats = struct {
-    accepted: usize = 0,
+    accepted: u64 = 0,
     live_peak: usize = 0,
-    closed: usize = 0,
-    requests_total: usize = 0,
-    queue_full: usize = 0,
-    peer_eof: usize = 0,
-    peer_hup: usize = 0,
-    timeout: usize = 0,
-    write_error: usize = 0,
-    protocol_error: usize = 0,
-    internal_error: usize = 0,
-    close_zero_requests: usize = 0,
-    close_one_request: usize = 0,
-    close_multi_requests: usize = 0,
-    close_requests_total: usize = 0,
+    closed: u64 = 0,
+    requests_total: u64 = 0,
+    queue_full: u64 = 0,
+    peer_eof: u64 = 0,
+    peer_hup: u64 = 0,
+    timeout: u64 = 0,
+    write_error: u64 = 0,
+    protocol_error: u64 = 0,
+    internal_error: u64 = 0,
+    close_zero_requests: u64 = 0,
+    close_one_request: u64 = 0,
+    close_multi_requests: u64 = 0,
+    close_requests_total: u64 = 0,
 
     pub fn noteAccepted(self: *StreamPollerStats, live_count: usize) void {
         self.accepted += 1;
@@ -28,7 +28,7 @@ pub const StreamPollerStats = struct {
         self.requests_total += 1;
     }
 
-    pub fn noteClose(self: *StreamPollerStats, reason: stream_connection.StreamCloseReason, request_count: usize) void {
+    pub fn noteClose(self: *StreamPollerStats, reason: stream_connection.StreamCloseReason, request_count: u64) void {
         self.closed += 1;
         self.close_requests_total += request_count;
         switch (request_count) {
@@ -50,9 +50,14 @@ pub const StreamPollerStats = struct {
     }
 };
 
+pub fn ratioX100(total: u64, count: u64) u128 {
+    if (count == 0) return 0;
+    return @as(u128, total) * 100 / count;
+}
+
 pub fn logStreamPollerStats(scope: []const u8, protocol_label: []const u8, poller_id: usize, stats: *const StreamPollerStats) void {
     const closed = stats.closed;
-    const avg_reqs_per_closed_conn_x100 = if (closed == 0) @as(usize, 0) else (stats.close_requests_total * 100) / closed;
+    const avg_reqs_per_closed_conn_x100 = ratioX100(stats.close_requests_total, closed);
     logger.info(
         scope,
         "{s} poller 统计: poller={d} accepted={d} live_peak={d} closed={d} requests_total={d} queue_full={d} timeout={d} peer_eof={d} avg_req_per_conn={d}.{d:0>2} close_multi={d} close_one={d} close_zero={d}",

@@ -71,7 +71,6 @@ fn payloadReuse(comptime State: type) !void {
                 state.response = ti.ingress.doh.h2_response_state.ResponseState.init(200, Body.moveFrom(&body));
             } else {
                 state.resp_body = Body.moveFrom(&body);
-                state.resp_ready = true;
             }
             retained.* = request_capacity + framing.MAX_PAYLOAD_BYTES;
             expected_bytes += retained.*;

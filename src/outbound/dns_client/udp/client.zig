@@ -324,13 +324,17 @@ pub const UdpAsyncDriver = struct {
             }
             assoc.sendPayloadNoWait(req.dns_query) catch |err| switch (err) {
                 error.Interrupted => continue,
-                error.WouldBlock => break,
+                error.WouldBlock => {
+                    self.send_would_block_total += 1;
+                    break;
+                },
                 else => {
                     try self.failAll(err, allocator, out);
                     return;
                 },
             };
             self.requests.markSent(req);
+            self.sent_packets_total += 1;
             self.last_used_ns = now_ns;
         }
 
@@ -411,7 +415,6 @@ pub const UdpAsyncDriver = struct {
         // Bound receive work by admitted queries, including late datagrams for
         // canceled IDs (tombstoned so they cannot exhaust the live query budget).
         var remaining: usize = @max(self.requests.ids.count, 1);
-        var hit_would_block = false;
 
         if (self.connection.proxy_assoc) |*assoc| {
             const response_buf = recv_storage[0..packet.framing.MAX_PAYLOAD_BYTES];
@@ -419,33 +422,32 @@ pub const UdpAsyncDriver = struct {
                 try out.ensureUnusedCapacity(allocator, 1);
                 const n = assoc.recvPayloadNoWait(response_buf) catch |err| switch (err) {
                     error.Interrupted => continue,
-                    error.WouldBlock => {
-                        hit_would_block = true;
-                        break;
-                    },
+                    error.WouldBlock => return,
                     else => {
                         if (socks5.isDiscardableUdpError(err)) {
+                            self.recv_packets_total += 1;
+                            self.discarded_responses_total += 1;
                             remaining -= 1;
                             continue;
                         }
-                        try self.failAll(err, allocator, out);
-                        return;
+                        return self.failAll(err, allocator, out);
                     },
                 };
 
                 remaining -= 1;
+                self.recv_packets_total += 1;
                 self.last_used_ns = now_ns;
                 self.completeResponse(response_buf[0..n], allocator, out);
             }
-            if (!hit_would_block and self.requests.live_count != 0) {
-                self.has_pending_read = true;
-            }
+            self.has_pending_read = self.requests.live_count != 0;
             return;
         }
 
         var items: [UDP_RECV_BATCH]compat_net.RecvMsgBatchItem = undefined;
         while (remaining != 0) {
             const batch = items[0..@min(items.len, remaining)];
+            // A consumed datagram cannot be recovered if growing the completion list fails.
+            try out.ensureUnusedCapacity(allocator, @min(batch.len, self.requests.live_count));
             for (batch, 0..) |*item, i| {
                 const start = i * packet.framing.MAX_PAYLOAD_BYTES;
                 item.* = .{ .buffer = recv_storage[start .. start + packet.framing.MAX_PAYLOAD_BYTES] };
@@ -453,38 +455,29 @@ pub const UdpAsyncDriver = struct {
 
             const count = compat_net.recvmmsgBatch(sock, batch, 0) catch |err| switch (err) {
                 error.Interrupted => continue,
-                error.WouldBlock => {
-                    hit_would_block = true;
-                    break;
-                },
+                error.WouldBlock => return,
                 error.MessageTooLarge => {
+                    self.recv_packets_total += 1;
+                    self.discarded_responses_total += 1;
                     remaining -= 1;
                     continue;
                 },
-                else => {
-                    try self.failAll(err, allocator, out);
-                    return;
-                },
+                else => return self.failAll(err, allocator, out),
             };
-            if (count == 0) {
-                hit_would_block = true;
-                break;
-            }
+            if (count == 0) return;
             remaining -= count;
             self.recv_packets_total += count;
             self.last_used_ns = now_ns;
 
-            try out.ensureUnusedCapacity(allocator, count);
             for (items[0..count]) |item| {
-                if (item.truncated) continue;
+                if (item.truncated) {
+                    self.discarded_responses_total += 1;
+                    continue;
+                }
                 self.completeResponse(item.buffer[0..item.len], allocator, out);
             }
         }
-        if (!hit_would_block and self.requests.live_count != 0) {
-            self.has_pending_read = true;
-        }
-
-        return;
+        self.has_pending_read = self.requests.live_count != 0;
     }
 
     inline fn completeResponse(
@@ -493,11 +486,6 @@ pub const UdpAsyncDriver = struct {
         allocator: std.mem.Allocator,
         out: *std.ArrayList(async_driver.QueryResponse),
     ) void {
-        if (response.len < 2) {
-            self.discarded_responses_total += 1;
-            return;
-        }
-
         const internal_id = packet.transaction_id.read(response) catch {
             self.discarded_responses_total += 1;
             return;
@@ -506,6 +494,11 @@ pub const UdpAsyncDriver = struct {
             self.discarded_responses_total += 1;
             return;
         };
+        // Read readiness may precede the first send of a newly assigned ID.
+        if (!pending.sent) {
+            self.discarded_responses_total += 1;
+            return;
+        }
         var expectation = pending.expectation orelse {
             self.discarded_responses_total += 1;
             return;

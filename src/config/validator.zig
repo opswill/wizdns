@@ -27,8 +27,8 @@ pub fn validate(cfg: *const types.Config, allocator: std.mem.Allocator) !void {
     var listener_name_set = std.StringHashMap(void).init(allocator);
     defer listener_name_set.deinit();
 
-    var upstream_name_set = std.StringHashMap(void).init(allocator);
-    defer upstream_name_set.deinit();
+    var upstream_index = validator_upstreams.UpstreamIndex.init(allocator);
+    defer upstream_index.deinit();
 
     var rule_name_set = std.StringHashMap(void).init(allocator);
     defer rule_name_set.deinit();
@@ -43,8 +43,8 @@ pub fn validate(cfg: *const types.Config, allocator: std.mem.Allocator) !void {
     try validatePacketCacheRules(cfg);
     try validator_listener.validateListeners(cfg, allocator, &listener_name_set);
     try validator_resources.validateResources(cfg, &resource_format_map);
-    try validator_upstreams.validateUpstreams(cfg, allocator, &upstream_name_set);
-    try validateRules(cfg, &rule_name_set, &resource_format_map, &listener_name_set, &upstream_name_set, &continue_mark_set);
+    try validator_upstreams.validateUpstreams(cfg, &upstream_index);
+    try validateRules(cfg, &rule_name_set, &resource_format_map, &listener_name_set, &upstream_index, &continue_mark_set);
 }
 
 fn validatePacketCacheRules(cfg: *const types.Config) !void {
@@ -67,7 +67,7 @@ fn validateRules(
     rule_name_set: *std.StringHashMap(void),
     resource_format_map: *const std.StringHashMap(types.ResourceFormat),
     listener_name_set: *const std.StringHashMap(void),
-    upstream_name_set: *const std.StringHashMap(void),
+    upstream_index: *const validator_upstreams.UpstreamIndex,
     continue_mark_set: *std.StringHashMap(void),
 ) !void {
     for (cfg.rules, 0..) |rule, i| {
@@ -88,48 +88,31 @@ fn validateRules(
         }
         try rule_name_set.put(rule.name, {});
 
-        const has_request = rule.request != null;
-        const has_response = rule.response != null;
-        if (!has_request and !has_response) {
-            reportError(rule_path, "rule '{s}' 必须包含 request 或 response", .{rule.name});
-            return error.EmptyRule;
-        }
-        if (!has_request and has_response) {
+        if (rule.request == null) {
+            if (rule.response == null) {
+                reportError(rule_path, "rule '{s}' 必须包含 request 或 response", .{rule.name});
+                return error.EmptyRule;
+            }
             reportError(rule_path, "rule '{s}' 的 response 不能单独存在，必须与 request 成对出现", .{rule.name});
             return error.ResponseRequiresRequest;
         }
 
-        if (rule.request) |req_list| {
-            if (req_list.len == 0) {
-                var path_buf: [common.MAX_PATH_BUF]u8 = undefined;
-                reportError(common.formatPath(&path_buf, rule_path, "request", .{}), "request 必须包含至少一个规则步骤", .{});
-                return error.EmptyRulePhase;
-            }
-            for (req_list, 0..) |req, j| {
-                try validator_rules.validateRequestMatchResources(req.match, resource_format_map, listener_name_set, rule_path, rule.name, 0);
-
-                var pbuf2: [common.MAX_PATH_BUF]u8 = undefined;
-                var pbuf3: [common.MAX_PATH_BUF]u8 = undefined;
-                const base = common.formatPath(&pbuf2, rule_path, "request", .{});
-                const actions_path = common.formatIndexPath(&pbuf3, base, "[{d}].actions", .{j});
-                try validator_rules.validateActionList(req.actions, rule.name, actions_path, "request", j, true, upstream_name_set, resource_format_map, continue_mark_set);
-            }
-        }
-
-        if (rule.response) |resp_list| {
-            if (resp_list.len == 0) {
-                var path_buf: [common.MAX_PATH_BUF]u8 = undefined;
-                reportError(common.formatPath(&path_buf, rule_path, "response", .{}), "response 必须包含至少一个规则步骤", .{});
-                return error.EmptyRulePhase;
-            }
-            for (resp_list, 0..) |resp, j| {
-                try validator_rules.validateResponseMatchResources(resp.match, resource_format_map, rule_path, rule.name, j, 0);
-
-                var pbuf2: [common.MAX_PATH_BUF]u8 = undefined;
-                var pbuf3: [common.MAX_PATH_BUF]u8 = undefined;
-                const base = common.formatPath(&pbuf2, rule_path, "response", .{});
-                const actions_path = common.formatIndexPath(&pbuf3, base, "[{d}].actions", .{j});
-                try validator_rules.validateActionList(resp.actions, rule.name, actions_path, "response", j, false, upstream_name_set, resource_format_map, continue_mark_set);
+        inline for (.{ "request", "response" }) |phase| {
+            if (@field(rule, phase)) |steps| {
+                var buf: [common.MAX_PATH_BUF]u8 = undefined;
+                if (steps.len == 0) {
+                    reportError(common.formatPath(&buf, rule_path, phase, .{}), phase ++ " 必须包含至少一个规则步骤", .{});
+                    return error.EmptyRulePhase;
+                }
+                for (steps, 0..) |step, j| {
+                    if (comptime std.mem.eql(u8, phase, "request")) {
+                        try validator_rules.validateRequestMatchResources(step.match, resource_format_map, listener_name_set, rule_path, rule.name, 0);
+                    } else {
+                        try validator_rules.validateResponseMatchResources(step.match, resource_format_map, rule_path, rule.name, j, 0);
+                    }
+                    const path = common.formatPath(&buf, rule_path, phase ++ "[{d}].actions", .{j});
+                    try validator_rules.validateActionList(step.actions, rule.name, path, phase, j, upstream_index, resource_format_map, continue_mark_set);
+                }
             }
         }
     }

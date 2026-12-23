@@ -1,4 +1,4 @@
-// src/platform/compat/timekit_tzlib.zig - tz 数据解析与本地时间换算辅助
+// Time zone data parsing and civil time conversion.
 
 const std = @import("std");
 
@@ -34,7 +34,7 @@ pub const tzlib = struct {
                 const first_day = daysFromCivil(.{ .year = year, .month = .jan, .day = 1 });
                 return switch (self) {
                     .julian => |rule| (first_day + rule.day - 1 +
-                        @as(i64, if (isLeapYearI32(year) and rule.day >= 60) 1 else 0)) * s_per_day + rule.time + offset,
+                        @as(i64, if (isLeapYear(year) and rule.day >= 60) 1 else 0)) * s_per_day + rule.time + offset,
                     .julian_leap => |rule| (first_day + rule.day) * s_per_day + rule.time + offset,
                     .mwd => |rule| blk: {
                         const month_start = daysFromCivil(.{ .year = year, .month = rule.month, .day = 1 });
@@ -54,7 +54,7 @@ pub const tzlib = struct {
                         if (julian == 0) return error.InvalidPosix;
                         return .{ .julian = .{ .day = @intCast(julian) } };
                     },
-                    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' => {
+                    '0'...'9' => {
                         const julian = try parseNumber(str, 365);
                         return .{ .julian_leap = .{ .day = @intCast(julian) } };
                     },
@@ -291,38 +291,35 @@ pub const tzlib = struct {
             if (header.counts.charcnt == 0) return error.Malformed;
             if (header.counts.charcnt > 256 + 6) return error.Malformed;
 
-            var transitions = try allocator.alloc(Transition, header.counts.timecnt);
+            const transitions = try allocator.alloc(Transition, header.counts.timecnt);
             errdefer allocator.free(transitions);
-            var timetypes = try allocator.alloc(Timetype, header.counts.typecnt);
+            const timetypes = try allocator.alloc(Timetype, header.counts.typecnt);
             errdefer allocator.free(timetypes);
 
-            var i: usize = 0;
-            while (i < header.counts.timecnt) : (i += 1) {
-                transitions[i].ts = if (legacy) try reader.takeInt(i32, .big) else try reader.takeInt(i64, .big);
-                if (i > 0 and transitions[i].ts <= transitions[i - 1].ts) return error.Malformed;
+            for (transitions, 0..) |*transition, i| {
+                transition.ts = if (legacy) try reader.takeInt(i32, .big) else try reader.takeInt(i64, .big);
+                if (i > 0 and transition.ts <= transitions[i - 1].ts) return error.Malformed;
             }
 
-            i = 0;
-            while (i < header.counts.timecnt) : (i += 1) {
+            for (transitions) |*transition| {
                 const tt = try reader.takeByte();
                 if (tt >= timetypes.len) return error.Malformed;
-                transitions[i].timetype = &timetypes[tt];
+                transition.timetype = &timetypes[tt];
             }
 
-            i = 0;
-            while (i < header.counts.typecnt) : (i += 1) {
+            for (timetypes) |*tt| {
                 const offset = try reader.takeInt(i32, .big);
                 if (offset == std.math.minInt(i32)) return error.Malformed;
                 const dst = try reader.takeByte();
                 if (dst != 0 and dst != 1) return error.Malformed;
                 const idx = try reader.takeByte();
-                if (idx > header.counts.charcnt - 1) return error.Malformed;
-                timetypes[i] = .{
+                if (idx >= header.counts.charcnt) return error.Malformed;
+                tt.* = .{
                     .offset = offset,
                     .flags = dst,
                     .name_data = undefined,
                 };
-                timetypes[i].name_data[0] = idx;
+                tt.name_data[0] = idx;
             }
 
             var designators_data: [256 + 6]u8 = undefined;
@@ -337,10 +334,9 @@ pub const tzlib = struct {
                 tt.name_data[name.len] = 0;
             }
 
-            i = 0;
             var previous_leap_occurrence: ?i64 = null;
             var previous_leap_correction: ?i32 = null;
-            while (i < header.counts.leapcnt) : (i += 1) {
+            for (0..header.counts.leapcnt) |i| {
                 const occur: i64 = if (legacy) try reader.takeInt(i32, .big) else try reader.takeInt(i64, .big);
                 if (occur < 0) return error.Malformed;
                 if (previous_leap_occurrence) |prev| {
@@ -359,15 +355,13 @@ pub const tzlib = struct {
                 previous_leap_correction = corr;
             }
 
-            i = 0;
-            while (i < header.counts.isstdcnt) : (i += 1) {
+            for (0..header.counts.isstdcnt) |i| {
                 const stdtime = try reader.takeByte();
                 if (stdtime > 1) return error.Malformed;
                 if (stdtime == 1) timetypes[i].flags |= 0x02;
             }
 
-            i = 0;
-            while (i < header.counts.isutcnt) : (i += 1) {
+            for (0..header.counts.isutcnt) |i| {
                 const ut = try reader.takeByte();
                 if (ut > 1) return error.Malformed;
                 if (ut == 1) {
@@ -381,7 +375,8 @@ pub const tzlib = struct {
             var posix: ?Posix = null;
             if (!legacy) {
                 if ((try reader.takeByte()) != '\n') return error.Malformed;
-                const footer_mem = reader.takeDelimiterExclusive('\n') catch |err| switch (err) {
+                const footer_mem = reader.takeSentinel('\n') catch |err| switch (err) {
+                    error.EndOfStream => return error.Malformed,
                     error.StreamTooLong => return error.OverlargeFooter,
                     else => return err,
                 };
@@ -438,9 +433,11 @@ pub const tzlib = struct {
         dec,
 
         pub fn lastDay(self: Month, year: i32) u5 {
-            const m: u5 = @backingInt(self);
-            if (m == 2) return if (isLeapYearI32(year)) 29 else 28;
-            return 30 | (m ^ (m >> 3));
+            return switch (self) {
+                .feb => if (isLeapYear(year)) 29 else 28,
+                .apr, .jun, .sep, .nov => 30,
+                else => 31,
+            };
         }
     };
 
@@ -488,9 +485,8 @@ pub const tzlib = struct {
         };
     }
 
-    fn isLeapYearI32(year: i32) bool {
-        const d: i32 = if (@mod(year, 100) != 0) 4 else 16;
-        return (year & (d - 1)) == 0;
+    pub fn isLeapYear(year: i64) bool {
+        return @mod(year, 4) == 0 and (@mod(year, 100) != 0 or @mod(year, 400) == 0);
     }
 
     pub fn weekdayFromDays(days: Days) Weekday {
@@ -585,12 +581,11 @@ pub const tzlib = struct {
         return error.FileNotFound;
     }
 
-    fn isSafeZoneName(name: []const u8) bool {
+    pub fn isSafeZoneName(name: []const u8) bool {
         if (name.len == 0 or name[0] == '/' or name[name.len - 1] == '/') return false;
         var it = std.mem.splitScalar(u8, name, '/');
         while (it.next()) |seg| {
             if (seg.len == 0 or seg[0] == '.') return false;
-            if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
             for (seg) |ch| {
                 const ok = std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-' or ch == '+' or ch == '.';
                 if (!ok) return false;

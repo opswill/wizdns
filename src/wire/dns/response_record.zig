@@ -5,7 +5,6 @@ const std = @import("std");
 pub const Ipv4Address = [4]u8;
 pub const Ipv6Address = [16]u8;
 
-/// Zone file 资源记录类型（RFC 1035 及扩展）
 pub const ResponseRecordType = enum(u16) {
     A = 1,
     NS = 2,
@@ -40,41 +39,7 @@ pub const ResponseRecordType = enum(u16) {
     CAA = 257,
 
     pub fn fromUpperString(s: []const u8) ?ResponseRecordType {
-        const map = std.StaticStringMap(ResponseRecordType).initComptime(.{
-            .{ "A", .A },
-            .{ "AAAA", .AAAA },
-            .{ "CNAME", .CNAME },
-            .{ "MX", .MX },
-            .{ "TXT", .TXT },
-            .{ "NS", .NS },
-            .{ "SOA", .SOA },
-            .{ "PTR", .PTR },
-            .{ "HINFO", .HINFO },
-            .{ "RP", .RP },
-            .{ "LOC", .LOC },
-            .{ "SRV", .SRV },
-            .{ "NAPTR", .NAPTR },
-            .{ "CERT", .CERT },
-            .{ "DNAME", .DNAME },
-            .{ "APL", .APL },
-            .{ "DS", .DS },
-            .{ "SSHFP", .SSHFP },
-            .{ "IPSECKEY", .IPSECKEY },
-            .{ "RRSIG", .RRSIG },
-            .{ "NSEC", .NSEC },
-            .{ "DNSKEY", .DNSKEY },
-            .{ "TLSA", .TLSA },
-            .{ "SMIMEA", .SMIMEA },
-            .{ "CDS", .CDS },
-            .{ "CDNSKEY", .CDNSKEY },
-            .{ "OPENPGPKEY", .OPENPGPKEY },
-            .{ "CSYNC", .CSYNC },
-            .{ "HTTPS", .HTTPS },
-            .{ "SVCB", .SVCB },
-            .{ "CAA", .CAA },
-        });
-
-        return map.get(s);
+        return std.meta.stringToEnum(ResponseRecordType, s);
     }
 
     pub fn fromString(s: []const u8) ?ResponseRecordType {
@@ -92,7 +57,6 @@ pub const ResponseRecordType = enum(u16) {
     }
 };
 
-/// Zone file 记录数据（根据记录类型不同）
 pub const ResponseRecordData = union(ResponseRecordType) {
     A: Ipv4Address,
     NS: []const u8,
@@ -193,8 +157,7 @@ pub const ResponseRecordData = union(ResponseRecordType) {
         value: []const u8,
     },
 
-    /// 释放由 zone-file/resource 解析器拥有的 RDATA 字段。
-    /// 注意：配置 parser 中部分 reply RDATA 字符串借用 JSON arena，不应调用该 owned 释放函数。
+    /// Only free owned resource data. Configuration records may borrow strings.
     pub fn deinitOwned(self: ResponseRecordData, allocator: std.mem.Allocator) void {
         switch (self) {
             .CNAME, .NS, .TXT, .PTR, .DNAME, .LOC, .APL, .IPSECKEY, .RRSIG, .NSEC, .OPENPGPKEY, .CSYNC, .HTTPS, .SVCB, .CERT => |str| allocator.free(str),
@@ -234,14 +197,12 @@ pub const ResponseRecordData = union(ResponseRecordType) {
     }
 };
 
-/// Zone file 单条记录
 pub const ResponseRecord = struct {
     name: []const u8,
     rtype: ResponseRecordType,
     ttl: u32,
     rdata: ResponseRecordData,
 
-    /// 释放由 zone-file/resource 解析器拥有的记录字段。
     pub fn deinitOwned(self: ResponseRecord, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         self.rdata.deinitOwned(allocator);

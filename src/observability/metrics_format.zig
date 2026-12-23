@@ -17,15 +17,12 @@ pub fn formatPrometheus(snapshot: metrics.MetricsSnapshot, writer: anytype) !voi
     const zig_version = try std.mem.print(&zig_version_buf, "{d}.{d}.{d}", .{ snapshot.server.zig_version_major, snapshot.server.zig_version_minor, snapshot.server.zig_version_patch });
 
     try writePromHeader(writer, "wizdns_info", "Build information", "gauge");
-    try writer.writeAll("wizdns_info{version=\"");
-    try writePromLabelString(writer, snapshot.server.version);
-    try writer.writeAll("\",zig_version=\"");
-    try writePromLabelString(writer, zig_version);
-    try writer.writeAll("\",os=\"");
-    try writePromLabelString(writer, snapshot.server.os);
-    try writer.writeAll("\",arch=\"");
-    try writePromLabelString(writer, snapshot.server.arch);
-    try writer.writeAll("\"} 1\n");
+    try writePromMetric(writer, "wizdns_info", &.{
+        .{ .name = "version", .value = snapshot.server.version },
+        .{ .name = "zig_version", .value = zig_version },
+        .{ .name = "os", .value = snapshot.server.os },
+        .{ .name = "arch", .value = snapshot.server.arch },
+    }, "1", .{});
 
     try writePromHeader(writer, "wizdns_uptime_seconds", "Process uptime in seconds", "gauge");
     try writer.print("wizdns_uptime_seconds {d}\n", .{snapshot.server.uptime_seconds});
@@ -160,39 +157,18 @@ fn writeListenerMetrics(writer: anytype, listeners: []const metrics.ListenerSnap
         try writePromMetric(writer, "wizdns_listener_requests_total", &labels, "{d}", .{listener.requests});
     }
 
-    try writePromHeader(writer, "wizdns_listener_requests_by_family_total", "Requests per listener by address family", "counter");
-    for (listeners) |listener| {
-        for (listener.requests_by_family, 0..) |count, idx| {
-            const labels = [_]PromLabel{
-                .{ .name = "listener", .value = listener.name },
-                .{ .name = "protocol", .value = listener.protocol },
-                .{ .name = "family", .value = @as(metrics.AddressFamily, @fromBackingInt(@intCast(idx))).asString() },
-            };
-            try writePromMetric(writer, "wizdns_listener_requests_by_family_total", &labels, "{d}", .{count});
-        }
-    }
-
-    try writePromHeader(writer, "wizdns_listener_requests_by_qtype_total", "Requests per listener by query type", "counter");
-    for (listeners) |listener| {
-        for (listener.requests_by_qtype, 0..) |count, idx| {
-            const labels = [_]PromLabel{
-                .{ .name = "listener", .value = listener.name },
-                .{ .name = "protocol", .value = listener.protocol },
-                .{ .name = "qtype", .value = @as(metrics.QtypeBucket, @fromBackingInt(@intCast(idx))).asString() },
-            };
-            try writePromMetric(writer, "wizdns_listener_requests_by_qtype_total", &labels, "{d}", .{count});
-        }
-    }
-
-    try writePromHeader(writer, "wizdns_listener_responses_total", "Responses per listener by final rcode", "counter");
-    for (listeners) |listener| {
-        for (listener.responses_by_rcode, 0..) |count, idx| {
-            const labels = [_]PromLabel{
-                .{ .name = "listener", .value = listener.name },
-                .{ .name = "protocol", .value = listener.protocol },
-                .{ .name = "rcode", .value = @as(metrics.RcodeBucket, @fromBackingInt(@intCast(idx))).asString() },
-            };
-            try writePromMetric(writer, "wizdns_listener_responses_total", &labels, "{d}", .{count});
+    inline for (.{
+        .{ "wizdns_listener_requests_by_family_total", "Requests per listener by address family", "requests_by_family", "family", metrics.AddressFamily },
+        .{ "wizdns_listener_requests_by_qtype_total", "Requests per listener by query type", "requests_by_qtype", "qtype", metrics.QtypeBucket },
+        .{ "wizdns_listener_responses_total", "Responses per listener by final rcode", "responses_by_rcode", "rcode", metrics.RcodeBucket },
+    }) |spec| {
+        try writePromHeader(writer, spec[0], spec[1], "counter");
+        for (listeners) |listener| {
+            for (@field(listener, spec[2]), 0..) |count, idx| {
+                const bucket: spec[4] = @fromBackingInt(@intCast(idx));
+                const labels = listenerBaseLabels(listener) ++ [_]PromLabel{.{ .name = spec[3], .value = bucket.asString() }};
+                try writePromMetric(writer, spec[0], &labels, "{d}", .{count});
+            }
         }
     }
 
@@ -202,22 +178,17 @@ fn writeListenerMetrics(writer: anytype, listeners: []const metrics.ListenerSnap
         try writeDurationHistogram(writer, "wizdns_listener_request_duration_seconds", listener.request_duration, &labels);
     }
 
-    try writePromHeader(writer, "wizdns_listener_connections_active", "Active listener connections", "gauge");
-    for (listeners) |listener| {
-        const labels = listenerBaseLabels(listener);
-        try writePromMetric(writer, "wizdns_listener_connections_active", &labels, "{d}", .{listener.connections_active});
-    }
-
-    try writePromHeader(writer, "wizdns_listener_connections_total", "Total accepted listener connections", "counter");
-    for (listeners) |listener| {
-        const labels = listenerBaseLabels(listener);
-        try writePromMetric(writer, "wizdns_listener_connections_total", &labels, "{d}", .{listener.connections_total});
-    }
-
-    try writePromHeader(writer, "wizdns_listener_connections_peak", "Peak active listener connections", "gauge");
-    for (listeners) |listener| {
-        const labels = listenerBaseLabels(listener);
-        try writePromMetric(writer, "wizdns_listener_connections_peak", &labels, "{d}", .{listener.connections_peak});
+    inline for (.{
+        .{ "connections_active", "Active listener connections", "gauge" },
+        .{ "connections_total", "Total accepted listener connections", "counter" },
+        .{ "connections_peak", "Peak active listener connections", "gauge" },
+    }) |spec| {
+        const name = "wizdns_listener_" ++ spec[0];
+        try writePromHeader(writer, name, spec[1], spec[2]);
+        for (listeners) |listener| {
+            const labels = listenerBaseLabels(listener);
+            try writePromMetric(writer, name, &labels, "{d}", .{@field(listener, spec[0])});
+        }
     }
 
     try writePromHeader(writer, "wizdns_listener_connection_close_total", "Closed listener connections by reason", "counter");
@@ -232,14 +203,9 @@ fn writeListenerMetrics(writer: anytype, listeners: []const metrics.ListenerSnap
         }
     }
 
-    var any_runtime = false;
     for (listeners) |listener| {
-        if (listener.runtime != null) {
-            any_runtime = true;
-            break;
-        }
-    }
-    if (!any_runtime) return;
+        if (listener.runtime != null) break;
+    } else return;
 
     inline for (.{
         .{ "wizdns_listener_inflight_queries", "Inflight queries per listener", "gauge", "inflight_jobs" },
@@ -358,22 +324,17 @@ fn writeUpstreamMetrics(writer: anytype, upstreams: []const metrics.UpstreamSnap
         }
     }
 
-    try writePromHeader(writer, "wizdns_upstream_request_duration_seconds", "Upstream request duration", "histogram");
-    for (upstreams) |upstream| {
-        const label = [_]PromLabel{.{ .name = "upstream", .value = upstream.name }};
-        try writeDurationHistogram(writer, "wizdns_upstream_request_duration_seconds", upstream.request_duration, &label);
-    }
-
-    try writePromHeader(writer, "wizdns_upstream_lane_queue_wait_seconds", "Upstream lane queue wait duration", "histogram");
-    for (upstreams) |upstream| {
-        const label = [_]PromLabel{.{ .name = "upstream", .value = upstream.name }};
-        try writeDurationHistogram(writer, "wizdns_upstream_lane_queue_wait_seconds", upstream.lane_queue_wait, &label);
-    }
-
-    try writePromHeader(writer, "wizdns_upstream_lane_completion_latency_seconds", "Upstream lane completion latency", "histogram");
-    for (upstreams) |upstream| {
-        const label = [_]PromLabel{.{ .name = "upstream", .value = upstream.name }};
-        try writeDurationHistogram(writer, "wizdns_upstream_lane_completion_latency_seconds", upstream.lane_completion_latency, &label);
+    inline for (.{
+        .{ "request_duration", "Upstream request duration" },
+        .{ "lane_queue_wait", "Upstream lane queue wait duration" },
+        .{ "lane_completion_latency", "Upstream lane completion latency" },
+    }) |spec| {
+        const name = "wizdns_upstream_" ++ spec[0] ++ "_seconds";
+        try writePromHeader(writer, name, spec[1], "histogram");
+        for (upstreams) |upstream| {
+            const label = [_]PromLabel{.{ .name = "upstream", .value = upstream.name }};
+            try writeDurationHistogram(writer, name, @field(upstream, spec[0]), &label);
+        }
     }
 
     try writePromHeader(writer, "wizdns_upstream_latency_ewma_seconds", "Upstream EWMA latency in seconds", "gauge");
@@ -682,22 +643,19 @@ fn writeResourceMetrics(writer: anytype, resources: []const metrics.ResourceSnap
         }, "{d}", .{resource.updates_error});
     }
 
-    try writePromHeader(writer, "wizdns_resource_entries", "Entries in active resource snapshot", "gauge");
-    for (resources) |resource| {
-        try writePromMetric(writer, "wizdns_resource_entries", &.{
-            .{ .name = "resource_name", .value = resource.name },
-            .{ .name = "type", .value = resource.resource_type },
-            .{ .name = "format", .value = resource.format },
-        }, "{d}", .{resource.entries});
-    }
-
-    try writePromHeader(writer, "wizdns_resource_snapshot_bytes", "Active resource snapshot memory in bytes", "gauge");
-    for (resources) |resource| {
-        try writePromMetric(writer, "wizdns_resource_snapshot_bytes", &.{
-            .{ .name = "resource_name", .value = resource.name },
-            .{ .name = "type", .value = resource.resource_type },
-            .{ .name = "format", .value = resource.format },
-        }, "{d}", .{resource.snapshot_bytes});
+    inline for (.{
+        .{ "entries", "Entries in active resource snapshot" },
+        .{ "snapshot_bytes", "Active resource snapshot memory in bytes" },
+    }) |spec| {
+        const name = "wizdns_resource_" ++ spec[0];
+        try writePromHeader(writer, name, spec[1], "gauge");
+        for (resources) |resource| {
+            try writePromMetric(writer, name, &.{
+                .{ .name = "resource_name", .value = resource.name },
+                .{ .name = "type", .value = resource.resource_type },
+                .{ .name = "format", .value = resource.format },
+            }, "{d}", .{@field(resource, spec[0])});
+        }
     }
 
     try writePromHeader(writer, "wizdns_resource_snapshot_component_bytes", "Active resource snapshot memory breakdown by component", "gauge");
@@ -721,19 +679,16 @@ fn writeResourceMetrics(writer: anytype, resources: []const metrics.ResourceSnap
         }
     }
 
-    try writePromHeader(writer, "wizdns_resource_build_peak_bytes", "Peak memory during last resource build", "gauge");
-    for (resources) |resource| {
-        try writePromMetric(writer, "wizdns_resource_build_peak_bytes", &.{.{ .name = "resource_name", .value = resource.name }}, "{d}", .{resource.build_peak_bytes});
-    }
-
-    try writePromHeader(writer, "wizdns_resource_reload_overlap_bytes", "Memory held simultaneously by old and new snapshots during reload", "gauge");
-    for (resources) |resource| {
-        try writePromMetric(writer, "wizdns_resource_reload_overlap_bytes", &.{.{ .name = "resource_name", .value = resource.name }}, "{d}", .{resource.reload_overlap_bytes});
-    }
-
-    try writePromHeader(writer, "wizdns_resource_last_update_timestamp", "Unix timestamp of last successful resource update", "gauge");
-    for (resources) |resource| {
-        try writePromMetric(writer, "wizdns_resource_last_update_timestamp", &.{.{ .name = "resource_name", .value = resource.name }}, "{d}", .{resource.last_update_timestamp});
+    inline for (.{
+        .{ "build_peak_bytes", "Peak memory during last resource build" },
+        .{ "reload_overlap_bytes", "Memory held simultaneously by old and new snapshots during reload" },
+        .{ "last_update_timestamp", "Unix timestamp of last successful resource update" },
+    }) |spec| {
+        const name = "wizdns_resource_" ++ spec[0];
+        try writePromHeader(writer, name, spec[1], "gauge");
+        for (resources) |resource| {
+            try writePromMetric(writer, name, &.{.{ .name = "resource_name", .value = resource.name }}, "{d}", .{@field(resource, spec[0])});
+        }
     }
 }
 

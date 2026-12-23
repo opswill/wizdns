@@ -45,8 +45,6 @@ pub const Connection = struct {
             else
                 try socks5.beginUdpAssociate(allocator, proxy, address, config.timeout_ms);
             assoc.bindRetirement(config.socket_retirement);
-            errdefer assoc.deinit();
-            try compat_socket.setNonBlocking(assoc.udp_fd, true);
             configureSocketBuffers(assoc.udp_fd, scope, "socks5");
 
             self.socket_fd = assoc.udp_fd;
@@ -77,14 +75,10 @@ pub const Connection = struct {
         if (self.proxy_assoc) |*assoc| {
             assoc.deinit();
             self.proxy_assoc = null;
-            self.socket_fd = null;
-            self.connected = false;
-            return;
-        }
-        if (self.socket_fd) |fd| {
+        } else if (self.socket_fd) |fd| {
             retirement.close(self.socket_retirement, fd);
-            self.socket_fd = null;
         }
+        self.socket_fd = null;
         self.connected = false;
     }
 };

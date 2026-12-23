@@ -29,7 +29,6 @@ pub const StreamState = struct {
     body_heap: std.ArrayList(u8),
     body_on_heap: bool = false,
     responded: bool = false,
-    // request_id 只用于单个 HTTP/2 stream 的链路日志追踪。
     request_id: ?[8]u8 = null,
     response: ?ResponseState = null,
     allocator: std.mem.Allocator,

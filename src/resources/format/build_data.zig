@@ -1,8 +1,8 @@
-// resources/format/build_data.zig - parse or compile resource content
+// Builds owned resource snapshots from decoded source content.
 
 const std = @import("std");
 const formats = @import("mod.zig");
-const sing_box_assembly = @import("sing_box_assembly.zig");
+const matcher = @import("../query/matcher.zig");
 const types = @import("../types.zig");
 
 pub const Result = struct {
@@ -30,37 +30,57 @@ fn compileAddrList(allocator: std.mem.Allocator, content: []const u8) !Result {
     defer arena.deinit();
     const split_ranges = try formats.addr_list.parseToSplitAddrRangesWithAllocator(arena.allocator(), allocator, content);
     return .{
-        .data = sing_box_assembly.compileFromSplitAddrRanges(allocator, split_ranges),
+        .data = .{ .sing_box = .{
+            .allocator = allocator,
+            .addr_ranges_v4 = split_ranges.v4,
+            .addr_ranges_v6 = split_ranges.v6,
+        } },
         .compiled_to_srs = true,
     };
 }
 
+fn matcherSlice(comptime T: type, allocator: std.mem.Allocator, value: ?T) ![]T {
+    const item = value orelse return &.{};
+    return allocator.dupe(T, &.{item});
+}
+
 fn compileDomainList(allocator: std.mem.Allocator, content: []const u8) !Result {
     var parsed = try formats.domain_list.parseToMatcher(allocator, content);
-    // 编译失败时统一回收 parseToMatcher 返回的 matcher/regex 资源，避免 manager 维护细碎释放链。
     errdefer parsed.deinit(allocator);
     return .{
-        .data = try sing_box_assembly.assembleFromParts(allocator, parsed.matcher, null, parsed.regex_entries),
+        .data = .{ .sing_box = .{
+            .allocator = allocator,
+            .domain_matchers = try matcherSlice(matcher.DomainMatcher, allocator, parsed.matcher),
+            .regex_entries = parsed.regex_entries,
+        } },
         .compiled_to_srs = true,
     };
 }
 
 fn compileAdguard(allocator: std.mem.Allocator, content: []const u8) !Result {
     var parsed = try formats.adguard.parseToMatcher(allocator, content);
-    // AdGuard 编译分支同样统一由结果对象负责错误回滚，后续扩展字段时只需维护单点释放逻辑。
     errdefer parsed.deinit(allocator);
+
+    // Until all slices exist, parsed still owns the matchers and regex entries.
+    const normal = try matcherSlice(matcher.AdGuardMatcher, allocator, parsed.matcher);
+    errdefer allocator.free(normal);
+    const exclude = try matcherSlice(matcher.AdGuardMatcher, allocator, parsed.exclude_matcher);
+    errdefer allocator.free(exclude);
+    const important = try matcherSlice(matcher.AdGuardMatcher, allocator, parsed.important_matcher);
+    errdefer allocator.free(important);
+
     return .{
-        .data = try sing_box_assembly.assembleFromAdguardPolicy(
-            allocator,
-            parsed.matcher,
-            parsed.exclude_matcher,
-            parsed.important_matcher,
-            parsed.important_exclude_matcher,
-            parsed.regex_entries,
-            parsed.exclude_regex_entries,
-            parsed.important_regex_entries,
-            parsed.important_exclude_regex_entries,
-        ),
+        .data = .{ .sing_box = .{
+            .allocator = allocator,
+            .adguard_matchers = normal,
+            .adguard_exclude_matchers = exclude,
+            .adguard_important_matchers = important,
+            .adguard_important_exclude_matchers = try matcherSlice(matcher.AdGuardMatcher, allocator, parsed.important_exclude_matcher),
+            .regex_entries = parsed.regex_entries,
+            .adguard_exclude_regex_entries = parsed.exclude_regex_entries,
+            .adguard_important_regex_entries = parsed.important_regex_entries,
+            .adguard_important_exclude_regex_entries = parsed.important_exclude_regex_entries,
+        } },
         .compiled_to_srs = true,
     };
 }

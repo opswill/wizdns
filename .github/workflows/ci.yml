@@ -58,6 +58,8 @@ jobs:
       BUILD_TARGETS: ${{ matrix.targets }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ needs.prepare.outputs.zig_version }}
@@ -68,7 +70,6 @@ jobs:
       - uses: ./.github/actions/prepare-test-runner
         with:
           runner: ${{ matrix.runner }}
-          always-setup-tools: 'true'
       - name: Run all test suites
         run: |
           read -ra targets <<< "$BUILD_TARGETS"

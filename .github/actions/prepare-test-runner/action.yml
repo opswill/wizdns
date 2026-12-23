@@ -5,14 +5,11 @@ inputs:
     description: Runner label used in the dependency cache key
     required: true
   suite:
-    description: Test suite used to select tracing tools
+    description: Test suite used to select build and tracing tools
     default: test-all
   dependencies:
     description: Whether this suite needs native protocol libraries
     default: 'true'
-  always-setup-tools:
-    description: Check C tools even on a CI cache hit
-    default: 'false'
 runs:
   using: composite
   steps:
@@ -70,7 +67,7 @@ runs:
         path: ${{ steps.fingerprint.outputs.paths }}
         key: wizdns-ci-deps-v7-${{ inputs.runner }}-${{ runner.arch }}-${{ steps.fingerprint.outputs.hash }}
     - uses: ./.github/actions/setup-c-tools
-      if: inputs.always-setup-tools == 'true' || (inputs.dependencies == 'true' && steps.deps-cache.outputs.cache-hit != 'true') || (runner.os == 'Linux' && (inputs.suite == 'test-integration' || inputs.suite == 'test-all'))
+      if: inputs.suite == 'test-build-system' || inputs.suite == 'test-all' || (inputs.dependencies == 'true' && steps.deps-cache.outputs.cache-hit != 'true') || (runner.os == 'Linux' && inputs.suite == 'test-integration')
       with:
         nasm: ${{ runner.os == 'Windows' && inputs.dependencies == 'true' && steps.deps-cache.outputs.cache-hit != 'true' }}
         strace: ${{ runner.os == 'Linux' && (inputs.suite == 'test-integration' || inputs.suite == 'test-all') }}

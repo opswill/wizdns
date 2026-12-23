@@ -136,6 +136,8 @@ jobs:
       TEST_REPEAT: ${{ inputs.repeat }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ needs.prepare.outputs.zig_version }}

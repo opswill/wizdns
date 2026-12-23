@@ -17,9 +17,24 @@ runs:
       if: runner.os == 'Windows'
       shell: bash
       run: |
+        configure_repo() {
+          local repo=$1
+          git -C "$repo" config --local core.fileMode false
+          git -C "$repo" config --local core.autocrlf false
+          git -C "$repo" config --local core.symlinks false
+          # Re-materialize tracked symlinks (mode 120000) as Git symlink text stubs on Windows,
+          # since extracting a Linux tarball cannot preserve POSIX symlinks cleanly.
+          while IFS=$'\t' read -r -d '' meta path; do
+            if [[ "$meta" == 120000\ * ]]; then
+              rm -rf -- "$repo/$path"
+              git -C "$repo" checkout -- "$path"
+            fi
+          done < <(git -C "$repo" ls-files -s -z)
+        }
+
         for dir in deps/src/*; do
-          git -C "$dir" config --local core.fileMode false
-          git -C "$dir" config --local core.autocrlf false
-          git -C "$dir" submodule foreach --quiet --recursive \
-            'git config --local core.fileMode false && git config --local core.autocrlf false'
+          configure_repo "$dir"
+          while IFS= read -r -d '' sub; do
+            configure_repo "$sub"
+          done < <(git -C "$dir" submodule foreach --quiet --recursive 'printf "%s\0" "$toplevel/$sm_path"')
         done

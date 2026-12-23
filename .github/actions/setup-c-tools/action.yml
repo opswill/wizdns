@@ -1,5 +1,5 @@
 name: Set up C build tools
-description: Ensure CMake, Ninja, pkg-config, and optional NASM/strace are available
+description: Ensure CMake, Ninja, and optional NASM/strace are available
 inputs:
   nasm:
     description: Whether to install NASM for BoringSSL on x86/x86_64 Windows targets
@@ -19,7 +19,6 @@ runs:
         packages=()
         command -v cmake >/dev/null || packages+=(cmake)
         command -v ninja >/dev/null || packages+=(ninja-build)
-        command -v pkg-config >/dev/null || packages+=(pkg-config)
         if [[ "$NEED_NASM" == true ]] && ! command -v nasm >/dev/null; then
           packages+=(nasm)
         fi
@@ -34,7 +33,7 @@ runs:
       shell: bash
       run: |
         packages=()
-        for tool in cmake ninja pkg-config; do
+        for tool in cmake ninja; do
           command -v "$tool" >/dev/null || packages+=("$tool")
         done
         if ((${#packages[@]})); then brew install "${packages[@]}"; fi

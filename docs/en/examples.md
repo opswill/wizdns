@@ -2,7 +2,7 @@
 
 Complete configuration templates for common scenarios, ready to copy.
 
-Save a template as `config.json`, then start with `wizdns -c config.json`. Adjust paths and addresses for your environment when a template requires certificates, local resource files or a SOCKS5 proxy.
+Save a template as `config.json`, then start with `wizdns -c config.json`. Adjust paths for your environment when a template requires certificates or local resource files.
 
 The repository root `config.json` also provides a UDP listener with one upstream. See [Installation](/en/install.md) for Linux systemd service notes.
 

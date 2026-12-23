@@ -552,8 +552,7 @@ pub fn writeVersionNegotiation(out: []u8, client_scid: []const u8, client_dcid: 
 }
 
 pub fn makeServerSslCtxBase(allocator: std.mem.Allocator, tls_cfg: listener_tls.ListenerTlsInput) !*boringssl.SSL_CTX {
-    const method = boringssl.TLS_server_method();
-    const ctx = boringssl.SSL_CTX_new(method) orelse return error.SSLContextFailed;
+    const ctx = boringssl.SSL_CTX_new(boringssl.TLS_method()) orelse return error.SSLContextFailed;
     errdefer boringssl.SSL_CTX_free(ctx);
     _ = boringssl.SSL_CTX_set_session_cache_mode(ctx, boringssl.SSL_SESS_CACHE_OFF);
 

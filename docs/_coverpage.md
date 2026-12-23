@@ -1,4 +1,4 @@
-# WizDNS 
+# WizDNS
 
 **W**izDNS **I**s **Z**ig-powered **DNS**
 

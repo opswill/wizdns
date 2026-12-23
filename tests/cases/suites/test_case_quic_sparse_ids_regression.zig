@@ -75,7 +75,7 @@ fn run(http3: bool, workers: usize) !void {
         const count: usize = if (owner == 2) 4 else 6;
         for (0..count) |i| {
             const deadline = runtime.time.monotonicNs() + 5 * std.time.ns_per_s;
-            while (q.c.ngtcp2_conn_get_streams_bidi_left(peer.*.conn.?) < 2) try peer.*.drive(deadline);
+            while (q.c.ngtcp2_conn_get_streams_bidi_left2(peer.*.conn.?) < 2) try peer.*.drive(deadline);
             const gap = &streams[owner * 12 + i * 2];
             try std.testing.expectEqual(0, q.conn_open_bidi_stream(peer.*.conn.?, &gap.stream_id, gap));
             const stream = &streams[owner * 12 + i * 2 + 1];

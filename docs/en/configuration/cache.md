@@ -57,14 +57,14 @@ A hit restores the current request's transaction ID and Question case, and reduc
 |---|---:|---|
 | `max_entries` | Unlimited | Maximum entry count; set at least this or `max_size` |
 | `max_size` | Unlimited | Maximum cache entry memory in MB; this is not a process memory limit |
-| `max_entry_size` | packet: `4096`; response: `65535` | Maximum size of one DNS message, in bytes |
+| `max_entry_size` | packet: `4096`; response: `65535` | Maximum size of one DNS message, in bytes (range `12` to `65535`) |
 | `min_ttl` | `0` | Minimum effective TTL for positive responses; `0` disables extension. Negative responses are never extended |
 | `max_ttl` | `86400` | Maximum effective TTL; `0` means unlimited |
 | `negative_max_ttl` | `300` | RFC 2308 negative cache limit; lifetime is the minimum of SOA TTL, SOA.MINIMUM, this value and ordinary RR TTLs in the complete negative response |
 | `stale_ttl` | `null` | Window in seconds during which expired responses may still be served; `null` disables it |
 | `prefetch_threshold` | `null` | Refresh in the background when the remaining lifetime ratio falls below this value; range `0.0` to `1.0` |
 | `stale_reply_ttl` | `30` | TTL in seconds used when serving expired entries |
-| `refresh_timeout_ms` | `100` | Background refresh timeout in milliseconds for stale entries and prefetch |
+| `refresh_timeout_ms` | `100` | Background refresh timeout in milliseconds for stale entries and prefetch (`>= 1`) |
 
 TTL fields use seconds. Setting `min_ttl` above the upstream TTL extends positive caching and may delay DNS changes. Keep the default `0` if that behavior is unwanted.
 

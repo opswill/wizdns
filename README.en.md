@@ -41,9 +41,9 @@ A fast, cross-platform, multi-protocol DNS proxy built with Zig, featuring rule-
 |---|---|
 | **Multi-Protocol Listeners & Upstreams** | Receive and forward DNS queries over `UDP`, `TCP`, `DoT`, `DoH` (HTTP/1.1, HTTP/2, HTTP/3), and `DoQ`, with optional SOCKS5 proxy support for upstreams and remote resources. |
 | **Rules & Resources Engine** | Match on domain, client address, query type, EDNS, time range, or response content; forward, reject, reply, modify, or chain rules with marks. Built-in support for `hosts`, domain/IP lists, `sing-box` SRS, AdGuard rules, and RFC 1035 zone files. |
-| **Multi-Strategy Upstream Groups** | Combine servers with `failover`, `race`, or weighted `load_balance`, with automatic failure detection and recovery. |
+| **Multi-Strategy Upstream Groups** | Combine servers with `failover`, `race`, `round_robin`, `random`, `qname_hash`, `least_inflight`, or `adaptive_score`, with automatic failure detection and recovery. |
 | **Two-Layer DNS Caching** | Pre-rule `packet` cache and post-routing `response` cache, with serve-stale and background refresh. |
-| **Observability & Tooling** | Structured logging with rotation, Prometheus `/metrics`, `/healthz` and `/readyz` probes, and a bilingual [config.schema.json](config.schema.json) for editor validation. |
+| **Observability & Tooling** | Structured logging with rotation, Prometheus `/metrics`, JSON `/stats`, and `/health` probes, plus a bilingual [config.schema.json](config.schema.json) for editor validation. |
 
 ---
 
@@ -51,7 +51,7 @@ A fast, cross-platform, multi-protocol DNS proxy built with Zig, featuring rule-
 
 ### 1. Download a Release
 
-Download the archive for your OS and CPU architecture from [GitHub Releases](https://github.com/opswill/wizdns/releases) and extract it (Linux, macOS, and Windows are supported).
+Download the archive for your OS and CPU architecture from [GitHub Releases](https://github.com/opswill/wizdns/releases) and extract it (Linux, macOS, FreeBSD, and Windows are supported).
 
 ### 2. Create a Configuration File
 
@@ -133,7 +133,7 @@ The container runs `wizdns -c /etc/wizdns/config.json` by default. Mount additio
 ### Prerequisites
 
 - **Zig**: [0.17.1+](https://ziglang.org/download/)
-- **C dependency build tools** (for BoringSSL, nghttp2, ngtcp2, nghttp3): Git, CMake, Ninja (Windows x86_64 also requires NASM; macOS requires Xcode Command Line Tools)
+- **C dependency build tools** (for BoringSSL, PCRE2, nghttp2, ngtcp2, nghttp3): Git, CMake, Ninja (Windows x86/x86_64 also requires NASM; macOS requires Xcode Command Line Tools)
 
 ### Build and Test
 
@@ -167,7 +167,7 @@ zig build format -Dfmt-check=true          # Check source formatting
 zig build clean                            # Remove zig-out/ and .zig-cache/
 ```
 
-See [Build and Test](docs/en/development/build.md) for full cross-compilation options, macOS SDK management, and test suites.
+See [Build & Packaging](docs/en/development/build.md) for cross-compilation options and macOS SDK management, and [Testing](docs/en/development/testing.md) for test suites.
 
 </details>
 

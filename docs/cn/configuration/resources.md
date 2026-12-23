@@ -14,7 +14,6 @@
 - `domain_list`：域名列表（每行一个，支持正则行）。
 - `addr_list`：IP/CIDR 列表（IPv4、IPv6、CIDR）。
 - `sing_box`：sing-box SRS 二进制规则集，保留嵌套 AND/OR 和取反语义；显式空 IP 集合不会退化为无条件规则。变长整数超出 64 位或 10 字节、紧凑索引树结构不完整、声明规则之后仍有解压内容或 zlib Adler-32 校验失败时拒绝加载。
-
 - `adguard`：AdGuard DNS 规则格式。
 - `zone_file`：Zone 文件；`$ORIGIN` 和 `$TTL` 各接受一个参数，多余参数会导致加载失败。TXT 保留引号内空白，支持反斜杠转义和三位十进制字节转义，多段文本按顺序拼接。
 

@@ -103,10 +103,10 @@
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `aa` | `boolean \| null` | Authoritative Answer |
-| `ra` | `boolean \| null` | Recursion Available |
-| `ad` | `boolean \| null` | Authenticated Data |
-| `cd` | `boolean \| null` | Checking Disabled |
+| `aa` | `boolean` | Authoritative Answer |
+| `ra` | `boolean` | Recursion Available |
+| `ad` | `boolean` | Authenticated Data |
+| `cd` | `boolean` | Checking Disabled |
 
 `reply` 约束：
 
@@ -207,8 +207,8 @@
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `set` | `object \| null` | 赋值类修改（如设置 ECS、改写 RDATA） |
-| `remove` | `string[] \| null` | 删除类修改（当前仅支持 `"edns.ecs"`） |
+| `set` | `object` | 赋值类修改（如设置 ECS、改写 RDATA） |
+| `remove` | `string[]` | 删除类修改（当前仅支持 `"edns.ecs"`） |
 
 `modify.set.edns`：
 
@@ -221,7 +221,7 @@
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `addr` | `string[]` | 仅用于响应阶段；可分别提供一个 IPv4 和一个 IPv6 地址，同族最多一个 |
-| `ttl` | `integer \| null` | 覆盖被修改记录的 TTL |
+| `ttl` | `integer` | 覆盖被修改记录的 TTL |
 
 `modify.remove`：
 
@@ -261,7 +261,7 @@
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `mark` | `string \| null` | 设置标记，后续规则可通过 `request.match.mark` 匹配 |
+| `mark` | `string` | 设置标记，后续规则可通过 `request.match.mark` 匹配 |
 
 `continue` 行为说明：
 
@@ -269,7 +269,7 @@
 - 当前规则内已执行的所有非终止动作（如 `modify`）的结果**不会**带到后续规则（全部被丢弃）。
 - `mark` 是累积的：每次 `continue(mark)` 都会将 mark 加入 marks 集合（去重），后续 `match.mark` 检查的是"集合中是否包含该值"。
 - 响应阶段 `continue` 会丢弃当前上游响应及本规则内的所有修改结果，回到请求阶段从下一条规则重新开始。
-- `continue` 是非终止动作，但因为其语义是"跳出当前规则"，所以通常作为 `actions` 的最后一个元素。
+- `continue` 是非终止动作，但因为其语义是"跳出当前规则"，必须作为 `actions` 的最后一个元素。
 
 ---
 

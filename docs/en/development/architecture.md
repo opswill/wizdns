@@ -1,10 +1,10 @@
 # Architecture & Development Guidelines
 
-This page distills WizDNS's architectural contracts (`AGENTS.md`), covering source layering, dependency boundaries, coding conventions, core subsystem principles, and extension points.
+This page describes WizDNS's source layering, dependency boundaries, coding conventions, core subsystem principles, and extension points.
 
 ## 1. Source Layering and Directory Responsibilities
 
-WizDNS is written in Zig (minimum version in `build.zig.zon`, currently `0.17.1`) for Linux, macOS, and Windows. `src/` is organized by responsibility into 14 directories:
+WizDNS is written in Zig (minimum version in `build.zig.zon`, currently `0.17.1`) for Linux, macOS, FreeBSD, and Windows. `src/` is organized by responsibility into 14 directories:
 
 | Directory (`src/`) | Responsibility & Boundary |
 | --- | --- |
@@ -48,17 +48,26 @@ flowchart LR
   query --> observability
   upstream --> outbound
   upstream --> runtime
+  upstream --> observability
   outbound --> wire
   outbound --> transport
   outbound --> runtime
+  outbound --> platform
+  outbound --> observability
+  resources --> transport
+  resources --> platform
+  resources --> runtime
+  resources --> observability
   transport --> platform
   runtime --> platform
 ```
 
 - **Forbidden reverse dependencies**:
-  - `platform` / `runtime` / `wire` must not depend on `ingress` / `query` / `rules` / `resources` / `upstream` / `outbound` (`platform` also must not depend on `app`).
+  - All non-`app` modules must not depend on `app`; `platform` must not depend on any upper layer.
+  - `wire` must not depend on `ingress` / `query` / `rules` / `resources` / `upstream` / `outbound` / `cache` / `config` / `observability`; `runtime` must not depend on `ingress` / `query` / `rules` / `resources` / `upstream` / `outbound`.
+  - `config` must not depend on `ingress` / `query` / `rules` / `resources` / `upstream` / `outbound` / `cache` / `observability` / `transport`; `transport` must not depend on `ingress` / `query` / `rules` / `resources` / `upstream` / `outbound` / `cache` / `config`; `observability` must not depend on `ingress` / `query` / `rules` / `resources` / `upstream` / `outbound` / `transport`.
   - `outbound` must not depend on `ingress` / `query`; `upstream` must not depend on `ingress`.
-  - `rules` must not depend on `ingress` / `upstream` / `outbound`; `resources` must not depend on `ingress` / `query` / `upstream`.
+  - `rules` must not depend on `ingress` / `upstream` / `outbound`; `resources` must not depend on `ingress` / `query` / `upstream` / `cache` / `config` / `rules` / `outbound`.
 - **Cross-platform isolation**: Only `src/platform/**` may call `std.posix`, `std.os`, `std.c`, platform syscalls, or Win32 APIs directly. Upper layers must extend and use `src/platform/compat/`.
 
 ## 3. Coding, Naming, and File Conventions

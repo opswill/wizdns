@@ -116,10 +116,10 @@
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `mark` | `boolean \| null` | 是否存在任意 continue 标记 |
-| `ecs` | `boolean \| null` | ECS（EDNS Client Subnet）选项是否存在 |
-| `cookie` | `boolean \| null` | DNS Cookie 选项是否存在 |
-| `padding` | `boolean \| null` | EDNS Padding 选项是否存在 |
+| `mark` | `boolean` | 是否存在任意 continue 标记 |
+| `ecs` | `boolean` | ECS（EDNS Client Subnet）选项是否存在 |
+| `cookie` | `boolean` | DNS Cookie 选项是否存在 |
+| `padding` | `boolean` | EDNS Padding 选项是否存在 |
 
 <!-- tabs:end -->
 
@@ -246,10 +246,10 @@
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `answer` | `boolean \| null` | Answer section 是否存在（记录数 > 0） |
-| `authority` | `boolean \| null` | Authority section 是否存在（记录数 > 0） |
-| `additional` | `boolean \| null` | Additional section 是否存在（记录数 > 0） |
-| `edns` | `boolean \| object \| null` | EDNS 是否存在，或匹配 `ecs/cookie/padding` 子字段存在性 |
+| `answer` | `boolean` | Answer section 是否存在（记录数 > 0） |
+| `authority` | `boolean` | Authority section 是否存在（记录数 > 0） |
+| `additional` | `boolean` | Additional section 是否存在（记录数 > 0） |
+| `edns` | `boolean \| object` | EDNS 是否存在，或匹配 `ecs/cookie/padding` 子字段存在性 |
 
 ---
 

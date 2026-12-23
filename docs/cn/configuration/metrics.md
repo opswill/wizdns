@@ -92,7 +92,7 @@ curl http://127.0.0.1:9153/stats
 
 ---
 
-上游 `lane_queue_wait` 从成功入队计至 owner 开始提交 driver；尚未开始驱动便取消的请求不产生该样本。`lane_completion_latency` 从 driver 提交计至协议完成，不包含 listener 消费队列。详细计数和直方图在 owner 每轮结束及停机时批量发布；预算、熔断与选路状态即时更新。EWMA 保留亚毫秒精度，输出单位仍为毫秒。本地准入拒绝计入预算/压力统计，不计为远端失败。
+上游 `lane_queue_wait` 从成功入队计至 owner 开始提交 driver；尚未开始驱动便取消的请求不产生该样本。`lane_completion_latency` 从 driver 提交计至协议完成，不包含 listener 消费队列。详细计数和直方图在 owner 每轮结束及停机时批量发布；预算、熔断与选路状态即时更新。EWMA 保留亚毫秒精度，`/stats` 中以毫秒输出（`latency_ewma_ms`），`/metrics` 中以秒输出（`wizdns_upstream_latency_ewma_seconds`）。本地准入拒绝计入预算/压力统计，不计为远端失败。
 
 固定池只导出实际 driver 容量，不提供扩容建议或空闲 runtime 销毁计数。
 

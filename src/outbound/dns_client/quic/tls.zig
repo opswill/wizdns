@@ -12,8 +12,7 @@ pub fn initClientSslCtx(
     tls_config_opt: ?tls_context.TLSConfig,
     default_alpn_wire: []const u8,
 ) !*boringssl.SSL_CTX {
-    const method = boringssl.TLS_client_method();
-    const ssl_ctx = boringssl.SSL_CTX_new(method) orelse return error.SSLContextFailed;
+    const ssl_ctx = boringssl.SSL_CTX_new(boringssl.TLS_method()) orelse return error.SSLContextFailed;
     errdefer boringssl.SSL_CTX_free(ssl_ctx);
 
     const cfg_result = ngtcp2.c.ngtcp2_crypto_boringssl_configure_client_context(@ptrCast(ssl_ctx));

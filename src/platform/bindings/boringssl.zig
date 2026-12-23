@@ -33,10 +33,7 @@ pub const SSL_METHOD = opaque {};
 pub const SSL_new_session_cb = ?*const fn (ssl: ?*SSL, session: ?*SSL_SESSION) callconv(.c) c_int;
 
 // SSL context and method functions
-pub extern "c" fn OPENSSL_init_ssl(opts: u64, settings: ?*anyopaque) c_int;
-
-pub extern "c" fn TLS_client_method() ?*const SSL_METHOD;
-pub extern "c" fn TLS_server_method() ?*const SSL_METHOD;
+pub extern "c" fn TLS_method() ?*const SSL_METHOD;
 
 pub extern "c" fn SSL_CTX_new(method: ?*const SSL_METHOD) ?*SSL_CTX;
 pub extern "c" fn SSL_CTX_free(ctx: ?*SSL_CTX) void;
@@ -50,7 +47,6 @@ pub extern "c" fn X509_STORE_load_locations(store: *X509_STORE, ca_file: ?[*:0]c
 pub extern "c" fn X509_STORE_set_default_paths(store: *X509_STORE) c_int;
 pub extern "c" fn SSL_CTX_use_certificate_chain_file(ctx: ?*SSL_CTX, file: [*:0]const u8) c_int;
 pub extern "c" fn SSL_CTX_use_PrivateKey_file(ctx: ?*SSL_CTX, file: [*:0]const u8, type_: c_int) c_int;
-pub extern "c" fn SSL_CTX_check_private_key(ctx: ?*SSL_CTX) c_int;
 pub extern "c" fn SSL_CTX_set_min_proto_version(ctx: ?*SSL_CTX, version: u16) c_int;
 pub extern "c" fn SSL_CTX_set_max_proto_version(ctx: ?*SSL_CTX, version: u16) c_int;
 pub extern "c" fn SSL_CTX_set_options(ctx: ?*SSL_CTX, options: u32) u32;
@@ -80,7 +76,6 @@ pub extern "c" fn SSL_new(ctx: ?*SSL_CTX) ?*SSL;
 pub extern "c" fn SSL_set_shed_handshake_config(ssl: *SSL, enable: c_int) void;
 pub extern "c" fn SSL_free(ssl: ?*SSL) void;
 pub extern "c" fn SSL_get_SSL_CTX(ssl: ?*const SSL) ?*SSL_CTX;
-pub extern "c" fn SSL_get1_session(ssl: ?*SSL) ?*SSL_SESSION;
 pub extern "c" fn SSL_set_session(ssl: ?*SSL, session: ?*SSL_SESSION) c_int;
 pub extern "c" fn SSL_session_reused(ssl: ?*const SSL) c_int;
 pub extern "c" fn SSL_SESSION_up_ref(session: ?*SSL_SESSION) c_int;

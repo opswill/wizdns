@@ -72,7 +72,9 @@
         "max_ttl": 86400,
         "negative_max_ttl": 600,
         "stale_ttl": 300,
-        "prefetch_threshold": 0.1
+        "prefetch_threshold": 0.1,
+        "stale_reply_ttl": 30,
+        "refresh_timeout_ms": 100
       },
       "response": {
         "max_entries": 40960,
@@ -82,7 +84,9 @@
         "max_ttl": 86400,
         "negative_max_ttl": 600,
         "stale_ttl": 300,
-        "prefetch_threshold": 0.1
+        "prefetch_threshold": 0.1,
+        "stale_reply_ttl": 30,
+        "refresh_timeout_ms": 100
       }
     }
   }

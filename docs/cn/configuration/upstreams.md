@@ -150,7 +150,7 @@ DoH 只接受 HTTP `200` 的有效 DNS 响应。连接、超时和响应错误�
 
 上游 runtime 在服务启动阶段准备，初始化失败会中止启动并回滚。固定的 driver/owner 池保留到停机；空闲连接仍可按协议超时关闭，后续查询由原 owner 重建连接。本地预算拒绝不会增加远端失败惩罚或触发熔断。
 
-DoQ/H3 的 ngtcp2 原生分配由同一 server 的全部 driver 和 DoH auto 候选共享字节额度：20 MiB 加每个稳定协议对象槽 128 KiB（生产槽数为 2U）。它不预分配、不扩大查询 U；控制包或尚未结束的协议借用可在 U 未满时耗尽额度，按本地资源失败结束查询或连接，不惩罚远端健康、不自动重投。`wizdns_upstream_quic_native_*` 观测该额度；TLS、H3 和响应 backing 单独持有。
+DoQ/H3 的 `ngtcp2` / `nghttp3` 原生分配由同一 server 的全部 driver 和 DoH auto 候选共享字节额度：20 MiB 加每个稳定协议对象槽 128 KiB（生产槽数为 2U）。它不预分配、不扩大查询 U；控制包或尚未结束的协议借用可在 U 未满时耗尽额度，按本地资源失败结束查询或连接，不惩罚远端健康、不自动重投。`wizdns_upstream_quic_native_*` 观测该额度；TLS 和响应 backing 单独持有。
 
 **协议差异**
 

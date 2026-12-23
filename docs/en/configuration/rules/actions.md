@@ -103,10 +103,10 @@ Build a DNS response directly, without querying upstream:
 
 | Field | Type | Description |
 |---|---|---|
-| `aa` | `boolean \| null` | Authoritative Answer |
-| `ra` | `boolean \| null` | Recursion Available |
-| `ad` | `boolean \| null` | Authenticated Data |
-| `cd` | `boolean \| null` | Checking Disabled |
+| `aa` | `boolean` | Authoritative Answer |
+| `ra` | `boolean` | Recursion Available |
+| `ad` | `boolean` | Authenticated Data |
+| `cd` | `boolean` | Checking Disabled |
 
 `reply` constraints:
 
@@ -207,8 +207,8 @@ Response-phase modification can rewrite A/AAAA RDATA by address family:
 
 | Field | Type | Description |
 |---|---|---|
-| `set` | `object \| null` | Assign values, such as ECS or RDATA |
-| `remove` | `string[] \| null` | Remove values; currently only `"edns.ecs"` |
+| `set` | `object` | Assign values, such as ECS or RDATA |
+| `remove` | `string[]` | Remove values; currently only `"edns.ecs"` |
 
 `modify.set.edns`:
 
@@ -221,7 +221,7 @@ Response-phase modification can rewrite A/AAAA RDATA by address family:
 | Field | Type | Description |
 |---|---|---|
 | `addr` | `string[]` | Response phase only; at most one IPv4 and one IPv6 address |
-| `ttl` | `integer \| null` | Override the modified records' TTL |
+| `ttl` | `integer` | Override the modified records' TTL |
 
 `modify.remove`:
 
@@ -261,7 +261,7 @@ Leave the current rule and resume evaluation at the next rule:
 
 | Field | Type | Description |
 |---|---|---|
-| `mark` | `string \| null` | Add a mark for later `request.match.mark` matching |
+| `mark` | `string` | Add a mark for later `request.match.mark` matching |
 
 `continue` behavior:
 
@@ -269,7 +269,7 @@ Leave the current rule and resume evaluation at the next rule:
 - Results of all nonterminal actions already executed in this rule, such as `modify`, are **discarded** and do not reach later rules.
 - Marks accumulate: each `continue(mark)` adds a value to a deduplicated set. Later `match.mark` checks set membership.
 - Response-phase `continue` discards the current upstream response and all modifications in this rule, then resumes the request phase at the next rule.
-- `continue` is nonterminal, but because it leaves the current rule, it is placed at the end of `actions`.
+- `continue` is nonterminal, and because it leaves the current rule, it must be the last element in `actions`.
 
 ---
 

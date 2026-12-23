@@ -1,6 +1,6 @@
 # WizDNS
 
-WizDNS 是多协议 DNS 代理，可用于本机或局域网 DNS 转发、按规则分流、拦截和自定义回复。支持 Linux、macOS 与 Windows。
+WizDNS 是多协议 DNS 代理，可用于本机或局域网 DNS 转发、按规则分流、拦截和自定义回复。支持 Linux、macOS、FreeBSD 与 Windows。
 
 - **接入与转发**：UDP、TCP、DoT、DoH、DoH3、DoQ。
 - **规则与资源**：请求/响应匹配、本地或远程资源、域名和地址列表。

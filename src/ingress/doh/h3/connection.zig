@@ -93,7 +93,7 @@ pub fn Handler(comptime Ctx: type) type {
             if (h3_rv != 0) return platform.bindings.protocol_error.fromCode(.http3, h3_rv, error.Nghttp3ConnectionFailed);
             errdefer nghttp3.conn_del(h3_conn_ptr.?);
 
-            const local_transport = ngtcp2.c.ngtcp2_conn_get_local_transport_params(bootstrap.conn);
+            const local_transport = ngtcp2.c.ngtcp2_conn_get_local_transport_params2(bootstrap.conn);
             nghttp3.conn_set_max_client_streams_bidi(h3_conn_ptr.?, local_transport.*.initial_max_streams_bidi);
 
             self.* = .{

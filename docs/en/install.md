@@ -58,7 +58,7 @@ This maps only UDP 53. The container configuration should listen on `0.0.0.0:53`
 
 ## Install from source
 
-Prepare Zig 0.17.1, Git, CMake and Ninja. Windows x86_64 dependencies also require NASM; native macOS requires Xcode Command Line Tools. Run in the repository root:
+Prepare Zig 0.17.1, Git, CMake and Ninja. Windows x86/x86_64 dependencies also require NASM; native macOS requires Xcode Command Line Tools. Run in the repository root:
 
 ```sh
 zig build deps-fetch
@@ -74,7 +74,7 @@ The default optimization mode is Debug and the default target is the host. `-Dcp
 
 To reproduce dependencies from an existing lock file, use `zig build deps-fetch -Ddeps-lock=/path/to/resolved`. A Release's `DEPENDENCIES` file can also serve as the lock. Match the toolchain, SDK and target settings too.
 
-See [Build and test](/en/development/build.md) for options, native testing, cross-compilation and SDK usage. See [Configuration reference](/en/configuration/overview.md) for listeners, upstreams and rules.
+See [Build & Packaging](/en/development/build.md) for options, cross-compilation and SDK usage, and [Testing](/en/development/testing.md) for test suites. See [Configuration reference](/en/configuration/overview.md) for listeners, upstreams and rules.
 
 ## Updates and troubleshooting
 

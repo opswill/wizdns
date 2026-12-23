@@ -1,6 +1,6 @@
 # WizDNS
 
-WizDNS is a multi-protocol DNS proxy for local or LAN forwarding, rule-based routing, blocking and custom answers. It supports Linux, macOS and Windows.
+WizDNS is a multi-protocol DNS proxy for local or LAN forwarding, rule-based routing, blocking and custom answers. It supports Linux, macOS, FreeBSD and Windows.
 
 - **Inbound and outbound protocols**: UDP, TCP, DoT, DoH, DoH3 and DoQ.
 - **Rules and resources**: Request/response matching, local or remote resources, domain and address lists.

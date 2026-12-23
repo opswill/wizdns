@@ -106,7 +106,7 @@ pub fn PacketIngress(
         }
 
         fn logTlsFailureIfPresent(conn: *Connection, peer_storage: compat_socket.sockaddr_storage, peer_len: compat_socket.socklen_t) void {
-            const tls_err = ngtcp2.c.ngtcp2_conn_get_tls_error(conn.conn);
+            const tls_err = ngtcp2.c.ngtcp2_conn_get_tls_error2(conn.conn);
             const tls_alert = ngtcp2.c.ngtcp2_conn_get_tls_alert2(conn.conn);
             if (tls_err == 0 and tls_alert == 0) return;
 

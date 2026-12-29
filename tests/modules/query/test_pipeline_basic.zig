@@ -1499,7 +1499,22 @@ test "query.operation: unchanged original request shares pending storage without
     defer server.deinit();
     var dispatcher = try makeDispatcher(allocator, &server);
     defer dispatcher.refresh_queue.deinit();
-    var engine = try rules_mod.RuleEngine.init(&.{}, null, allocator);
+    var upstream_map = std.StringHashMap(upstreams.Upstream).init(allocator);
+    defer upstream_map.deinit();
+    try upstream_map.put("rollback", .{ .server = &server });
+    dispatcher.upstream_map = &upstream_map;
+    const rules = [_]config_types.Rule{.{
+        .name = "with_response",
+        .request = &.{.{
+            .match = .{ .listener = &.{"udp"} },
+            .actions = &.{.{ .forward = .{ .upstream = "rollback" } }},
+        }},
+        .response = &.{.{
+            .match = .{ .rcode = &.{"NOERROR"} },
+            .actions = &.{.{ .accept = {} }},
+        }},
+    }};
+    var engine = try rules_mod.RuleEngine.init(&rules, null, allocator);
     defer engine.deinit();
     dispatcher.rules_engine = &engine;
     const query = try buildDnsQuery(allocator, 0x4602, "rollback.operation.test", 1);

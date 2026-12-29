@@ -37,14 +37,14 @@ const RegexScratch = struct {
 };
 
 pub fn match(data: *const types.ResourceData, query_domain: []const u8) !bool {
-    const srs_data = switch (data.*) {
-        .sing_box => |s| s,
-        else => return false,
-    };
-
+    if (data.* != .sing_box) return false;
     var domain_lower_buf: [dns_name.MAX_TEXT_BYTES]u8 = undefined;
-    const query_lower = try dns_name.normalizeLowerWithoutTrailingDotInto(query_domain, &domain_lower_buf);
+    const lower = try dns_name.normalizeLowerWithoutTrailingDotInto(query_domain, &domain_lower_buf);
+    return matchNormalized(data, lower);
+}
 
+pub fn matchNormalized(data: *const types.ResourceData, query_lower: []const u8) !bool {
+    const srs_data = &data.sing_box;
     var regex_scratch = RegexScratch{};
     defer regex_scratch.deinit();
 
@@ -256,23 +256,5 @@ fn matchAddrInSplitRanges(
     query_addr: dns_resolve.Address,
 ) bool {
     const ip = query_addr.getIpBytes() catch return false;
-    if (ip == .ip4) {
-        const query = std.mem.readInt(u32, &ip.ip4, .big);
-        var low: usize = 0;
-        var high = ranges_v4.len;
-        while (low < high) {
-            const mid = low + (high - low) / 2;
-            if (ranges_v4[mid].from <= query) low = mid + 1 else high = mid;
-        }
-        return low != 0 and query <= ranges_v4[low - 1].to;
-    }
-
-    const query_slice = &ip.ip6;
-    var low: usize = 0;
-    var high = ranges_v6.len;
-    while (low < high) {
-        const mid = low + (high - low) / 2;
-        if (std.mem.order(u8, &ranges_v6[mid].from, query_slice) != .gt) low = mid + 1 else high = mid;
-    }
-    return low != 0 and std.mem.order(u8, query_slice, &ranges_v6[low - 1].to) != .gt;
+    return @import("../index/ipset_builder.zig").contains(ranges_v4, ranges_v6, ip);
 }

@@ -62,27 +62,19 @@ fn writeLabels(out: []u8, domain: []const u8) void {
 
 pub const NormalizeError = error{BufferTooSmall};
 
-/// Normalize a domain for cache/resource keys:
-/// - lower-case ASCII
-/// - remove one trailing dot
-pub fn normalizeLowerWithoutTrailingDotInto(domain: []const u8, buf: []u8) NormalizeError![]const u8 {
-    var end = domain.len;
-    if (end > 0 and domain[end - 1] == '.') {
-        end -= 1;
-    }
-    if (buf.len < end) return error.BufferTooSmall;
+/// Cache and resource keys represent the root as an empty string.
+pub fn withoutTrailingDot(domain: []const u8) []const u8 {
+    return if (domain.len > 0 and domain[domain.len - 1] == '.') domain[0 .. domain.len - 1] else domain;
+}
 
-    for (domain[0..end], 0..) |c, i| {
-        buf[i] = std.ascii.toLower(c);
-    }
-    return buf[0..end];
+pub fn normalizeLowerWithoutTrailingDotInto(domain: []const u8, buf: []u8) NormalizeError![]const u8 {
+    const trimmed = withoutTrailingDot(domain);
+    if (buf.len < trimmed.len) return error.BufferTooSmall;
+    return std.ascii.lowerString(buf, trimmed);
 }
 
 pub fn normalizeLowerWithoutTrailingDotAlloc(allocator: std.mem.Allocator, domain: []const u8) ![]u8 {
-    const end = if (domain.len > 0 and domain[domain.len - 1] == '.') domain.len - 1 else domain.len;
-    const out = try allocator.alloc(u8, end);
-    _ = try normalizeLowerWithoutTrailingDotInto(domain, out);
-    return out;
+    return std.ascii.allocLowerString(allocator, withoutTrailingDot(domain));
 }
 
 pub fn normalizeAbsoluteAlloc(allocator: std.mem.Allocator, name: []const u8) ![]u8 {

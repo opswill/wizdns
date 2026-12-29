@@ -8,6 +8,7 @@ const dns = @import("wizdns").wire.dns;
 
 const request_match = ti.rules.request_match;
 const response_match = ti.rules.response_match;
+const ref_eval = @import("../../support/rules/reference_eval.zig");
 const IpPrefix = @import("wizdns").wire.ip_prefix.IpPrefix;
 
 const dns_resolve = @import("wizdns").platform.compat.dns_resolve;
@@ -41,7 +42,7 @@ test "rules.match_engine(request): and/or/not + qname/qtype/flags/rcode/mark/sou
 
     var marks: request_match.MarkList = .empty;
     defer marks.deinit(allocator);
-    try marks.append(allocator, "m1");
+    try marks.put(allocator, "m1", {});
 
     const hdr = dns.DnsHeader{
         .id = 1,
@@ -102,25 +103,25 @@ test "rules.match_engine(request): and/or/not + qname/qtype/flags/rcode/mark/sou
 
     const and_all = [_]types.RequestMatch{ m_qname, m_qtype, m_flags, m_rcode, m_listener, m_mark, m_src, m_exists, m_edns, m_time };
     const m_and = types.RequestMatch{ .@"and" = and_all[0..] };
-    try std.testing.expect(try request_match.evaluateRequestMatch(&m_and, &ctx, allocator));
+    try std.testing.expect(try ref_eval.evaluateRequestMatch(&m_and, &ctx, allocator));
 
     var reserved_ctx = ctx;
     reserved_ctx.request_header.?.rcode = 12;
     const m_reserved = types.RequestMatch{ .rcode = &.{"RESERVED12"} };
-    try std.testing.expect(try request_match.evaluateRequestMatch(&m_reserved, &reserved_ctx, allocator));
+    try std.testing.expect(try ref_eval.evaluateRequestMatch(&m_reserved, &reserved_ctx, allocator));
     var noerror_ctx = ctx;
     noerror_ctx.request_header.?.rcode = 0;
     const m_nodata = types.RequestMatch{ .rcode = &.{"NODATA"} };
-    try std.testing.expect(!(try request_match.evaluateRequestMatch(&m_nodata, &noerror_ctx, allocator)));
-    try std.testing.expect(try request_match.evaluateRequestMatch(&m_exists_mark, &ctx, allocator));
-    try std.testing.expect(!(try request_match.evaluateRequestMatch(&m_exists_no_mark, &ctx, allocator)));
+    try std.testing.expect(!(try ref_eval.evaluateRequestMatch(&m_nodata, &noerror_ctx, allocator)));
+    try std.testing.expect(try ref_eval.evaluateRequestMatch(&m_exists_mark, &ctx, allocator));
+    try std.testing.expect(!(try ref_eval.evaluateRequestMatch(&m_exists_no_mark, &ctx, allocator)));
 
     const or_one = [_]types.RequestMatch{ types.RequestMatch{ .qtype = &.{"AAAA"} }, m_qname };
     const m_or = types.RequestMatch{ .@"or" = or_one[0..] };
-    try std.testing.expect(try request_match.evaluateRequestMatch(&m_or, &ctx, allocator));
+    try std.testing.expect(try ref_eval.evaluateRequestMatch(&m_or, &ctx, allocator));
 
     const m_not = types.RequestMatch{ .not = &m_qname };
-    try std.testing.expect(!(try request_match.evaluateRequestMatch(&m_not, &ctx, allocator)));
+    try std.testing.expect(!(try ref_eval.evaluateRequestMatch(&m_not, &ctx, allocator)));
 }
 
 test "rules.match_engine(response): rcode/flags and answer RRMatch" {
@@ -155,26 +156,26 @@ test "rules.match_engine(response): rcode/flags and answer RRMatch" {
     };
 
     const m_rcode = types.ResponseMatch{ .rcode = &.{"NOERROR"} };
-    try std.testing.expect(try response_match.evaluateResponseMatch(&m_rcode, &ctx, allocator));
+    try std.testing.expect(try ref_eval.evaluateResponseMatch(&m_rcode, &ctx, allocator));
 
     const m_flags = types.ResponseMatch{ .flags = .{ .ra = false } };
-    try std.testing.expect(try response_match.evaluateResponseMatch(&m_flags, &ctx, allocator));
+    try std.testing.expect(try ref_eval.evaluateResponseMatch(&m_flags, &ctx, allocator));
 
     const m_exists = types.ResponseMatch{ .exists = .{ .answer = true, .additional = false } };
-    try std.testing.expect(try response_match.evaluateResponseMatch(&m_exists, &ctx, allocator));
+    try std.testing.expect(try ref_eval.evaluateResponseMatch(&m_exists, &ctx, allocator));
 
     const m_exists_edns = types.ResponseMatch{ .exists = .{ .edns = .{ .fields = .{ .cookie = true, .ecs = false } } } };
-    try std.testing.expect(try response_match.evaluateResponseMatch(&m_exists_edns, &ctx, allocator));
+    try std.testing.expect(try ref_eval.evaluateResponseMatch(&m_exists_edns, &ctx, allocator));
 
     const m_exists_edns_bad = types.ResponseMatch{ .exists = .{ .edns = .{ .fields = .{ .padding = true } } } };
-    try std.testing.expect(!(try response_match.evaluateResponseMatch(&m_exists_edns_bad, &ctx, allocator)));
+    try std.testing.expect(!(try ref_eval.evaluateResponseMatch(&m_exists_edns_bad, &ctx, allocator)));
 
     var without_opt = ctx;
     without_opt.response_edns = null;
     const no_cookie = types.ResponseMatch{ .exists = .{ .edns = .{ .fields = .{ .cookie = false } } } };
     const no_opt = types.ResponseMatch{ .exists = .{ .edns = .{ .present = false } } };
-    try std.testing.expect(!try response_match.evaluateResponseMatch(&no_cookie, &without_opt, allocator));
-    try std.testing.expect(try response_match.evaluateResponseMatch(&no_opt, &without_opt, allocator));
+    try std.testing.expect(!try ref_eval.evaluateResponseMatch(&no_cookie, &without_opt, allocator));
+    try std.testing.expect(try ref_eval.evaluateResponseMatch(&no_opt, &without_opt, allocator));
 
     const answer_prefixes = [_]IpPrefix{try IpPrefix.parse("1.2.3.4")};
     const m_answer = types.ResponseMatch{ .answer = .{
@@ -182,13 +183,13 @@ test "rules.match_engine(response): rcode/flags and answer RRMatch" {
         .name = .{ .full = &.{"example.com"} },
         .rdata = .{ .addr = .{ .addrs = &answer_prefixes } },
     } };
-    try std.testing.expect(try response_match.evaluateResponseMatch(&m_answer, &ctx, allocator));
+    try std.testing.expect(try ref_eval.evaluateResponseMatch(&m_answer, &ctx, allocator));
 
     const m_exists_bad = types.ResponseMatch{ .exists = .{ .answer = false } };
-    try std.testing.expect(!(try response_match.evaluateResponseMatch(&m_exists_bad, &ctx, allocator)));
+    try std.testing.expect(!(try ref_eval.evaluateResponseMatch(&m_exists_bad, &ctx, allocator)));
 
     const m_answer_bad = types.ResponseMatch{ .answer = .{ .type = &.{"AAAA"} } };
-    try std.testing.expect(!(try response_match.evaluateResponseMatch(&m_answer_bad, &ctx, allocator)));
+    try std.testing.expect(!(try ref_eval.evaluateResponseMatch(&m_answer_bad, &ctx, allocator)));
 }
 
 test "rules.match_engine(response): RR name match ignores case" {
@@ -212,7 +213,7 @@ test "rules.match_engine(response): RR name match ignores case" {
         .type = &.{"A"},
         .name = .{ .full = &.{"example.com"} },
     } };
-    try std.testing.expect(try response_match.evaluateResponseMatch(&m_answer, &ctx, allocator));
+    try std.testing.expect(try ref_eval.evaluateResponseMatch(&m_answer, &ctx, allocator));
 }
 
 test "rules.match_engine(response): malformed RR counts fail before large allocation" {
@@ -236,7 +237,7 @@ test "rules.match_engine(response): malformed RR counts fail before large alloca
     };
 
     const m_answer = types.ResponseMatch{ .answer = .{ .type = &.{"A"} } };
-    try std.testing.expectError(error.PacketTooShort, response_match.evaluateResponseMatch(&m_answer, &ctx, allocator));
+    try std.testing.expectError(error.PacketTooShort, ref_eval.evaluateResponseMatch(&m_answer, &ctx, allocator));
 }
 
 test "rules.match_engine(response): NODATA requires NOERROR empty answer and SOA" {
@@ -257,7 +258,7 @@ test "rules.match_engine(response): NODATA requires NOERROR empty answer and SOA
         .response_edns = null,
     };
     const m_nodata = types.ResponseMatch{ .rcode = &.{"NODATA"} };
-    try std.testing.expect(try response_match.evaluateResponseMatch(&m_nodata, &nodata_ctx, allocator));
+    try std.testing.expect(try ref_eval.evaluateResponseMatch(&m_nodata, &nodata_ctx, allocator));
 
     var extended_error_ctx = nodata_ctx;
     extended_error_ctx.response_edns = .{
@@ -269,8 +270,8 @@ test "rules.match_engine(response): NODATA requires NOERROR empty answer and SOA
         .options = &.{},
     };
     const m_noerror = types.ResponseMatch{ .rcode = &.{"NOERROR"} };
-    try std.testing.expect(!(try response_match.evaluateResponseMatch(&m_noerror, &extended_error_ctx, allocator)));
-    try std.testing.expect(!(try response_match.evaluateResponseMatch(&m_nodata, &extended_error_ctx, allocator)));
+    try std.testing.expect(!(try ref_eval.evaluateResponseMatch(&m_noerror, &extended_error_ctx, allocator)));
+    try std.testing.expect(!(try ref_eval.evaluateResponseMatch(&m_nodata, &extended_error_ctx, allocator)));
 
     var empty_no_soa = try allocator.dupe(u8, q);
     defer allocator.free(empty_no_soa);
@@ -280,7 +281,7 @@ test "rules.match_engine(response): NODATA requires NOERROR empty answer and SOA
         .response_packet = empty_no_soa,
         .response_header = try dns.parseHeader(empty_no_soa),
     };
-    try std.testing.expect(!(try response_match.evaluateResponseMatch(&m_nodata, &empty_ctx, allocator)));
+    try std.testing.expect(!(try ref_eval.evaluateResponseMatch(&m_nodata, &empty_ctx, allocator)));
 
     const answer_resp = try dns.buildHostsResponse(q, &.{"1.2.3.4"}, 1, allocator);
     defer allocator.free(answer_resp);
@@ -291,7 +292,7 @@ test "rules.match_engine(response): NODATA requires NOERROR empty answer and SOA
         .response_header = hdr_answer,
         .response_edns = null,
     };
-    try std.testing.expect(!(try response_match.evaluateResponseMatch(&m_nodata, &answer_ctx, allocator)));
+    try std.testing.expect(!(try ref_eval.evaluateResponseMatch(&m_nodata, &answer_ctx, allocator)));
 }
 
 test "rules.match_engine(response): shared parse cache can reset for a new response" {
@@ -339,8 +340,8 @@ test "rules.match_engine(response): shared parse cache can reset for a new respo
     var parse_cache = dns.response_sections.Cache.init(allocator);
     defer parse_cache.deinit();
 
-    try std.testing.expect(try response_match.evaluateResponseMatchWithCache(&m_answer_1, &ctx1, allocator, &parse_cache));
+    try std.testing.expect(try ref_eval.evaluateResponseMatchWithCache(&m_answer_1, &ctx1, allocator, &parse_cache));
 
     parse_cache.reset();
-    try std.testing.expect(try response_match.evaluateResponseMatchWithCache(&m_answer_2, &ctx2, allocator, &parse_cache));
+    try std.testing.expect(try ref_eval.evaluateResponseMatchWithCache(&m_answer_2, &ctx2, allocator, &parse_cache));
 }

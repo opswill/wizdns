@@ -12,7 +12,14 @@ pub const Section = enum {
 };
 
 pub const Cache = struct {
+    // Parsed slices borrow this cache. Keep it at a stable address until reset.
+    const Record = packet_types.DnsResourceRecord;
+    const max_name = @import("name.zig").MAX_TEXT_BYTES;
     allocator: std.mem.Allocator,
+    singletons: [3]Record = undefined,
+    names: [3 * max_name]u8 = undefined,
+    names_used: usize = 0,
+    inline_names: [3]usize = @splat(0),
     parsed: [3]bool = .{ false, false, false },
     offsets: [3]?usize = .{ null, null, null },
     records: [3][]packet_types.DnsResourceRecord = .{
@@ -30,10 +37,13 @@ pub const Cache = struct {
     }
 
     pub fn reset(self: *Cache) void {
-        for (&self.records) |*rrs| {
-            freeParsedRecords(self.allocator, rrs.*);
+        for (&self.records, 0..) |*rrs, idx| {
+            freeRecordNames(self.allocator, rrs.*[self.inline_names[idx]..]);
+            if (rrs.len > 1) self.allocator.free(rrs.*);
+            self.inline_names[idx] = 0;
             rrs.* = &[_]packet_types.DnsResourceRecord{};
         }
+        self.names_used = 0;
         self.parsed = .{ false, false, false };
         self.offsets = .{ null, null, null };
     }
@@ -48,7 +58,7 @@ pub const Cache = struct {
         if (!self.parsed[idx]) {
             try self.ensureSectionOffset(idx, response_packet, header);
             var pos = self.offsets[idx].?;
-            self.records[idx] = try self.parseRecords(response_packet, &pos, sectionRecordCount(header, idx));
+            self.records[idx] = try self.parseRecords(idx, response_packet, &pos, sectionRecordCount(header, idx));
             self.parsed[idx] = true;
             if (idx + 1 < self.offsets.len and self.offsets[idx + 1] == null) self.offsets[idx + 1] = pos;
         }
@@ -65,20 +75,30 @@ pub const Cache = struct {
         }
     }
 
-    fn parseRecords(self: *Cache, response_packet: []const u8, pos: *usize, count: u16) ![]packet_types.DnsResourceRecord {
+    fn parseRecords(self: *Cache, idx: usize, response_packet: []const u8, pos: *usize, count: u16) ![]packet_types.DnsResourceRecord {
         try validateMinRecordSpace(response_packet, pos.*, count);
         if (count == 0) return &.{};
 
-        const parsed_records = try self.allocator.alloc(packet_types.DnsResourceRecord, count);
+        const parsed_records = if (count == 1) self.singletons[idx..][0..1] else try self.allocator.alloc(Record, count);
+        var used = self.names_used;
+        var in_buffer: usize = 0;
         var initialized: usize = 0;
         errdefer {
-            freeRecordNames(self.allocator, parsed_records[0..initialized]);
-            self.allocator.free(parsed_records);
+            freeRecordNames(self.allocator, parsed_records[in_buffer..initialized]);
+            if (count > 1) self.allocator.free(parsed_records);
         }
         for (parsed_records) |*record| {
-            record.* = try packet_reader.parseResourceRecord(response_packet, pos, self.allocator);
+            if (self.names.len - used >= max_name) {
+                record.* = try packet_reader.parseResourceRecordInto(response_packet, pos, self.names[used..]);
+                used += record.name.len;
+                in_buffer += 1;
+            } else {
+                record.* = try packet_reader.parseResourceRecord(response_packet, pos, self.allocator);
+            }
             initialized += 1;
         }
+        self.names_used = used;
+        self.inline_names[idx] = in_buffer;
         return parsed_records;
     }
 };
@@ -98,11 +118,6 @@ fn sectionRecordCount(header: packet_types.DnsHeader, idx: usize) u16 {
         2 => header.arcount,
         else => unreachable,
     };
-}
-
-fn freeParsedRecords(allocator: std.mem.Allocator, records: []packet_types.DnsResourceRecord) void {
-    freeRecordNames(allocator, records);
-    if (records.len > 0) allocator.free(records);
 }
 
 fn freeRecordNames(allocator: std.mem.Allocator, records: []packet_types.DnsResourceRecord) void {

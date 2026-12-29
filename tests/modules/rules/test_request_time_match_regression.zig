@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const ti = @import("wizdns").internals;
+const ref_eval = @import("../../support/rules/reference_eval.zig");
 
 test "rules.request_match: mixed timezones preserve range order independence" {
     const time = @import("wizdns").platform.compat.time;
@@ -26,7 +27,31 @@ test "rules.request_match: mixed timezones preserve range order independence" {
     };
     const match = @import("wizdns").config.types.RequestMatch{ .time_range = &ranges };
     const context = ti.rules.request_match.RequestMatchContext{};
-    try std.testing.expect(try ti.rules.request_match.evaluateRequestMatch(&match, &context, std.testing.allocator));
+    try std.testing.expect(try ref_eval.evaluateRequestMatch(&match, &context, std.testing.allocator));
     std.mem.swap(@import("wizdns").config.types.TimeRange, &ranges[0], &ranges[1]);
-    try std.testing.expect(try ti.rules.request_match.evaluateRequestMatch(&match, &context, std.testing.allocator));
+    try std.testing.expect(try ref_eval.evaluateRequestMatch(&match, &context, std.testing.allocator));
+}
+
+test "rules: alternating timezone conversions stay local to one condition" {
+    const wiz = @import("wizdns");
+    const current = try (wiz.platform.compat.time.Timezone{ .fixed = 0 }).localAt(wiz.platform.compat.time.epochSeconds());
+    const minutes = @as(u16, current.hour) * 60 + current.minute;
+    const miss: wiz.config.types.TimeRange = .{
+        .start_minutes = 0,
+        .end_minutes = 1439,
+        .timezone = .{ .fixed = 0 },
+        .date_range = .{ .start_date = 19700101, .end_date = 19700101 },
+    };
+    var other = miss;
+    other.timezone = .{ .fixed = 43200 };
+    var last = miss;
+    last.date_range = null;
+    last.start_minutes = (minutes + 1438) % 1440;
+    last.end_minutes = (minutes + 2) % 1440;
+    var ranges = [_]wiz.config.types.TimeRange{ miss, other, last };
+    const match = wiz.config.types.RequestMatch{ .time_range = &ranges };
+    const evaluate = ref_eval.evaluateRequestMatch;
+    try std.testing.expect(try evaluate(&match, &.{}, std.testing.allocator));
+    ranges[2].timezone = other.timezone;
+    try std.testing.expect(!try evaluate(&match, &.{}, std.testing.allocator));
 }

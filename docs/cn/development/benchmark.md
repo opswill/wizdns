@@ -16,8 +16,8 @@
 | `zig build bench -- upstream` | 16 组 | 七协议、自动协商 H1/H2 与七种双服务器组策略 |
 | `zig build bench -- cache` | 14 组 | 命中率、工作集、淘汰、负缓存、过期、陈旧应答与并发竞争 |
 | `zig build bench -- core` | 58 项 | 14 个源码模块的代表性操作 |
-| `zig build bench -- rules` | 9 项 | 十万域名索引构建与查找、千条 CIDR、精确/后缀规则与百条正则 |
-| `zig build bench -- all` | 246 项 | 依次运行上述六个常规专项 |
+| `zig build bench -- rules` | 37 项 | 十万域名索引、资源与内联 CIDR、单步万值与多步域名规则、混合后缀与正则、重复和多资源引用、长短标记链、指标开销、万值构建、跳过前序规则、重叠后缀、交替时区和响应分区 |
+| `zig build bench -- all` | 274 项 | 依次运行上述六个常规专项 |
 | `zig build bench -- pressure` | 129 组 | 单独测量过载与恢复（发生连接关闭等样本失败时返回非零） |
 
 ### 常用参数
@@ -48,12 +48,12 @@ zig build bench -Doptimize=fast -- proxy --samples 5 --queries 1000 --output .zi
 python3 -B tests/bench/report.py compare .zig-cache/before.jsonl .zig-cache/after.jsonl
 ```
 
-对比工具会校验报告版本、运行环境、计划、参数、事件后端以及成功/拒绝/缓存/规则计数；条件不一致或存在失败样本时拒绝比较。网络场景重点关注成功 QPS、p50/p99 延迟和单请求 CPU（μs），模块场景重点关注单次操作耗时。
+对比工具会校验报告版本、运行环境、计划、参数、事件后端以及成功/拒绝/缓存/规则计数；条件不一致或存在失败样本时拒绝比较。比较时按样本编号分别核对两层缓存命中及请求、响应规则评估数。CSV 的 `packet_hits` 和 `response_hits` 为各层命中数的中位数，`cache_hits` 为各轮总命中数的中位数。网络场景重点关注成功 QPS、p50/p99/p99.9 延迟和单请求 CPU（μs），模块场景重点关注单次操作耗时。
 
 ### 报告文件说明
 
 - **JSONL**：第 1 行记录版本、主机、工具链与参数摘要；第 2 行记录执行计划；后续为逐样本记录（含 `/stats` 快照与转发计数）。
-- **CSV（`.summary.csv`）**：仅用完整样本计算中位数 QPS、延迟分位数（成功数不足 100 时 p99 取最大值）、单请求前端 CPU 与峰值 RSS（MiB），同时保留 `submitted`、`completed`、`unfinished`、各类拒绝与队列丢弃诊断列。
+- **CSV（`.summary.csv`）**：仅用完整样本计算中位数 QPS、延迟分位数（按成功样本排序取向上取整的名次，少于 100 或 1000 次时 p99 或 p99.9 分别取最大值）、单请求前端 CPU 与峰值 RSS（MiB），同时保留 `submitted`、`completed`、`unfinished`、各类拒绝与队列丢弃诊断列。
 
 ## 2. 可选开发与内存账本工具
 

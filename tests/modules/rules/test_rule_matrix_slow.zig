@@ -129,8 +129,8 @@ test "slow: request rule matrix keeps complex matches and action chains stable" 
             .request_packet = v6_query,
         });
         defer v6_result.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 1), v6_marks.items.len);
-        try std.testing.expectEqualStrings("v6", v6_marks.items[0]);
+        try std.testing.expectEqual(@as(usize, 1), v6_marks.keys().len);
+        try std.testing.expectEqualStrings("v6", v6_marks.keys()[0]);
         switch (v6_result.action) {
             .forward => |target| switch (target) {
                 .named => |name| try std.testing.expectEqualStrings("u2", name),

@@ -429,13 +429,15 @@ fn record(report: *bench.Report, id: usize, sample: usize, success: []u64, rejec
         .successes = success.len,
         .rejections = rejected.len,
         .elapsed_ns = elapsed,
-        .p50_ns = percentile(success, 50),
-        .p95_ns = percentile(success, 95),
-        .p99_ns = percentile(success, 99),
-        .max_ns = percentile(success, 100),
-        .rejection_p50_ns = percentile(rejected, 50),
-        .rejection_p95_ns = percentile(rejected, 95),
-        .rejection_p99_ns = percentile(rejected, 99),
+        .p50_ns = percentile(success, 500),
+        .p95_ns = percentile(success, 950),
+        .p99_ns = percentile(success, 990),
+        .p999_ns = percentile(success, 999),
+        .max_ns = percentile(success, 1000),
+        .rejection_p50_ns = percentile(rejected, 500),
+        .rejection_p95_ns = percentile(rejected, 950),
+        .rejection_p99_ns = percentile(rejected, 990),
+        .rejection_p999_ns = percentile(rejected, 999),
     });
 }
 
@@ -454,9 +456,9 @@ fn partitionLatencies(latencies: []u64, rejections: []bool) usize {
     return successes;
 }
 
-fn percentile(sorted: []const u64, percent: usize) ?u64 {
+fn percentile(sorted: []const u64, permille: usize) ?u64 {
     if (sorted.len == 0) return null;
-    return sorted[(sorted.len * percent - 1) / 100];
+    return sorted[(sorted.len * permille - 1) / 1000];
 }
 
 pub fn run(report: *bench.Report, cases: []const Scenario) !void {
@@ -493,9 +495,14 @@ test "benchmark: latency groups preserve empty populations" {
             try std.testing.expect(mask[latency / 10 - 1]);
         }
     }
-    try std.testing.expectEqual(@as(?u64, 100), percentile(&.{ 1, 100 }, 99));
-    try std.testing.expect(percentile(&.{}, 50) == null);
-    try std.testing.expect(percentile(&.{}, 99) == null);
-    try std.testing.expectEqual(@as(?u64, 7), percentile(&.{7}, 99));
-    try std.testing.expectEqual(@as(?u64, 3), percentile(&.{ 1, 3, 5 }, 50));
+    var values: [1000]u64 = @splat(1);
+    values[998] = 2;
+    values[999] = 3;
+    try std.testing.expectEqual(@as(?u64, 2), percentile(&values, 999));
+    try std.testing.expectEqual(@as(?u64, 3), percentile(values[1..], 999));
+    try std.testing.expectEqual(@as(?u64, 100), percentile(&.{ 1, 100 }, 990));
+    try std.testing.expect(percentile(&.{}, 500) == null);
+    try std.testing.expect(percentile(&.{}, 990) == null);
+    try std.testing.expectEqual(@as(?u64, 7), percentile(&.{7}, 990));
+    try std.testing.expectEqual(@as(?u64, 3), percentile(&.{ 1, 3, 5 }, 500));
 }

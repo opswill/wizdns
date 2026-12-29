@@ -7,20 +7,24 @@ pub fn matchTimeRange(ranges: []const types.TimeRange) !bool {
     const datetime = platform.compat.time;
 
     if (ranges.len == 0) return false;
-    const common_timezone = ranges[0].timezone;
-    var same_timezone = true;
-    for (ranges[1..]) |range| {
-        if (!common_timezone.eql(range.timezone)) {
-            same_timezone = false;
-            break;
-        }
-    }
-
     const now = datetime.epochSeconds();
-    const shared = if (same_timezone) try common_timezone.localAt(now) else null;
-    for (ranges) |range| {
-        const local = shared orelse try range.timezone.localAt(now);
-        if (matchSingleTimeRange(&range, local)) return true;
+    var zone = &ranges[0].timezone;
+    var local = try zone.localAt(now);
+    // Only reuse conversions within this one clock reading.
+    var previous: ?*const datetime.Timezone = null;
+    var previous_local: datetime.LocalTime = undefined;
+    for (ranges) |*range| {
+        if (!zone.eql(range.timezone)) {
+            const next = if (previous != null and previous.?.eql(range.timezone))
+                previous_local
+            else
+                try range.timezone.localAt(now);
+            previous = zone;
+            previous_local = local;
+            zone = &range.timezone;
+            local = next;
+        }
+        if (matchSingleTimeRange(range, local)) return true;
     }
     return false;
 }

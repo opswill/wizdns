@@ -7,6 +7,7 @@ pub const RequestEvalResult = struct {
     action: action_mod.ActionResult,
     modified_packet: ?[]u8 = null,
     matched_rule_index: ?usize = null,
+    forward_target_index: ?u32 = null,
 
     pub fn deinit(self: RequestEvalResult, allocator: std.mem.Allocator) void {
         if (self.modified_packet) |pkt| allocator.free(pkt);
@@ -17,14 +18,15 @@ pub const RequestEvalResult = struct {
 pub const RequestActionOutcome = struct {
     action: ?action_mod.ActionResult = null,
     modified_packet: ?[]u8 = null,
+    forward_target_index: ?u32 = null,
     continue_rule: bool = false,
+    has_mark: bool = false,
 };
 
 pub const ResponseEvalResult = struct {
     action: ?action_mod.ActionResult = null,
     modified_packet: ?[]u8 = null,
     effective_rcode: ?u16 = null,
-    continue_rule: bool = false,
     continue_from_index: ?usize = null,
     continue_mark: ?[]const u8 = null,
 

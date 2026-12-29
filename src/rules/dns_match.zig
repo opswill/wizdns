@@ -8,20 +8,32 @@ pub fn isNodataToken(s: []const u8) bool {
     return std.ascii.eqlIgnoreCase(std.mem.trim(u8, s, " \t\r\n"), "NODATA");
 }
 
-pub fn matchRcodeList(rcodes: []const []const u8, header: packet.DnsHeader, response_packet: ?[]const u8, extended_rcode: u8) bool {
-    const effective_rcode = (@as(u16, extended_rcode) << 4) | header.rcode;
-    for (rcodes) |rcode_str| {
-        if (isNodataToken(rcode_str)) {
-            const response = response_packet orelse continue;
-            if (packet.response_classify.isNoDataPacket(response, extended_rcode)) return true;
-            continue;
-        }
-
-        const rcode = packet.rcode.parseBaseCode(rcode_str) orelse continue;
-        if (rcode == effective_rcode) return true;
-    }
-    return false;
+pub fn baseCode(token: []const u8) ?u8 {
+    return if (isNodataToken(token)) packet.rcode.NOERROR else packet.rcode.parseBaseCode(token);
 }
+
+pub const Rcodes = struct {
+    mask: u16 = 0,
+    nodata: bool = false,
+
+    pub fn compile(names: []const []const u8) Rcodes {
+        var codes: Rcodes = .{};
+        for (names) |name| {
+            if (isNodataToken(name)) {
+                codes.nodata = true;
+            } else if (packet.rcode.parseBaseCode(name)) |code| {
+                codes.mask |= @as(u16, 1) << @intCast(code);
+            }
+        }
+        return codes;
+    }
+
+    pub fn matches(self: Rcodes, header: packet.DnsHeader, response: ?[]const u8, extended: u8) bool {
+        if (extended != 0) return false;
+        if (self.mask & (@as(u16, 1) << @intCast(header.rcode)) != 0) return true;
+        return self.nodata and packet.response_classify.isNoDataPacket(response orelse return false, extended);
+    }
+};
 
 pub fn matchRequestFlags(flags: types.RequestFlags, header: packet.DnsHeader) bool {
     return matchesFlag(flags.tc, header.tc) and

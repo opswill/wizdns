@@ -66,20 +66,24 @@ pub fn selfCheck() void {
 }
 
 fn checkRegexBatch() !void {
-    const RegexStore = @import("rules/regex_store.zig").RegexStore;
+    const Predicates = @import("rules/predicates.zig").Predicates;
+    const PatternSet = @import("rules/predicates.zig").PatternSet;
     const patterns = [_][]const u8{ "^one$", "^two$", "^three$", "^last$" };
-    var store = try RegexStore.build(std.heap.page_allocator, &.{.{
+    var store = try Predicates.build(std.heap.page_allocator, &.{.{
         .name = "batch",
         .request = &.{.{ .match = .{ .qname = .{ .regex = &patterns } }, .actions = &.{} }},
-    }});
+    }}, null);
     defer store.deinit();
 
+    var scratch: @import("rules/predicates.zig").Scratch = .{};
+    defer scratch.deinit();
+    const codes = store.domain.owned_batches.items[0];
     const before = wizdns_regex_calls();
-    std.debug.assert(!try store.domain.matchAny(&.{}, "last"));
+    std.debug.assert(!try PatternSet.matchCodes(&.{}, "last", &scratch));
     std.debug.assert(wizdns_regex_calls() == before);
-    std.debug.assert(try store.domain.matchAny(&patterns, "one"));
+    std.debug.assert(try PatternSet.matchCodes(codes, "one", &scratch));
     const first = wizdns_regex_calls();
     std.debug.assert(first > before);
-    std.debug.assert(try store.domain.matchAny(&patterns, "last"));
-    std.debug.assert(wizdns_regex_calls() - first == first - before);
+    std.debug.assert(try PatternSet.matchCodes(codes, "last", &scratch));
+    std.debug.assert(wizdns_regex_calls() == first);
 }

@@ -62,7 +62,10 @@ test "rules.engine: regex batches keep DNS and TXT case semantics and stop on ma
     var engine = try rules.RuleEngine.init(&.{.{
         .name = "case",
         .request = &.{.{ .match = .{ .qname = .{ .regex = patterns[0..2] } }, .actions = &reject }},
-        .response = &.{.{ .match = .{ .answer = .{ .rdata = .{ .text = .{ .regex = &patterns } } } }, .actions = &reject }},
+        .response = &.{
+            .{ .match = .{ .answer = .{ .rdata = .{ .text = .{ .regex = patterns[0..2] } } } }, .actions = &reject },
+            .{ .match = .{ .answer = .{ .rdata = .{ .text = .{ .regex = &patterns } } } }, .actions = &reject },
+        },
     }}, null, allocator);
     defer engine.deinit();
 
@@ -83,8 +86,12 @@ test "rules.engine: regex batches keep DNS and TXT case semantics and stop on ma
     defer response.deinit(allocator);
     try std.testing.expect(response.action.? == .reject_drop);
 
-    const text = &engine.regex_store.text;
-    try std.testing.expect(!try text.matchAny(patterns[0..2], "hello"));
-    try std.testing.expectError(error.RegexMatchFailed, text.matchAny(&patterns, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"));
-    try std.testing.expect(try text.matchAny(&patterns, "HELLO"));
+    var scratch: @import("wizdns").internals.rules.request_match.Scratch = .{};
+    defer scratch.deinit();
+    const PatternSet = @TypeOf(engine.predicates.text);
+    const short_codes = engine.predicates.text.owned_batches.items[0];
+    const full_codes = engine.predicates.text.owned_batches.items[1];
+    try std.testing.expect(!try PatternSet.matchCodes(short_codes, "hello", &scratch));
+    try std.testing.expectError(error.RegexMatchFailed, PatternSet.matchCodes(full_codes, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!", &scratch));
+    try std.testing.expect(try PatternSet.matchCodes(full_codes, "HELLO", &scratch));
 }

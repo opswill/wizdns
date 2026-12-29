@@ -12,6 +12,7 @@ const SCOPE = "query.pipeline";
 pub const Dispatcher = struct {
     upstream: Upstream,
     upstream_map: ?*const std.StringHashMap(Upstream) = null,
+    resolved_forward_targets: []const ?Upstream = &.{},
     rules_engine: ?*rules_engine_mod.RuleEngine = null,
     packet_variation: request_variation.Plan = .{},
     packet_cache: ?*@import("../cache/mod.zig").PacketCache = null,
@@ -27,7 +28,7 @@ pub const Dispatcher = struct {
         request_id: []const u8,
     ) !rules_engine_mod.RuleEngine.RequestEvalResult {
         if (self.rules_engine) |engine| {
-            return engine.evaluateRequestFromIndex(context, continue_from_index) catch |err| {
+            return engine.evaluateNormalizedRequestFromIndex(context, continue_from_index) catch |err| {
                 logger.errWithId(SCOPE, request_id, "规则引擎评估失败: {any}", .{err});
                 return err;
             };
@@ -36,10 +37,15 @@ pub const Dispatcher = struct {
         return rules_engine_mod.RuleEngine.RequestEvalResult{ .action = .{ .forward = .{ .default = {} } } };
     }
 
-    pub fn resolveForwardTarget(self: *const Dispatcher, target: action_mod.ForwardTarget) !Upstream {
+    pub fn resolveForwardTarget(self: *const Dispatcher, target: action_mod.ForwardTarget, target_index: ?u32) !Upstream {
         return switch (target) {
             .default => self.upstream,
             .named => |name| blk: {
+                if (target_index) |idx| {
+                    if (idx < self.resolved_forward_targets.len) {
+                        break :blk self.resolved_forward_targets[idx] orelse return error.UpstreamNotFound;
+                    }
+                }
                 const map = self.upstream_map orelse return error.UpstreamMapUnavailable;
                 break :blk map.get(name) orelse return error.UpstreamNotFound;
             },

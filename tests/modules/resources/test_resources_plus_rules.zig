@@ -127,3 +127,36 @@ test "integration: resources + rules (qname.resource) uses context resource_mana
     try std.testing.expect(unmatched.action == .forward);
     try std.testing.expect(unmatched.matched_rule_index == null);
 }
+
+fn checkBoundResources(allocator: std.mem.Allocator, manager: *resources_mod.ResourceManager, other: *resources_mod.ResourceManager) !void {
+    const names = [_][]const u8{ "missing", "list", "list" };
+    const actions = &[_]config_types.Action{.{ .reject = .{ .drop = true } }};
+    const match = config_types.RequestMatch{ .qname = .{ .resource = &names } };
+    var engine = try RuleEngine.init(&.{.{ .name = "bound", .request = &.{.{ .match = match, .actions = actions }} }}, manager, allocator);
+    defer engine.deinit();
+    const step_start = engine.predicates.rules[0].request_steps.start;
+    const root_node = engine.predicates.request_steps.items[step_start].root_node;
+    const matcher_idx = engine.predicates.request_nodes.items[root_node].qname;
+    const refs = engine.predicates.domain_matchers.items[matcher_idx].bound_resources.?;
+    try std.testing.expect(refs[0] == null and refs[1] != null and refs[1] == refs[2]);
+    try std.testing.expect(engine.predicates.manager == manager);
+    try std.testing.expect(engine.predicates.manager != other);
+    for ([_]*resources_mod.ResourceManager{ manager, other, manager }) |source| {
+        const result = try engine.evaluateRequest(&.{ .query_domain = "ADS.Test.", .resource_manager = source });
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(source == manager, result.action == .reject_drop);
+    }
+}
+
+test "rules: frozen resource bindings preserve manager identity, absent entries and allocation rollback" {
+    const allocator = std.testing.allocator;
+    var first = try resources_mod.ResourceManager.init(std.testing.io, allocator, null);
+    defer first.deinit();
+    var second = try resources_mod.ResourceManager.init(std.testing.io, allocator, null);
+    defer second.deinit();
+    for ([_]*resources_mod.ResourceManager{ &first, &second }, [_][]const []const u8{ &.{"ads.test"}, &.{"other.test"} }) |manager, data| {
+        try manager.addResource(.{ .name = "list", .type = .@"inline", .format = .domain_list, .source = .{ .@"inline" = .{ .data = data } } });
+        manager.freeze();
+    }
+    try std.testing.checkAllAllocationFailures(allocator, checkBoundResources, .{ &first, &second });
+}

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from report import compare, main, write_summary
-from results import SCHEMA, cpu_cost, diagnostics, read_report
+from results import SCHEMA, comparable, measurements, cpu_cost, diagnostics, read_report
 
 
 class Reports(unittest.TestCase):
@@ -94,6 +94,28 @@ class Reports(unittest.TestCase):
         counts = diagnostics(row)
         self.assertEqual((counts["unfinished"], counts["ingress_drops"], counts["result_drops"]), (34, 34, 0))
         self.assertEqual(counts["recovery_pass"], 1)
+
+    def test_dual_cache_counts_and_per_sample_comparison(self):
+        def snapshot(packet, response):
+            return dict(server=Counter(), upstreams={}, rules=dict(evaluations=Counter()),
+                        cache=dict(packet=dict(hits=packet), response=dict(hits=response)))
+
+        row = dict(suite="proxy", profile="steady", queries=9, successes=9, rejections=0,
+                   elapsed_ns=1, driver_cpu_ns=1, upstream_queries=0,
+                   before=snapshot(1, 2), after=snapshot(5, 7))
+        values = measurements(row, 0.01)
+        self.assertEqual((values["packet_hits"], values["response_hits"], values["cache_hits"]), (4, 5, 9))
+        old = read_report(self.save(self.rows))
+        new = read_report(self.save(self.rows[::-1]))
+        for report in (old, new):
+            for sample in report[2][0]["samples"]:
+                sample.update(values)
+        comparable(old, new)
+        for sample, delta in zip(new[2][0]["samples"], (1, -1)):
+            sample["packet_hits"] += delta
+            sample["response_hits"] -= delta
+        with self.assertRaisesRegex(ValueError, "sample 0 changed packet_hits"):
+            comparable(old, new)
 
     def test_short_cpu_windows(self):
         self.assertIsNone(cpu_cost(0, 1, 0.01))

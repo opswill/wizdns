@@ -37,7 +37,7 @@ def header(suite, repeated):
               ("   Min .. max (time/op)" if repeated else ""))
         return
     print(f"\n=== {suite.capitalize()} | medians of complete samples ===")
-    print(f"{'Route':<16}{'Workload':<19}{'W/C':>5}{'QPS':>10}{'p50':>12}{'p99':>12}"
+    print(f"{'Route':<16}{'Workload':<19}{'W/C':>5}{'QPS':>10}{'p50':>12}{'p99':>12}{'p99.9':>12}"
           f"{'Fwd':>8}{'Hits':>8}{'Reject':>8}{'CPU us/q':>11}" + ("   Min .. max (QPS)" if repeated else ""))
 
 
@@ -72,7 +72,7 @@ def display(row):
         if core:
             print(f"{name}{duration(row['ns_per_op']):>12}{row['ops_per_second']:>15,.0f}{spread}")
         else:
-            print(f"{name}{row['success_qps']:>10,.0f}{duration(row['p50_ns']):>12}{duration(row['p99_ns']):>12}"
+            print(f"{name}{row['success_qps']:>10,.0f}{duration(row['p50_ns']):>12}{duration(row['p99_ns']):>12}{duration(row['p999_ns']):>12}"
                   f"{count(row['forwarded']):>8}{count(row['cache_hits']):>8}{count(row['median_rejections']):>8}"
                   f"{count(row['cpu_us_per_query']):>11}{spread}")
     if row["failed"]:
@@ -128,6 +128,8 @@ def write_summary(output):
                 print(f"  {field.replace('_', ' '):<23}{sum(g.get(field, 0) for g in groups):>10,}")
         if any(0 < g["successes"] < 100 * g["complete"] for g in groups):
             print("For fewer than 100 successes, nearest-rank p99 is the observed maximum.")
+        if any(0 < g["successes"] < 1000 * g["complete"] for g in groups):
+            print("For fewer than 1000 successes, nearest-rank p99.9 is the observed maximum.")
         low = sum(g["complete"] > 0 and g["cpu_us_per_query"] is None and g.get("profile") != "direct"
                   for g in groups if g["suite"] not in CORE)
         if low:
@@ -141,7 +143,7 @@ def compare(before, after):
     comparable(old, new)
     print("=== WizDNS benchmark comparison | relative change, after vs before ===")
     print("Network rows use QPS. Module rows use time per operation. Ranges cover observed samples.")
-    print(f"{'Case':<54}{'Before':>13}{'After':>13}{'Change':>10}{'p99':>10}{'CPU/q':>10}{'RSS':>10}  Ranges")
+    print(f"{'Case':<54}{'Before':>13}{'After':>13}{'Change':>10}{'p99':>10}{'p99.9':>10}{'CPU/q':>10}{'RSS':>10}  Ranges")
     for left, right in zip(old[2], new[2]):
         def change(key):
             a, b = left[key], right[key]
@@ -154,7 +156,7 @@ def compare(before, after):
         note = "single sample" if len(ranges[0]) < 2 else ("overlap" if overlap else "separate")
         name = left["suite"] + " " + label(left).rstrip()
         print(f"{name:<54}{render(left[metric]):>13}{render(right[metric]):>13}{change(metric):>10}"
-              f"{change('p99_ns'):>10}{change('cpu_us_per_query'):>10}{change('rss_mib'):>10}  {note}")
+              f"{change('p99_ns'):>10}{change('p999_ns'):>10}{change('cpu_us_per_query'):>10}{change('rss_mib'):>10}  {note}")
 
 
 def tree_hash(directory, pattern):

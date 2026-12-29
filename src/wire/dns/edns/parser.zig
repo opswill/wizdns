@@ -70,24 +70,18 @@ fn findOptRecord(dns_packet: []const u8) !?OptRecordView {
 
 /// Validates any request OPT record without allocating and returns its EDNS version when present.
 pub fn requestOptVersion(dns_packet: []const u8) !?u8 {
-    const opt = try findOptRecord(dns_packet) orelse return null;
-    var options = OptionIterator.init(opt.rdata);
-    while (try options.next()) |_| {}
-    return @intCast((opt.ttl >> 16) & 0xff);
+    const opt = try parseView(dns_packet, null) orelse return null;
+    return opt.version;
 }
 
 pub fn udpPayloadSizeFromPacket(dns_packet: []const u8) !?u16 {
-    const opt = try findOptRecord(dns_packet) orelse return null;
-    var options = OptionIterator.init(opt.rdata);
-    while (try options.next()) |_| {}
+    const opt = try parseView(dns_packet, null) orelse return null;
     return opt.udp_size;
 }
 
 pub fn extendedRcodeFromPacket(dns_packet: []const u8) !u8 {
-    const opt = try findOptRecord(dns_packet) orelse return 0;
-    var options = OptionIterator.init(opt.rdata);
-    while (try options.next()) |_| {}
-    return @intCast(opt.ttl >> 24);
+    const opt = try parseView(dns_packet, null) orelse return 0;
+    return opt.extended_rcode;
 }
 
 /// Returns null when no OPT record is present.
@@ -95,14 +89,23 @@ pub fn parseEdnsFromPacket(
     dns_packet: []const u8,
     allocator: std.mem.Allocator,
 ) !?types.EdnsOpt {
+    return parseView(dns_packet, allocator);
+}
+
+/// A null allocator retains only the OPT header but still validates every option.
+pub fn parseView(dns_packet: []const u8, allocator: ?std.mem.Allocator) !?types.EdnsOpt {
     const record = try findOptRecord(dns_packet) orelse return null;
+    if (allocator == null) {
+        var it = OptionIterator.init(record.rdata);
+        while (try it.next()) |_| {}
+    }
     return .{
         .udp_size = record.udp_size,
         .extended_rcode = @intCast((record.ttl >> 24) & 0xff),
         .version = @intCast((record.ttl >> 16) & 0xff),
         .dnssec_ok = ((record.ttl >> 15) & 1) == 1,
         .z = @intCast(record.ttl & 0x7fff),
-        .options = try parseEdnsOptions(record.rdata, allocator),
+        .options = if (allocator) |a| try parseEdnsOptions(record.rdata, a) else &.{},
     };
 }
 

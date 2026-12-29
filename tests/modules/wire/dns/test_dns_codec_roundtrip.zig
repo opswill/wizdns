@@ -443,3 +443,27 @@ test "protocol.dns: modifyRdata leaves nonmatching addresses unchanged" {
     try std.testing.expectEqualStrings("1.2.3.4", ip);
     try std.testing.expectEqual(@as(u32, 600), rr.ttl);
 }
+
+test "wire.dns: singleton sections need no heap and multi-record spill rolls back" {
+    const a = std.testing.allocator;
+    const query = try buildQuerySingle(a, 7, "a.long.owner.example.test", 1);
+    defer a.free(query);
+    const single = try dns.buildHostsResponseWithOptions(query, &.{"192.0.2.1"}, 1, .{}, 60, a);
+    defer a.free(single);
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    try parseAndDeinitResponseSections(empty.allocator(), single);
+
+    const ips: [32][]const u8 = @splat("192.0.2.2");
+    const many = try dns.buildHostsResponseWithOptions(query, &ips, 1, .{}, 60, a);
+    defer a.free(many);
+    try std.testing.checkAllAllocationFailures(a, parseAndDeinitResponseSections, .{many});
+    var cache = dns.response_sections.Cache.init(a);
+    defer cache.deinit();
+    for ([_][]const u8{ many, single, many }) |response| {
+        const header = try dns.parseHeader(response);
+        const answers = try cache.getSection(.answer, response, header);
+        try std.testing.expectEqual(header.ancount, answers.len);
+        for (answers) |rr| try std.testing.expectEqualStrings("a.long.owner.example.test", rr.name);
+        cache.reset();
+    }
+}

@@ -6,7 +6,13 @@ const rules_log = @import("logging.zig");
 const logger = @import("../observability/logger.zig");
 const request_ip_match = @import("request_ip_match.zig");
 const request_time_match = @import("request_time_match.zig");
-const RegexStore = @import("regex_store.zig").RegexStore;
+const predicates_mod = @import("predicates.zig");
+pub const Scratch = predicates_mod.Scratch;
+const Predicates = predicates_mod.Predicates;
+const PatternSet = predicates_mod.PatternSet;
+const CompiledDomainMatcher = predicates_mod.CompiledDomainMatcher;
+const CompiledRequestMatch = predicates_mod.CompiledRequestMatch;
+const NO_PROVEN = @import("request_index.zig").NO_PROVEN;
 const packet = @import("../wire/dns/mod.zig");
 const edns = @import("../wire/dns/edns/mod.zig");
 const platform = @import("../platform/mod.zig");
@@ -16,22 +22,17 @@ const ResourceManager = @import("../resources/mod.zig").ResourceManager;
 const SCOPE = "rules.match.request";
 
 /// Marks borrow strings from the configuration.
-pub const MarkList = std.ArrayList([]const u8);
-
-pub fn appendMark(marks: *MarkList, allocator: std.mem.Allocator, mark: []const u8) !void {
-    for (marks.items) |existing| {
-        if (std.mem.eql(u8, existing, mark)) return;
-    }
-    try marks.append(allocator, mark);
-}
+pub const MarkList = std.array_hash_map.String(void);
 
 pub const RequestMatchContext = struct {
+    proven_node: u32 = NO_PROVEN,
     listener_name: ?[]const u8 = null,
     request_id: ?[]const u8 = null,
     result_allocator: ?std.mem.Allocator = null,
     marks: ?*MarkList = null,
     resource_manager: ?*ResourceManager = null,
-    regex_store: ?*const RegexStore = null,
+    predicates: ?*const Predicates = null,
+    scratch: ?*Scratch = null,
     source_addr: ?dns_resolve.Address = null,
     query_domain: ?[]const u8 = null,
     query_domain_lower: ?[]const u8 = null,
@@ -41,66 +42,56 @@ pub const RequestMatchContext = struct {
     request_edns: ?edns.EdnsOpt = null,
 };
 
-pub fn evaluateRequestMatch(
-    match: *const types.RequestMatch,
+pub fn evaluateCompiledRequestMatch(
+    nodes: []const CompiledRequestMatch,
+    node_idx: u32,
     context: *const RequestMatchContext,
     allocator: std.mem.Allocator,
 ) !bool {
-    return switch (match.*) {
-        .@"and" => |conditions| {
-            for (conditions) |*cond| {
-                const result = try evaluateRequestMatch(cond, context, allocator);
-                if (!result) return false;
+    if (context.proven_node == node_idx) return true;
+    return switch (nodes[node_idx]) {
+        .@"and" => |children| {
+            for (children.slice(context.predicates.?.child_indices.items)) |child_idx| {
+                if (!try evaluateCompiledRequestMatch(nodes, child_idx, context, allocator)) return false;
             }
             return true;
         },
-        .@"or" => |conditions| {
-            for (conditions) |*cond| {
-                const result = try evaluateRequestMatch(cond, context, allocator);
-                if (result) return true;
+        .@"or" => |children| {
+            for (children.slice(context.predicates.?.child_indices.items)) |child_idx| {
+                if (try evaluateCompiledRequestMatch(nodes, child_idx, context, allocator)) return true;
             }
             return false;
         },
-        .not => |cond| {
-            const result = try evaluateRequestMatch(cond, context, allocator);
-            return !result;
-        },
-        .rcode => |rcodes| {
+        .not => |child_idx| !try evaluateCompiledRequestMatch(nodes, child_idx, context, allocator),
+        .rcode => |codes| {
             const header = context.request_header orelse return false;
-            return dns_match.matchRcodeList(rcodes, header, null, 0);
+            return codes.matches(header, null, 0);
         },
         .flags => |flags| {
             const header = context.request_header orelse return false;
             return dns_match.matchRequestFlags(flags, header);
         },
-        .listener => |listener_names| {
-            return matchListener(listener_names, context);
-        },
+        .listener => |listener_names| matchListener(listener_names, context),
         .mark => |expected| {
             const marks_ptr = context.marks orelse return false;
-            for (marks_ptr.items) |m| {
-                if (std.mem.eql(u8, m, expected)) return true;
-            }
-            return false;
+            return marks_ptr.contains(expected);
         },
-        .qname => |qname_matcher| {
-            return try matchQueryDomain(&qname_matcher, context, allocator);
+        .qname => |matcher_idx| {
+            const domain = context.query_domain_lower orelse context.query_domain orelse return false;
+            const matcher = &context.predicates.?.domain_matchers.items[matcher_idx];
+            return matchCompiledDomainValue(matcher, domain, .{
+                .normalized = context.query_domain_lower != null,
+                .request_id = context.request_id,
+                .resource_manager = context.resource_manager,
+                .predicates = context.predicates,
+                .scratch = context.scratch,
+            }, allocator);
         },
-        .qtype => |qtypes| {
-            return matchQueryType(qtypes, context);
-        },
-        .source_addr => |sources| {
-            return request_ip_match.matchSourceAddr(sources, context);
-        },
-        .exists => |exists_match| {
-            return matchExists(exists_match, context);
-        },
-        .edns => |edns_match| {
-            return matchEdns(edns_match, context);
-        },
-        .time_range => |ranges| {
-            return try request_time_match.matchTimeRange(ranges);
-        },
+        .qtype => |type_set| type_set.matches(context.query_type orelse return false),
+        .source_addr => |matcher_idx| request_ip_match.matchCompiledSourceAddr(&context.predicates.?.addr_matchers.items[matcher_idx], context),
+        .exists => |exists_match| matchExists(exists_match, context),
+        .edns => |edns_match| matchEdns(edns_match, context),
+        .time_range => |ranges| try request_time_match.matchTimeRange(ranges),
     };
 }
 
@@ -115,38 +106,48 @@ fn matchListener(listener_names: []const []const u8, context: *const RequestMatc
 }
 
 pub const DomainValueMatchContext = struct {
+    normalized: bool = false,
     request_id: ?[]const u8 = null,
     resource_manager: ?*ResourceManager = null,
-    regex_store: ?*const RegexStore = null,
+    predicates: ?*const Predicates = null,
+    scratch: ?*Scratch = null,
 };
 
-pub fn matchQueryDomain(
-    matcher: *const types.DomainMatcher,
-    context: *const RequestMatchContext,
-    allocator: std.mem.Allocator,
-) !bool {
-    const domain = context.query_domain_lower orelse context.query_domain orelse return false;
-    return matchDomainValue(matcher, domain, .{
-        .request_id = context.request_id,
-        .resource_manager = context.resource_manager,
-        .regex_store = context.regex_store,
-    }, allocator);
+fn matchesLinearDomains(values: []const []const u8, domain: []const u8, comptime suffix: bool) bool {
+    for (values) |raw| {
+        const value = if (suffix) trimDomainTrailingDot(raw) else raw;
+        if (domainEql(value, domain)) return true;
+        if (suffix and std.ascii.endsWithIgnoreCase(domain, value)) {
+            const prefix = domain.len - value.len;
+            if ((value.len > 0 and value[0] == '.') or (prefix > 0 and domain[prefix - 1] == '.')) return true;
+        }
+    }
+    return false;
 }
 
-pub fn matchDomainValue(
-    matcher: *const types.DomainMatcher,
+pub fn matchCompiledDomainValue(
+    matcher: *const CompiledDomainMatcher,
     domain: []const u8,
     context: DomainValueMatchContext,
     allocator: std.mem.Allocator,
 ) !bool {
     var stack_buf: [packet.name.MAX_WIRE_BYTES]u8 = undefined;
-    const ctx_domain = try normalizeDomainForMatch(domain, &stack_buf, allocator);
+    const ctx_domain: NormalizedDomainView = if (context.normalized)
+        .{ .value = trimDomainTrailingDot(domain) }
+    else
+        try normalizeDomainForMatch(domain, &stack_buf, allocator);
     defer if (ctx_domain.owned) |owned| allocator.free(owned);
 
-    if (matcher.full) |domains| {
-        for (domains) |d| {
-            if (domainEql(d, ctx_domain.value)) return true;
+    const has_extra_trailing_dot = ctx_domain.value.len > 1 and ctx_domain.value[ctx_domain.value.len - 1] == '.';
+
+    if (matcher.full_set) |set| {
+        if (!has_extra_trailing_dot) {
+            if (set.containsFull(ctx_domain.value)) return true;
+        } else if (matcher.full_raw) |values| {
+            if (matchesLinearDomains(values, ctx_domain.value, false)) return true;
         }
+    } else if (matcher.full_raw) |values| {
+        if (matchesLinearDomains(values, ctx_domain.value, false)) return true;
     }
 
     if (matcher.keyword) |keywords| {
@@ -155,55 +156,42 @@ pub fn matchDomainValue(
         }
     }
 
-    if (matcher.suffix) |suffixes| {
-        for (suffixes) |raw_suffix| {
-            const suffix = trimDomainTrailingDot(raw_suffix);
-            if (domainEql(suffix, ctx_domain.value)) {
-                return true;
-            } else if (std.ascii.endsWithIgnoreCase(ctx_domain.value, suffix)) {
-                const prefix_len = ctx_domain.value.len - suffix.len;
-
-                // A leading dot already supplies the label boundary.
-                if (suffix.len > 0 and suffix[0] == '.') {
-                    return true;
-                }
-
-                if (prefix_len > 0 and ctx_domain.value[prefix_len - 1] == '.') {
-                    return true;
-                }
-            }
+    if (matcher.suffix_set) |set| {
+        if (!has_extra_trailing_dot) {
+            if (set.containsSuffix(ctx_domain.value)) return true;
+        } else if (matcher.suffix_raw) |values| {
+            if (matchesLinearDomains(values, ctx_domain.value, true)) return true;
         }
+    } else if (matcher.suffix_raw) |values| {
+        if (matchesLinearDomains(values, ctx_domain.value, true)) return true;
     }
 
     if (matcher.prefix) |prefixes| {
         for (prefixes) |raw_prefix| {
             const prefix = trimDomainTrailingDot(raw_prefix);
             if (std.ascii.startsWithIgnoreCase(ctx_domain.value, prefix)) {
-                if (prefix.len == ctx_domain.value.len) {
-                    return true;
-                }
-                if (ctx_domain.value.len > prefix.len and ctx_domain.value[prefix.len] == '.') {
-                    return true;
-                }
+                if (prefix.len == ctx_domain.value.len) return true;
+                if (ctx_domain.value.len > prefix.len and ctx_domain.value[prefix.len] == '.') return true;
             }
         }
     }
 
-    if (matcher.regex) |patterns| {
-        const regex_store = context.regex_store orelse return error.UncompiledRegex;
-        if (try regex_store.domain.matchAny(patterns, ctx_domain.value)) return true;
+    if (matcher.regex_codes) |codes| {
+        if (try PatternSet.matchCodes(codes, ctx_domain.value, context.scratch orelse return error.UncompiledRegex)) return true;
     }
 
-    if (matcher.resource) |resource_names| {
+    if (matcher.resource_names) |resource_names| {
         const resources = context.resource_manager orelse {
             rules_log.debugWithOptionalId(SCOPE, context.request_id, "资源管理器未初始化，跳过 resource 匹配", .{});
             return false;
         };
-        for (resource_names) |resource_name| {
+        const bound = if (context.predicates) |store| (if (store.manager == resources) matcher.bound_resources else null) else null;
+        for (resource_names, 0..) |resource_name, i| {
             if (context.request_id) |rid| {
                 logger.debugWithId(SCOPE, rid, "检查资源匹配: domain={s} resource={s}", .{ ctx_domain.value, resource_name });
             }
-            if (try resources.isDomainInResource(resource_name, ctx_domain.value)) {
+            const resource = (if (bound) |refs| refs[i] else resources.getResource(resource_name)) orelse continue;
+            if (try @import("../resources/query/snapshot_match.zig").matchDomain(resources, resource, ctx_domain.value, true)) {
                 if (context.request_id) |rid| {
                     logger.debugWithId(SCOPE, rid, "资源匹配成功: domain={s} resource={s}", .{ ctx_domain.value, resource_name });
                 }
@@ -255,24 +243,12 @@ fn domainContains(domain: []const u8, keyword: []const u8) bool {
     return false;
 }
 
-fn matchQueryType(qtypes: []const []const u8, context: *const RequestMatchContext) bool {
-    const ctx_qtype = context.query_type orelse return false;
-
-    for (qtypes) |qtype_str| {
-        const qtype = packet.rr_types.queryTypeCodeFromString(qtype_str) orelse continue;
-        if (qtype == ctx_qtype) {
-            return true;
-        }
-    }
-    return false;
-}
-
 fn matchExists(
     exists_match: types.RequestExistsMatch,
     context: *const RequestMatchContext,
 ) bool {
     if (exists_match.mark) |should_have_mark| {
-        const has_mark = if (context.marks) |marks_ptr| marks_ptr.items.len > 0 else false;
+        const has_mark = if (context.marks) |marks_ptr| marks_ptr.count() != 0 else false;
         if (has_mark != should_have_mark) return false;
     }
 

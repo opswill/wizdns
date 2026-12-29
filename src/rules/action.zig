@@ -30,6 +30,7 @@ pub const ActionResult = union(enum) {
 };
 
 pub const ModifyContext = struct {
+    compiled_ecs: ?edns.EcsOption = null,
     dns_packet: []const u8,
     edns_opt: ?edns.EdnsOpt,
     allocator: std.mem.Allocator,
@@ -38,10 +39,12 @@ pub const ModifyContext = struct {
 
 /// Each action borrows the previous packet until the replacement and its EDNS view are ready.
 pub const PacketEdits = struct {
+    pub const EdnsParseMode = enum { none, header_only, full };
+
     packet: ?[]u8 = null,
     opt: ?edns.EdnsOpt = null,
 
-    pub fn apply(self: *PacketEdits, action: *const types.ModifyAction, initial: ModifyContext) !bool {
+    pub fn apply(self: *PacketEdits, action: *const types.ModifyAction, initial: ModifyContext, edns_mode: EdnsParseMode) !bool {
         var context = initial;
         if (self.packet) |current| {
             context.dns_packet = current;
@@ -49,7 +52,11 @@ pub const PacketEdits = struct {
         }
         const updated = try executeModifyAction(action, &context) orelse return false;
         errdefer context.allocator.free(updated);
-        const opt = try edns.parseEdnsFromPacket(updated, context.allocator);
+        const opt: ?edns.EdnsOpt = switch (edns_mode) {
+            .none => null,
+            .header_only => try edns.parser.parseView(updated, null),
+            .full => try edns.parseEdnsFromPacket(updated, context.allocator),
+        };
         self.deinit(context.allocator);
         self.* = .{ .packet = updated, .opt = opt };
         return true;
@@ -69,9 +76,7 @@ pub const PacketEdits = struct {
 
 pub fn parseRcode(rcode_str: []const u8) !u8 {
     const trimmed = std.mem.trim(u8, rcode_str, " \t\r\n");
-    // NODATA uses the NOERROR wire code.
-    if (dns_match.isNodataToken(trimmed)) return packet.rcode.NOERROR;
-    if (packet.rcode.parseBaseCode(trimmed)) |rcode| return rcode;
+    if (dns_match.baseCode(trimmed)) |rcode| return rcode;
 
     logger.err(SCOPE, "RCODE 字符串无效: value={s}", .{trimmed});
     return error.InvalidRcode;
@@ -131,8 +136,9 @@ fn applyEdnsOps(
     }
     if (set_ecs) |cidr_str| {
         logger.debugWithId(SCOPE, request_id, "设置 ECS: value={s}", .{cidr_str});
-        const ecs_option = try edns.EcsOption.fromCidr(cidr_str, context.allocator);
-        defer context.allocator.free(ecs_option.address);
+        const compiled = context.compiled_ecs;
+        const ecs_option = compiled orelse try edns.EcsOption.fromCidr(cidr_str, context.allocator);
+        defer if (compiled == null) context.allocator.free(ecs_option.address);
         try edns_builder.setEcs(&ecs_option);
     }
 

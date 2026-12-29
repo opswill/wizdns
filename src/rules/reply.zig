@@ -23,22 +23,23 @@ fn replyFlagsFromConfig(cfg: ?types.ReplyFlags) packet.ReplyFlags {
 
 pub fn buildFromSections(
     rep: types.ReplyAction,
+    compiled_rcode: ?u8,
     current_packet: []const u8,
     qtype: u16,
     allocator: std.mem.Allocator,
 ) ![]u8 {
-    const rcode = try action_mod.parseRcode(rep.rcode);
+    const rcode = compiled_rcode orelse try action_mod.parseRcode(rep.rcode);
 
     const answer_raw = rep.answer orelse &.{};
     const authority_raw = rep.authority orelse &.{};
     const additional_raw = rep.additional orelse &.{};
 
     const answer = try filterZoneRecordsStrict(answer_raw, qtype, allocator);
-    defer allocator.free(answer);
+    defer if (answer.ptr != answer_raw.ptr) allocator.free(answer);
     const authority = try filterZoneRecordsStrict(authority_raw, qtype, allocator);
-    defer allocator.free(authority);
+    defer if (authority.ptr != authority_raw.ptr) allocator.free(authority);
     const additional = try filterZoneRecordsStrict(additional_raw, qtype, allocator);
-    defer allocator.free(additional);
+    defer if (additional.ptr != additional_raw.ptr) allocator.free(additional);
 
     return packet.buildReplyResponse(
         current_packet,
@@ -53,6 +54,7 @@ pub fn buildFromSections(
 
 pub fn buildFromResource(
     resource_manager: ?*ResourceManager,
+    bound_resource: ?*resource_types.Resource,
     rep: types.ReplyAction,
     res_name: []const u8,
     query_domain: []const u8,
@@ -66,15 +68,26 @@ pub fn buildFromResource(
         return error.ResourceManagerNotInitialized;
     };
 
-    const result = res_mgr.buildReplyFromResource(
-        res_name,
-        query_domain,
-        qtype,
-        query_packet,
-        replyFlagsFromConfig(rep.flags),
-        rep.ttl,
-        allocator,
-    ) catch |err| {
+    const result = (if (bound_resource) |resource|
+        res_mgr.buildReplyFromBoundResource(
+            resource,
+            query_domain,
+            qtype,
+            query_packet,
+            replyFlagsFromConfig(rep.flags),
+            rep.ttl,
+            allocator,
+        )
+    else
+        res_mgr.buildReplyFromResource(
+            res_name,
+            query_domain,
+            qtype,
+            query_packet,
+            replyFlagsFromConfig(rep.flags),
+            rep.ttl,
+            allocator,
+        )) catch |err| {
         rules_log.errWithOptionalId(SCOPE, request_id, "reply(resource) 构建失败: resource={s} error={s}", .{ res_name, @errorName(err) });
         return err;
     };
@@ -95,6 +108,10 @@ pub fn buildFromResource(
 
 /// Filters reply records to exact QTYPE matches plus CNAME (or all supported types for ANY).
 fn filterZoneRecordsStrict(records: []const resource_types.ZoneRecord, qtype: u16, allocator: std.mem.Allocator) ![]const resource_types.ZoneRecord {
+    // Borrow the configuration when filtering would copy every record.
+    for (records) |rec| {
+        if (!recordMatchesReply(rec, qtype)) break;
+    } else return records;
     var list = std.ArrayList(resource_types.ZoneRecord).empty;
     errdefer list.deinit(allocator);
 

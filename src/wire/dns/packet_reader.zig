@@ -37,14 +37,20 @@ pub fn parseResourceRecord(
     pos: *usize,
     allocator: std.mem.Allocator,
 ) !types.DnsResourceRecord {
-    const start = pos.*;
-    const name = try reconstructName(packet, pos, allocator);
-    errdefer allocator.free(name);
+    var buf: [@import("name.zig").MAX_TEXT_BYTES]u8 = undefined;
+    var record = try parseResourceRecordInto(packet, pos, &buf);
+    record.name = try allocator.dupe(u8, record.name);
+    return record;
+}
 
+/// The returned owner name borrows name_buf and RDATA borrows the packet.
+pub fn parseResourceRecordInto(packet: []const u8, pos: *usize, name_buf: []u8) !types.DnsResourceRecord {
+    const start = pos.*;
+    const name = try wire_scan.reconstructNameInto(packet, pos, name_buf);
     const rr = try wire_scan.scanRecordAfterName(packet, start, pos);
     const rdata = packet[rr.rdata_start..rr.rdata_end];
     return .{
-        .name = name,
+        .name = name_buf[0..name.len],
         .rtype = rr.rtype,
         .class = rr.class,
         .ttl = rr.ttl,
@@ -167,9 +173,16 @@ fn readQuestion(packet: []const u8, pos: *usize, name_buf: []u8) !types.DnsQuery
     };
 }
 
+pub const ParsedRequestView = struct {
+    header: types.DnsHeader,
+    name: []const u8,
+    qtype: u16,
+    class: u16,
+};
+
 /// Parse the single standard QUERY accepted by the proxy and verify that the
 /// complete packet is structurally accounted for.
-pub fn parseRequestIntoBuffer(packet: []const u8, name_buf: []u8) !types.DnsQueryInfoView {
+pub fn parseRequestWithHeaderIntoBuffer(packet: []const u8, name_buf: []u8) !ParsedRequestView {
     const header = try parseHeader(packet);
     if (header.qr != 0) return error.NotQuery;
     if (header.opcode != 0) return error.UnsupportedOpcode;
@@ -182,5 +195,21 @@ pub fn parseRequestIntoBuffer(packet: []const u8, name_buf: []u8) !types.DnsQuer
     for (0..header.arcount) |_| try wire_scan.skipResourceRecord(packet, &pos);
     if (pos != packet.len) return error.TrailingQueryData;
 
-    return question;
+    return .{
+        .header = header,
+        .name = question.name,
+        .qtype = question.qtype,
+        .class = question.class,
+    };
+}
+
+/// Parse the single standard QUERY accepted by the proxy and verify that the
+/// complete packet is structurally accounted for.
+pub fn parseRequestIntoBuffer(packet: []const u8, name_buf: []u8) !types.DnsQueryInfoView {
+    const parsed = try parseRequestWithHeaderIntoBuffer(packet, name_buf);
+    return .{
+        .name = parsed.name,
+        .qtype = parsed.qtype,
+        .class = parsed.class,
+    };
 }

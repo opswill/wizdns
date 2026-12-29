@@ -7,8 +7,8 @@ CORE = ("core", "rules")
 DIMENSIONS = ("suite", "module", "workload", "unit", "profile", "protocol", "upstream", "workers",
               "clients", "listener_q", "server_u", "inflight_per_client", "backends_before", "backends_after")
 METRICS = ("ns_per_op", "ops_per_second", "success_qps", "cpu_us_per_query", "driver_cpu_us_per_query",
-           "rss_mib", "peak_rss_mib", "p50_ns", "p95_ns", "p99_ns", "max_ns", "rejection_p99_ns",
-           "active_lanes", "connection_reuses", "forwarded", "secondary_queries", "cache_hits",
+           "rss_mib", "peak_rss_mib", "p50_ns", "p95_ns", "p99_ns", "p999_ns", "max_ns", "rejection_p99_ns", "rejection_p999_ns",
+           "active_lanes", "connection_reuses", "forwarded", "secondary_queries", "cache_hits", "packet_hits", "response_hits",
            "request_rules", "response_rules", "median_rejections", "connection_probe_ns")
 COUNTS = ("submitted", "completed", "unfinished", "servfail", "http_errors", "admission_rejections",
           "ingress_drops", "result_drops", "result_rejections", "budget_rejections", "connection_rejections", "stream_rejections", "native_rejections",
@@ -76,7 +76,7 @@ def measurements(row, tick):
     values = dict(median_rejections=row["rejections"], success_qps=row["successes"] * 1e9 / elapsed,
                   forwarded=row["upstream_queries"], secondary_queries=row.get("secondary_queries"),
                   driver_cpu_us_per_query=cpu_cost(row["driver_cpu_ns"] / 1e9, row["queries"], tick))
-    for field in ("p50_ns", "p95_ns", "p99_ns", "max_ns", "rejection_p99_ns", "connection_probe_ns"):
+    for field in ("p50_ns", "p95_ns", "p99_ns", "p999_ns", "max_ns", "rejection_p99_ns", "rejection_p999_ns", "connection_probe_ns"):
         values[field] = row.get(field)
     if row["profile"] == "direct":
         return values
@@ -94,7 +94,9 @@ def measurements(row, tick):
                                         for k, s in new.items()))
     for layer in ("packet", "response"):
         if layer in after.get("cache", {}):
-            values["cache_hits"] = after["cache"][layer]["hits"] - before["cache"][layer]["hits"]
+            hits = after["cache"][layer]["hits"] - before["cache"][layer]["hits"]
+            values[layer + "_hits"] = hits
+            values["cache_hits"] = values.get("cache_hits", 0) + hits
     return values
 
 
@@ -160,12 +162,13 @@ def read_report(path):
                 raise ValueError(f"line {num} has invalid status or duration")
             if row.get("drained") is False or row.get("recovery") is False:
                 raise ValueError(f"line {num} completed despite a failed drain or recovery check")
-            g["samples"].append(measurements(row, meta["cpu_tick_seconds"]))
+            g["samples"].append(dict(sample=index, **measurements(row, meta["cpu_tick_seconds"])))
             g["successes"] += row.get("successes", 0)
             g["rejections"] += row.get("rejections", 0)
     for g in groups.values():
         g["missing"] = meta["samples"] - len(g.pop("seen"))
         g["errors"] = ", ".join(sorted(g["errors"]))
+        g["samples"].sort(key=lambda sample: sample["sample"])
         g["complete"] = len(g["samples"])
         for field in METRICS:
             values = [s[field] for s in g["samples"] if s.get(field) is not None]
@@ -187,6 +190,10 @@ def comparable(old, new):
         for row in (left, right):
             if row["failed"] or row["missing"]:
                 raise ValueError("cannot compare failed or incomplete runs")
-        for field in (*DIMENSIONS, "successes", "rejections", "cache_hits", "request_rules", "response_rules"):
+        for field in (*DIMENSIONS, "successes", "rejections"):
             if left.get(field) != right.get(field):
                 raise ValueError(f"{left['workload']} changed {field}")
+        for a, b in zip(left["samples"], right["samples"]):
+            for field in ("packet_hits", "response_hits", "request_rules", "response_rules"):
+                if a.get(field) != b.get(field):
+                    raise ValueError(f"{left['workload']} sample {a['sample']} changed {field}")

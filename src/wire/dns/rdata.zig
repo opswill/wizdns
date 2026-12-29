@@ -1,7 +1,7 @@
 // DNS record data decoding.
 
 const std = @import("std");
-const packet_parser = @import("packet_reader.zig");
+const wire_scan = @import("wire_scan.zig");
 const packet_types = @import("packet_types.zig");
 
 pub fn rdataOffsetInPacket(rdata: []const u8, packet: []const u8) !usize {
@@ -21,24 +21,21 @@ pub fn extractDomainFromRdata(
     packet: []const u8,
     allocator: std.mem.Allocator,
 ) !?[]u8 {
-    if (rr.rtype == 5 or rr.rtype == 2 or rr.rtype == 12) {
-        var pos = try rdataOffsetInPacket(rr.rdata, packet);
-        return try extractExactDomain(packet, &pos, pos + rr.rdata.len, allocator);
-    }
-
-    if (rr.rtype == 15 and rr.rdata.len > 2) {
-        const rdata_offset = try rdataOffsetInPacket(rr.rdata, packet);
-        var pos = rdata_offset + 2;
-        return try extractExactDomain(packet, &pos, rdata_offset + rr.rdata.len, allocator);
-    }
-
-    return null;
+    var buf: [255]u8 = undefined;
+    const value = try extractDomainInto(rr, packet, &buf) orelse return null;
+    return try allocator.dupe(u8, value);
 }
 
-fn extractExactDomain(packet: []const u8, pos: *usize, end: usize, allocator: std.mem.Allocator) ![]u8 {
-    const domain = try packet_parser.reconstructName(packet, pos, allocator);
-    errdefer allocator.free(domain);
-    if (pos.* != end) return error.InvalidRdataLength;
+pub fn extractDomainInto(rr: *const packet_types.DnsResourceRecord, packet: []const u8, buf: []u8) !?[]const u8 {
+    const skip: usize = switch (rr.rtype) {
+        5, 2, 12 => 0,
+        15 => if (rr.rdata.len > 2) 2 else return null,
+        else => return null,
+    };
+    const offset = try rdataOffsetInPacket(rr.rdata, packet);
+    var pos = offset + skip;
+    const domain = try wire_scan.reconstructNameInto(packet, &pos, buf);
+    if (pos != offset + rr.rdata.len) return error.InvalidRdataLength;
     return domain;
 }
 

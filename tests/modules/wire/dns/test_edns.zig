@@ -58,6 +58,8 @@ test "protocol.edns: modifyEdns + parseEdnsFromPacket + ECS" {
     const resp = try dns.modifyEdns(q, &built, allocator);
     defer allocator.free(resp);
 
+    const summary = (try edns.parser.parseView(resp, null)).?;
+    try std.testing.expect(summary.dnssec_ok and summary.udp_size == 1232 and summary.options.len == 0);
     const parsed = (try edns.parseEdnsFromPacket(resp, allocator)) orelse return error.TestUnexpectedResult;
     defer parsed.deinitView(allocator);
 

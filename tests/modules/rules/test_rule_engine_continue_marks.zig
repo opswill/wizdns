@@ -121,8 +121,8 @@ test "rules.RuleEngine: continue(mark) accumulates mark and allows next rule to 
         else => return error.UnexpectedAction,
     }
 
-    try std.testing.expectEqual(@as(usize, 1), marks.items.len);
-    try std.testing.expectEqualStrings("m1", marks.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), marks.keys().len);
+    try std.testing.expectEqualStrings("m1", marks.keys()[0]);
 }
 
 test "rules.RuleEngine: result allocator owns continue marks" {
@@ -147,7 +147,7 @@ test "rules.RuleEngine: result allocator owns continue marks" {
     };
 
     _ = try engine.evaluateRequest(&ctx);
-    try std.testing.expectEqualStrings("m1", marks.items[0]);
+    try std.testing.expectEqualStrings("m1", marks.keys()[0]);
 }
 
 test "rules.RuleEngine: start_index out of range uses default upstream" {
@@ -511,7 +511,7 @@ test "rules.RuleEngine: continue without mark does not add marks" {
         else => return error.UnexpectedAction,
     }
 
-    try std.testing.expectEqual(@as(usize, 0), marks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), marks.keys().len);
 }
 
 test "rules.RuleEngine: continue(mark) dedupes marks across multiple rules" {
@@ -559,8 +559,8 @@ test "rules.RuleEngine: continue(mark) dedupes marks across multiple rules" {
         else => return error.UnexpectedAction,
     }
 
-    try std.testing.expectEqual(@as(usize, 1), marks.items.len);
-    try std.testing.expectEqualStrings("m1", marks.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), marks.keys().len);
+    try std.testing.expectEqualStrings("m1", marks.keys()[0]);
 }
 
 test "rules.RuleEngine: response binds by matched rule index" {
@@ -640,16 +640,8 @@ test "rules.RuleEngine: malformed response EDNS fails instead of matching as abs
     );
 }
 
-test "rules.RuleEngine: response EDNS allocation failure propagates" {
+test "rules.RuleEngine: response EDNS header needs no allocation and option allocation failure propagates" {
     const allocator = std.testing.allocator;
-    const response_rules = [_]config_types.ResponseRule{.{
-        .match = .{ .rcode = &[_][]const u8{"0"} },
-        .actions = &[_]config_types.Action{.{ .accept = {} }},
-    }};
-    const rules = [_]config_types.Rule{.{ .name = "r1", .request = null, .response = &response_rules }};
-    var engine = try RuleEngine.init(rules[0..], null, allocator);
-    defer engine.deinit();
-
     const query = try buildDnsQuery(allocator, 0x3006, "a.test", 1);
     defer allocator.free(query);
     const response = try dns.buildRejectResponse(query, 0, allocator);
@@ -657,11 +649,25 @@ test "rules.RuleEngine: response EDNS allocation failure propagates" {
     const with_edns = try appendOptRecord(response, allocator, &[_]u8{ 0, 12, 0, 1, 0 });
     defer allocator.free(with_edns);
 
+    const header = try dns.parseHeader(with_edns);
     var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(
-        error.OutOfMemory,
-        engine.evaluateResponse(with_edns, try dns.parseHeader(with_edns), null, null, 0, failing.allocator()),
-    );
+    const reject = &[_]config_types.Action{.{ .reject = .{ .drop = true } }};
+    var summary = try RuleEngine.init(&.{.{ .name = "header", .response = &.{.{
+        .match = .{ .rcode = &.{"0"} },
+        .actions = reject,
+    }} }}, null, allocator);
+    defer summary.deinit();
+    const result = try summary.evaluateResponse(with_edns, header, null, null, 0, failing.allocator());
+    defer result.deinit(failing.allocator());
+    try std.testing.expect(result.action.? == .reject_drop);
+    try std.testing.expect(!failing.has_induced_failure);
+
+    var options = try RuleEngine.init(&.{.{ .name = "options", .response = &.{.{
+        .match = .{ .@"and" = &.{.{ .exists = .{ .edns = .{ .fields = .{ .padding = true } } } }} },
+        .actions = reject,
+    }} }}, null, allocator);
+    defer options.deinit();
+    try std.testing.expectError(error.OutOfMemory, options.evaluateResponse(with_edns, header, null, null, 0, failing.allocator()));
 }
 
 test "rules.RuleEngine: response modify + accept keeps modified_packet" {
@@ -1606,4 +1612,24 @@ test "rules.RuleEngine: response reply flags allow aa/ra/ad/cd" {
         },
         else => return error.UnexpectedAction,
     }
+}
+
+fn checkMarkChain(allocator: std.mem.Allocator) !void {
+    var marks: rules_mod.request_match.MarkList = .empty;
+    defer marks.deinit(allocator);
+    var names: [128][2]u8 = undefined;
+    for (&names, 0..) |*name, i| {
+        name.* = .{ 'm', @intCast(i) };
+        try marks.put(allocator, name, {});
+    }
+    for (&names, 0..) |*name, i| {
+        try std.testing.expect(marks.contains(name));
+        try std.testing.expectEqualStrings(name, marks.keys()[i]);
+    }
+    try marks.put(allocator, "mA", {});
+    try std.testing.expectEqual(names.len, marks.count());
+}
+
+test "rules: growing mark chains retain first insertion order and roll back allocation failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkMarkChain, .{});
 }

@@ -356,12 +356,12 @@ pub const ResourceManager = struct {
     }
 
     pub fn isDomainInResource(self: *ResourceManager, resource_name: []const u8, domain: []const u8) !bool {
-        return snapshot_match.isDomainInResource(self, resource_name, domain);
+        return snapshot_match.matchDomain(self, self.getResource(resource_name) orelse return false, domain, false);
     }
 
     /// Checks whether an IP address matches a resource.
     pub fn isAddrInResource(self: *ResourceManager, resource_name: []const u8, addr: dns_resolve.Address) bool {
-        return snapshot_match.isAddrInResource(self, resource_name, addr);
+        return snapshot_match.matchAddr(self, self.getResource(resource_name) orelse return false, addr);
     }
 
     pub const ResourceReplyPacket = union(enum) {
@@ -382,7 +382,19 @@ pub const ResourceManager = struct {
         allocator: std.mem.Allocator,
     ) !ResourceReplyPacket {
         const resource = self.getResource(resource_name) orelse return error.ResourceNotFound;
+        return self.buildReplyFromBoundResource(resource, query_domain, qtype, query_packet, flags, ttl_override, allocator);
+    }
 
+    pub fn buildReplyFromBoundResource(
+        self: *ResourceManager,
+        resource: *types.Resource,
+        query_domain: []const u8,
+        qtype: u16,
+        query_packet: []const u8,
+        flags: dns_packet.ReplyFlags,
+        ttl_override: ?u32,
+        allocator: std.mem.Allocator,
+    ) !ResourceReplyPacket {
         resource.mutex.lockSharedUncancelable(self.io);
         defer resource.mutex.unlockShared(self.io);
 

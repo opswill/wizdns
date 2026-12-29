@@ -77,3 +77,25 @@ pub fn mergeRangesToSplitAddrRanges(
     }
     return .{ .v4 = v4, .v6 = v6 };
 }
+
+pub fn contains(ranges_v4: []const types.AddrRangeV4, ranges_v6: []const types.AddrRangeV6, ip: @import("../../platform/mod.zig").compat.dns_resolve.IpBytes) bool {
+    if (ip == .ip4) {
+        const query = std.mem.readInt(u32, &ip.ip4, .big);
+        var low: usize = 0;
+        var high = ranges_v4.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (ranges_v4[mid].from <= query) low = mid + 1 else high = mid;
+        }
+        return low != 0 and query <= ranges_v4[low - 1].to;
+    }
+
+    const query_slice = &ip.ip6;
+    var low: usize = 0;
+    var high = ranges_v6.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (std.mem.order(u8, &ranges_v6[mid].from, query_slice) != .gt) low = mid + 1 else high = mid;
+    }
+    return low != 0 and std.mem.order(u8, query_slice, &ranges_v6[low - 1].to) != .gt;
+}

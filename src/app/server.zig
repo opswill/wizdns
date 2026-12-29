@@ -271,9 +271,19 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
         logger.info(SCOPE, "Packet Cache key plan: listener=true source={any} query_variant=true", .{packet_variation.vary_by_source});
     }
 
+    const resolved_forward_targets: []?upstream.Upstream = if (rules_engine) |*engine| blk: {
+        const names = engine.predicates.forward_targets.items;
+        if (names.len == 0) break :blk &.{};
+        const table = try allocator.alloc(?upstream.Upstream, names.len);
+        for (names, table) |name, *slot| slot.* = upstream_map.get(name);
+        break :blk table;
+    } else &.{};
+    defer if (resolved_forward_targets.len > 0) allocator.free(resolved_forward_targets);
+
     var dispatcher = query_mod.Dispatcher{
         .upstream = default_up,
         .upstream_map = &upstream_map,
+        .resolved_forward_targets = resolved_forward_targets,
         .rules_engine = if (rules_engine) |*engine| engine else null,
         .packet_variation = packet_variation,
         .packet_cache = caches.packet,

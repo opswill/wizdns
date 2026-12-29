@@ -497,7 +497,7 @@ test "query.operation: response cache refresh preserves original query and write
     };
     defer dispatcher.refresh_queue.deinit();
 
-    const query = try buildDnsQuery(allocator, 0x1234, "cache-hit.test", 1);
+    const query = try buildDnsQuery(allocator, 0x1234, "Cache-Hit.Test", 1);
     defer allocator.free(query);
     var ctx: u8 = 0;
     var prime_op = operation.Operation.init();

@@ -16,8 +16,8 @@ Run `zig build bench` from the repository root. Zig builds the target binary and
 | `zig build bench -- upstream` | 16 groups | 7 protocols, auto H1/H2 negotiation, and 7 dual-server group strategies |
 | `zig build bench -- cache` | 14 groups | Hit ratios, working sets, eviction, negative caching, expiry, serve-stale, and contention |
 | `zig build bench -- core` | 58 items | Representative operations across 14 source modules |
-| `zig build bench -- rules` | 9 items | 100k-domain index build/lookup, 1k CIDRs, exact/suffix rules, and 100 regexes |
-| `zig build bench -- all` | 246 items | Runs all six regular suites above |
+| `zig build bench -- rules` | 37 items | 100k-domain index, resource and inline CIDRs, 10k-value and multi-step domain rules, mixed suffixes and regex, repeated and distinct resources, mark chains with metrics controls, 10k-key builds, continuation, overlapping suffixes, alternating time zones and response sections |
+| `zig build bench -- all` | 274 items | Runs all six regular suites above |
 | `zig build bench -- pressure` | 129 groups | Overload and recovery tests (exits non-zero if samples fail) |
 
 ### Common Options
@@ -48,12 +48,12 @@ zig build bench -Doptimize=fast -- proxy --samples 5 --queries 1000 --output .zi
 python3 -B tests/bench/report.py compare .zig-cache/before.jsonl .zig-cache/after.jsonl
 ```
 
-The comparator verifies report version, environment metadata, plan, parameters, event backend, and success/reject/cache/rule counts, refusing mismatched or failed runs. Focus on successful QPS, p50/p99 latency, and per-query CPU (μs) for network suites, and per-operation time for module suites.
+The comparator verifies report version, environment metadata, plan, parameters, event backend, and success/reject/cache/rule counts, refusing mismatched or failed runs. Each sample must match its counterpart in Packet and Response Cache hits and request and response rule evaluations. The CSV reports per-layer medians in `packet_hits` and `response_hits`, and the median of per-sample totals in `cache_hits`. Focus on successful QPS, p50/p99/p99.9 latency, and per-query CPU (μs) for network suites, and per-operation time for module suites.
 
 ### Output Format
 
 - **JSONL**: Line 1 records version, host, toolchain, and parameters; line 2 records the execution plan; subsequent lines record each sample (including `/stats` snapshots and forward counts).
-- **CSV (`.summary.csv`)**: Computes median QPS, latency percentiles (p99 equals max when successes < 100), frontend CPU per completed query, and peak RSS (MiB) from complete samples, alongside diagnostic columns (`submitted`, `completed`, `unfinished`, rejections, and queue drops).
+- **CSV (`.summary.csv`)**: Computes median QPS, latency percentiles (nearest rank, with p99 and p99.9 equal to the maximum below 100 and 1000 successes respectively), frontend CPU per completed query, and peak RSS (MiB) from complete samples, alongside diagnostic columns (`submitted`, `completed`, `unfinished`, rejections, and queue drops).
 
 ## 2. Optional Development & Memory Ledger Tools
 

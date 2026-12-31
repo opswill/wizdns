@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const packet_reader = @import("packet_reader.zig");
-const wire_scan = @import("wire_scan.zig");
 const edns_parser = @import("edns/parser.zig");
 const edns_types = @import("edns/types.zig");
 
@@ -16,62 +15,29 @@ pub fn encode(
     transport: TransportProfile,
     out: []u8,
 ) ![]const u8 {
-    const header = try packet_reader.parseHeader(dns_packet);
-    if (header.qdcount != 1) return error.UnsupportedQuestionCount;
-    if (header.ancount != 0 or header.nscount != 0) return error.UnsupportedQuerySection;
+    var name: [@import("name.zig").MAX_PRESENTATION_BYTES]u8 = undefined;
+    const parsed = try packet_reader.readRequestSections(dns_packet, try packet_reader.parseHeader(dns_packet), &name);
+    return encodeParsed(dns_packet, parsed.name, parsed.header.arcount, parsed.opt, transport, out);
+}
 
-    var pos: usize = 12;
-    var name_buf: [255]u8 = undefined;
-    const name = try wire_scan.canonicalNameInto(dns_packet, &pos, &name_buf);
-    // Text query names cannot distinguish a literal dot from a label boundary.
-    var label_pos: usize = 0;
-    while (name[label_pos] != 0) {
-        const end = label_pos + 1 + name[label_pos];
-        if (std.mem.findScalar(u8, name[label_pos + 1 .. end], '.') != null) return error.UncacheableQueryName;
-        label_pos = end;
-    }
-    if (pos + 4 > dns_packet.len) return error.PacketTooShort;
-    pos += 4;
-
+/// The question and OPT summary must refer to the original, unchanged request.
+pub fn encodeParsed(dns_packet: []const u8, name: []const u8, arcount: u16, opt: edns_parser.Summary, transport: TransportProfile, out: []u8) ![]const u8 {
+    if (std.mem.findScalar(u8, name, '\\') != null) return error.UncacheableQueryName;
+    if (arcount != @as(u16, @intFromBool(opt.rdata_start != 0))) return error.UnsupportedAdditionalRecord;
     var writer = std.Io.Writer.fixed(out);
     try writer.writeByte(2);
     try writer.writeInt(u16, std.mem.readInt(u16, dns_packet[2..4], .big), .big);
     try writer.writeByte(@backingInt(transport));
 
-    if (header.arcount == 0) {
-        if (pos != dns_packet.len) return error.TrailingQueryData;
-        try writer.writeByte(0);
-        return writer.buffered();
-    }
-
-    var opt_found = false;
-    for (0..header.arcount) |_| {
-        const owner_is_root = pos < dns_packet.len and dns_packet[pos] == 0;
-        const rr = try wire_scan.scanResourceRecord(dns_packet, &pos);
-        if (rr.rtype != 41) return error.UnsupportedAdditionalRecord;
-        if (!owner_is_root) return error.InvalidEdnsOptName;
-        if (opt_found) return error.DuplicateEdnsOpt;
-        opt_found = true;
-
+    if (opt.view(dns_packet)) |record| {
         try writer.writeByte(1);
-        const ttl = rr.ttl;
-        try writer.writeByte(@intCast((ttl >> 16) & 0xff));
-        try writer.writeByte(@intCast((ttl >> 24) & 0xff));
-        try writer.writeInt(u16, @intCast(ttl & 0xffff), .big);
-        try writer.writeInt(u16, if (transport == .datagram) @max(rr.class, 512) else 0, .big);
-
-        var options = edns_parser.OptionIterator.init(dns_packet[rr.rdata_start..rr.rdata_end]);
-        var has_padding = false;
-        var has_cookie = false;
+        try writer.writeByte(record.version);
+        try writer.writeByte(record.extended_rcode);
+        try writer.writeInt(u16, (@as(u16, @intFromBool(record.dnssec_ok)) << 15) | record.z, .big);
+        try writer.writeInt(u16, if (transport == .datagram) @max(record.udp_size, 512) else 0, .big);
+        var options = edns_parser.OptionIterator.init(record.raw_options);
         while (try options.next()) |option| {
-            if (option.code == .PADDING) {
-                has_padding = true;
-                continue;
-            }
-            if (option.code == .COOKIE) {
-                has_cookie = true;
-                continue;
-            }
+            if (option.code == .PADDING or option.code == .COOKIE) continue;
             try writer.writeInt(u16, option.code.toU16(), .big);
             try writer.writeInt(u16, @intCast(option.data.len), .big);
             if (option.code == .CLIENT_SUBNET) {
@@ -80,18 +46,15 @@ pub fn encode(
                 try writer.writeAll(option.data);
             }
         }
-        if (has_padding) {
+        if (record.presence.padding) {
             try writer.writeInt(u16, edns_types.OptionCode.PADDING.toU16(), .big);
             try writer.writeInt(u16, 0, .big);
         }
-        if (has_cookie) {
+        if (record.presence.cookie) {
             try writer.writeInt(u16, edns_types.OptionCode.COOKIE.toU16(), .big);
             try writer.writeInt(u16, 0, .big);
         }
-    }
-
-    if (pos != dns_packet.len) return error.TrailingQueryData;
-    if (!opt_found) try writer.writeByte(0);
+    } else try writer.writeByte(0);
     return writer.buffered();
 }
 

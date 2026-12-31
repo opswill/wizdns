@@ -18,7 +18,6 @@ const ResourceManager = @import("../resources/mod.zig").ResourceManager;
 const SCOPE = "rules.engine";
 
 pub const RuleEngine = struct {
-    rules: []const types.Rule,
     resource_manager: ?*ResourceManager,
     allocator: std.mem.Allocator,
     request_index: request_index_mod.RequestIndex,
@@ -29,12 +28,11 @@ pub const RuleEngine = struct {
         resource_manager: ?*ResourceManager,
         allocator: std.mem.Allocator,
     ) !RuleEngine {
-        var predicates = try predicates_mod.Predicates.build(allocator, rules, resource_manager);
-        errdefer predicates.deinit();
-        const request_index = try request_index_mod.RequestIndex.build(allocator, rules, &predicates);
+        var request_index = request_index_mod.RequestIndex{ .allocator = allocator };
+        errdefer request_index.deinit();
+        const predicates = try predicates_mod.Predicates.build(allocator, rules, resource_manager, &request_index);
 
         const engine = RuleEngine{
-            .rules = rules,
             .resource_manager = resource_manager,
             .allocator = allocator,
             .request_index = request_index,
@@ -63,19 +61,21 @@ pub const RuleEngine = struct {
         context: *const request_match.RequestMatchContext,
         start_index: ?usize,
     ) !RequestEvalResult {
-        var checked = context.*;
+        if (context.query_domain_lower) |domain| {
+            if (request_match.hasUpperAscii(domain))
+                return @call(.never_inline, evaluateMixedCase, .{ self, context, start_index, domain });
+        }
+        return self.evaluateNormalizedRequestFromIndex(context, start_index);
+    }
+
+    fn evaluateMixedCase(self: *RuleEngine, context: *const request_match.RequestMatchContext, start_index: ?usize, domain: []const u8) !RequestEvalResult {
         var lower_buf: [packet.name.MAX_WIRE_BYTES]u8 = undefined;
-        if (checked.query_domain_lower) |domain| {
-            for (domain) |ch| {
-                if (!std.ascii.isUpper(ch)) continue;
-                if (domain.len <= lower_buf.len) {
-                    checked.query_domain_lower = std.ascii.lowerString(&lower_buf, domain);
-                } else {
-                    checked.query_domain = domain;
-                    checked.query_domain_lower = null;
-                }
-                break;
-            }
+        var checked = context.*;
+        if (domain.len <= lower_buf.len) {
+            checked.query_domain_lower = std.ascii.lowerString(&lower_buf, domain);
+        } else {
+            checked.query_domain = domain;
+            checked.query_domain_lower = null;
         }
         return self.evaluateNormalizedRequestFromIndex(&checked, start_index);
     }
@@ -85,7 +85,7 @@ pub const RuleEngine = struct {
         const request_id = context.request_id;
         const result_allocator = context.result_allocator orelse self.allocator;
 
-        if (self.rules.len == 0) {
+        if (self.predicates.rules.len == 0) {
             rules_log.debugWithOptionalId(SCOPE, request_id, "未配置规则: action=use_default_upstream", .{});
             return .{ .action = .{ .forward = .{ .default = {} } } };
         }
@@ -93,34 +93,28 @@ pub const RuleEngine = struct {
         metrics_observe.noteRuleEvaluation(.request);
 
         const start_idx = start_index orelse 0;
-        if (start_idx >= self.rules.len) {
+        if (start_idx >= self.predicates.rules.len) {
             rules_log.debugWithOptionalId(SCOPE, request_id, "起始规则索引越界: action=use_default_upstream", .{});
             return .{ .action = .{ .forward = .{ .default = {} } } };
         }
 
-        var scratch: predicates_mod.Scratch = .{};
-        defer scratch.deinit();
-        var match_context = context.*;
-        match_context.scratch = &scratch;
-        match_context.predicates = &self.predicates;
-
         var candidates: request_index_mod.SmallCandidateSet = .{};
-        if (!self.request_index.populateCandidates(&candidates, &match_context, start_idx)) {
-            return @call(.never_inline, evaluateWithLargeCandidates, .{ self, &match_context, start_idx, result_allocator });
+        if (!self.request_index.populateCandidates(&candidates, context, start_idx)) {
+            return @call(.never_inline, evaluateWithLargeCandidates, .{ self, context, start_idx, result_allocator });
         }
-        return self.runCandidates(&candidates, &match_context, result_allocator);
+        return self.runCandidates(&candidates, context, result_allocator);
     }
 
     fn evaluateWithLargeCandidates(
         self: *const RuleEngine,
-        match_context: *request_match.RequestMatchContext,
+        context: *const request_match.RequestMatchContext,
         start_idx: usize,
         result_allocator: std.mem.Allocator,
     ) !RequestEvalResult {
         var candidates: request_index_mod.CandidateSet = .{};
-        const ok = self.request_index.populateCandidates(&candidates, match_context, start_idx);
+        const ok = self.request_index.populateCandidates(&candidates, context, start_idx);
         std.debug.assert(ok);
-        return self.runCandidates(&candidates, match_context, result_allocator);
+        return self.runCandidates(&candidates, context, result_allocator);
     }
 
     pub fn hasResponseRules(self: *const RuleEngine, rule_index: ?usize) bool {
@@ -132,11 +126,19 @@ pub const RuleEngine = struct {
     fn runCandidates(
         self: *const RuleEngine,
         candidates: anytype,
-        match_context: *request_match.RequestMatchContext,
+        context: *const request_match.RequestMatchContext,
         result_allocator: std.mem.Allocator,
     ) !RequestEvalResult {
-        const request_id = match_context.request_id;
-        const nodes = self.predicates.request_nodes.items;
+        const request_id = context.request_id;
+        if (candidates.count == 0) return noMatch(request_id);
+        var evaluation = request_match.Evaluation{
+            .context = context,
+            .predicates = &self.predicates,
+            .allocator = result_allocator,
+        };
+        defer evaluation.scratch.deinit();
+        var counts = metrics_observe.RequestCounts.init();
+        defer counts.publish();
         const all_steps = self.predicates.request_steps.items;
         const all_actions = self.predicates.actions.items;
         const compiled_rules = self.predicates.rules;
@@ -144,24 +146,20 @@ pub const RuleEngine = struct {
         while (candidates.next()) |candidate| {
             const step = &all_steps[candidate.step_flat_index];
 
-            match_context.proven_node = candidate.proven_node;
-            const matched = try request_match.evaluateCompiledRequestMatch(
-                nodes,
-                step.root_node,
-                match_context,
-                result_allocator,
-            );
+            if (try evaluation.matchesStep(step.root_node, candidate.proven_node)) {
+                counts.match(candidate.rule_index);
+                rules_log.debugWithOptionalId(SCOPE, request_id, "请求匹配规则: rule={s} rule_index={d} step_index={d}", .{ compiled_rules[candidate.rule_index].name, candidate.rule_index + 1, step.step_index + 1 });
 
-            if (matched) {
-                metrics_observe.noteRuleMatched(.request, step.rule_index);
-                rules_log.debugWithOptionalId(SCOPE, request_id, "请求匹配规则: rule={s} rule_index={d} step_index={d}", .{ compiled_rules[step.rule_index].name, step.rule_index + 1, step.step_index + 1 });
-
-                const outcome = try request_actions.process(result_allocator, self.resource_manager, step.actions.slice(all_actions), match_context);
+                const outcome = try request_actions.process(&evaluation, self.resource_manager, step.actions.slice(all_actions));
 
                 if (outcome.continue_rule) {
-                    candidates.skipRule(step.rule_index);
-                    if (outcome.has_mark and !candidates.has_mark_fallback) {
-                        self.request_index.activateMarkFallback(candidates, step.rule_index);
+                    counts.continued += 1;
+                    // next() consumed every copy of this step. Each rule starts at step zero.
+                    const next_step = @as(usize, candidate.step_flat_index) + 1;
+                    if (next_step < all_steps.len and all_steps[next_step].step_index != 0)
+                        candidates.skipRule(candidate.rule_index);
+                    if (outcome.first_mark) {
+                        candidates.addMarkFallback(self.request_index.mark_fallback.items, candidate.rule_index);
                     }
                     continue;
                 }
@@ -170,13 +168,17 @@ pub const RuleEngine = struct {
                     return .{
                         .action = action,
                         .modified_packet = outcome.modified_packet,
-                        .matched_rule_index = step.rule_index,
+                        .matched_rule_index = candidate.rule_index,
                         .forward_target_index = outcome.forward_target_index,
                     };
                 }
             }
         }
 
+        return noMatch(request_id);
+    }
+
+    fn noMatch(request_id: ?[]const u8) RequestEvalResult {
         rules_log.debugWithOptionalId(SCOPE, request_id, "请求未匹配规则: action=use_default_upstream", .{});
         metrics_observe.noteRuleNoMatch(.request);
         return .{ .action = .{ .forward = .{ .default = {} } } };
@@ -191,6 +193,20 @@ pub const RuleEngine = struct {
         rule_index: ?usize,
         result_allocator: std.mem.Allocator,
     ) !eval_types.ResponseEvalResult {
+        return self.evaluateResponseWithLayout(response_packet, response_header, original_query_packet, request_id, rule_index, result_allocator, null);
+    }
+
+    /// The layout must belong to this exact unmodified response.
+    pub fn evaluateResponseWithLayout(
+        self: *const RuleEngine,
+        response_packet: []const u8,
+        response_header: packet.DnsHeader,
+        original_query_packet: ?[]const u8,
+        request_id: ?[]const u8,
+        rule_index: ?usize,
+        result_allocator: std.mem.Allocator,
+        layout: ?packet.response_validation.Layout,
+    ) !eval_types.ResponseEvalResult {
         const idx = rule_index orelse return .{};
         if (idx >= self.predicates.rules.len) return .{};
         const rule = &self.predicates.rules[idx];
@@ -198,8 +214,13 @@ pub const RuleEngine = struct {
 
         var scratch: predicates_mod.Scratch = .{};
         defer scratch.deinit();
-        const opt = try edns_mod.parser.parseView(response_packet, if (self.predicates.needsResponseOptions(idx)) result_allocator else null);
-        defer if (opt) |view| view.deinitView(result_allocator);
+        // Initialize in place so the unused name and record buffers are not copied.
+        var parse_cache: packet.response_sections.Cache = .{ .allocator = result_allocator };
+        defer parse_cache.deinit();
+        const opt = if (layout) |info| blk: {
+            for (info.offsets, 0..) |offset, i| parse_cache.offsets[i] = offset;
+            break :blk info.opt.view(response_packet);
+        } else try edns_mod.parser.parseViewWithOffsets(response_packet, null, &parse_cache.offsets);
         const context = response_match.ResponseMatchContext{
             .request_id = request_id,
             .resource_manager = self.resource_manager,
@@ -211,8 +232,6 @@ pub const RuleEngine = struct {
         };
 
         metrics_observe.noteRuleEvaluation(.response);
-        var parse_cache = packet.response_sections.Cache.init(result_allocator);
-        defer parse_cache.deinit();
         const nodes = self.predicates.response_nodes.items;
         const steps = rule.response_steps.slice(self.predicates.response_steps.items);
         const all_actions = self.predicates.actions.items;

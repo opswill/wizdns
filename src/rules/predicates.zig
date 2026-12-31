@@ -9,6 +9,7 @@ const Prefix = @import("../wire/ip_prefix.zig").IpPrefix;
 const Split = @import("../resources/types.zig").SplitAddrRanges;
 const packet = @import("../wire/dns/mod.zig");
 const request_match = @import("request_match.zig");
+const time_match = @import("request_time_match.zig");
 const request_index = @import("request_index.zig");
 const ResourceManager = @import("../resources/manager.zig").ResourceManager;
 const Resource = @import("../resources/types.zig").Resource;
@@ -68,7 +69,7 @@ pub const CompiledDomainMatcher = struct {
     suffix_raw: ?[]const []const u8 = null,
     suffix_set: ?*const DomainSet = null,
     prefix: ?[]const []const u8 = null,
-    regex_codes: ?[]const *pcre2.pcre2_code = null,
+    regex_codes: ?[]const Pattern = null,
     resource_names: ?[]const []const u8 = null,
     bound_resources: ?[]const ?*Resource = null,
 };
@@ -83,7 +84,7 @@ pub const CompiledAddrMatcher = struct {
 pub const CompiledTextMatcher = struct {
     full: ?[]const []const u8 = null,
     keyword: ?[]const []const u8 = null,
-    regex_codes: ?[]const *pcre2.pcre2_code = null,
+    regex_codes: ?[]const Pattern = null,
 };
 
 pub const CompiledRdataMatcher = struct {
@@ -98,6 +99,26 @@ pub const CompiledRRMatch = struct {
     rdata: ?CompiledRdataMatcher = null,
 };
 
+pub const CompiledMark = struct {
+    name: []const u8,
+    hash_code: u32,
+
+    fn init(name: []const u8) CompiledMark {
+        return .{ .name = name, .hash_code = std.array_hash_map.hashString(name) };
+    }
+
+    // Match the string map's hash and equality, including marks supplied by response actions.
+    pub const Lookup = struct {
+        pub fn hash(_: Lookup, mark: *const CompiledMark) u32 {
+            return mark.hash_code;
+        }
+
+        pub fn eql(_: Lookup, mark: *const CompiledMark, key: []const u8, _: usize) bool {
+            return std.mem.eql(u8, mark.name, key);
+        }
+    };
+};
+
 pub const CompiledRequestMatch = union(enum) {
     @"and": Span,
     @"or": Span,
@@ -105,13 +126,13 @@ pub const CompiledRequestMatch = union(enum) {
     rcode: dns_match.Rcodes,
     flags: types.RequestFlags,
     listener: []const []const u8,
-    mark: []const u8,
+    mark: CompiledMark,
     qname: u32,
     qtype: TypeSet,
     source_addr: u32,
     exists: types.RequestExistsMatch,
     edns: types.EdnsValueMatch,
-    time_range: []const types.TimeRange,
+    time_range: Span,
 };
 
 pub const CompiledResponseMatch = union(enum) {
@@ -127,7 +148,7 @@ pub const CompiledResponseMatch = union(enum) {
 };
 
 pub const CompiledAction = union(enum) {
-    @"continue": ?[]const u8,
+    @"continue": ?CompiledMark,
     forward: struct { upstream: []const u8, target_index: u32 },
     reject_drop: void,
     reject_rcode: struct { token: []const u8, code: ?u8 },
@@ -138,10 +159,8 @@ pub const CompiledAction = union(enum) {
 };
 
 pub const CompiledRequestStep = struct {
-    rule_index: u32,
     step_index: u32,
     root_node: u32,
-    gate_node: u32 = request_index.NO_PROVEN,
     actions: Span,
 };
 
@@ -152,28 +171,55 @@ pub const CompiledResponseStep = struct {
 
 pub const CompiledRule = struct {
     name: []const u8,
-    request_steps: Span = .{},
     response_steps: Span = .{},
 };
 
+const Pattern = struct {
+    code: *pcre2.pcre2_code,
+    prefix: []const u8,
+
+    // Only plain anchored DNS literals qualify. PCRE2 still decides every possible hit.
+    fn domainPrefix(pattern: []const u8) []const u8 {
+        if (pattern.len < 3 or pattern[0] != '^' or pattern[pattern.len - 1] != '$') return "";
+        const body = pattern[1 .. pattern.len - 1];
+        var end = body.len;
+        var i: usize = 0;
+        while (i < body.len) {
+            const ch = body[i];
+            if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_') {
+                i += 1;
+                continue;
+            }
+            end = @min(end, i);
+            if (std.mem.startsWith(u8, body[i..], "\\.")) {
+                i += 2;
+            } else if (std.mem.startsWith(u8, body[i..], "[.]")) {
+                i += 3;
+            } else return "";
+        }
+        return body[0..end];
+    }
+};
+
 pub const PatternSet = struct {
-    owned_batches: std.ArrayList([]*pcre2.pcre2_code) = .empty,
+    owned_batches: std.ArrayList([]Pattern) = .empty,
     entries: std.StringHashMapUnmanaged(*pcre2.pcre2_code) = .empty,
 
-    fn add(self: *PatternSet, allocator: std.mem.Allocator, patterns: []const []const u8, comptime compile: anytype) ![]const *pcre2.pcre2_code {
+    fn add(self: *PatternSet, allocator: std.mem.Allocator, patterns: []const []const u8, comptime compile: anytype) ![]const Pattern {
         if (patterns.len == 0) return &.{};
-        const codes = try allocator.alloc(*pcre2.pcre2_code, patterns.len);
+        const codes = try allocator.alloc(Pattern, patterns.len);
         errdefer allocator.free(codes);
         for (patterns, codes) |pattern, *slot| {
+            slot.prefix = if (comptime compile == pcre2.compileDomainCode) Pattern.domainPrefix(pattern) else "";
             if (self.entries.get(pattern)) |code| {
-                slot.* = code;
+                slot.code = code;
                 continue;
             }
             var diagnostic: pcre2.CompileDiagnostic = .{};
             const code = try compile(pattern, &diagnostic);
             errdefer pcre2.pcre2_code_free_8(code);
             try self.entries.put(allocator, pattern, code);
-            slot.* = code;
+            slot.code = code;
         }
         try self.owned_batches.append(allocator, codes);
         return codes;
@@ -187,11 +233,11 @@ pub const PatternSet = struct {
         self.entries.deinit(allocator);
     }
 
-    pub fn matchCodes(codes: []const *pcre2.pcre2_code, subject: []const u8, scratch: *Scratch) !bool {
-        if (codes.len == 0) return false;
-        if (scratch.state == null) scratch.state = try pcre2.MatchScratch.init();
-        for (codes) |code| {
-            if (try scratch.state.?.match(code, subject)) return true;
+    pub fn matchCodes(codes: []const Pattern, subject: []const u8, scratch: *Scratch) !bool {
+        for (codes) |pattern| {
+            if (pattern.prefix.len != 0 and !std.ascii.startsWithIgnoreCase(subject, pattern.prefix)) continue;
+            if (scratch.state == null) scratch.state = try pcre2.MatchScratch.init();
+            if (try scratch.state.?.match(pattern.code, subject)) return true;
         }
         return false;
     }
@@ -204,6 +250,7 @@ pub const Predicates = struct {
     request_steps: std.ArrayList(CompiledRequestStep) = .empty,
     response_steps: std.ArrayList(CompiledResponseStep) = .empty,
     actions: std.ArrayList(CompiledAction) = .empty,
+    time_transitions: std.ArrayList(time_match.Transition) = .empty,
     child_indices: std.ArrayList(u32) = .empty,
     request_nodes: std.ArrayList(CompiledRequestMatch) = .empty,
     response_nodes: std.ArrayList(CompiledResponseMatch) = .empty,
@@ -217,17 +264,18 @@ pub const Predicates = struct {
     owned_types: std.ArrayList([]u16) = .empty,
     owned_bindings: std.ArrayList([]?*Resource) = .empty,
     owned_ecs: std.ArrayList([]const u8) = .empty,
-    request_options: bool = false,
-    response_options: std.bit_set.Dynamic = .{},
+    vary_by_source: bool = false,
     domain: PatternSet = .{},
     text: PatternSet = .{},
 
-    pub fn build(allocator: std.mem.Allocator, rules: []const types.Rule, manager: ?*ResourceManager) !Predicates {
+    pub fn build(allocator: std.mem.Allocator, rules: []const types.Rule, manager: ?*ResourceManager, index: *request_index.RequestIndex) !Predicates {
         var store = Predicates{
             .allocator = allocator,
             .manager = if (manager != null and manager.?.frozen.load(.acquire)) manager else null,
         };
         errdefer store.deinit();
+        var targets: std.StringHashMapUnmanaged(u32) = .empty;
+        defer targets.deinit(allocator);
 
         if (rules.len > 0) {
             store.rules = try allocator.alloc(CompiledRule, rules.len);
@@ -236,54 +284,49 @@ pub const Predicates = struct {
             }
         }
 
+        var qtype_only = true;
         for (rules, 0..) |*rule, idx| {
             if (rule.request) |request_rules| {
-                const start: u32 = @intCast(store.request_steps.items.len);
                 try store.request_steps.ensureUnusedCapacity(allocator, request_rules.len);
                 for (request_rules, 0..) |*step, step_idx| {
-                    const gate = request_index.extractGate(&step.match, true);
+                    const gate = request_index.extractGate(&step.match);
+                    if (gate == null or gate.?.* != .qtype) qtype_only = false;
                     var gate_node: u32 = request_index.NO_PROVEN;
                     const root_node = try store.compileRequestMatch(&step.match, gate, false, &gate_node);
-                    const actions = try store.compileActions(step.actions, &store.request_options);
-                    try store.request_steps.append(allocator, .{
-                        .rule_index = @intCast(idx),
+                    const actions = try store.compileActions(&targets, step.actions);
+                    try index.addStep(gate, @intCast(idx), @intCast(store.request_steps.items.len), gate_node);
+                    store.request_steps.appendAssumeCapacity(.{
                         .step_index = @intCast(step_idx),
                         .root_node = root_node,
-                        .gate_node = gate_node,
                         .actions = actions,
                     });
                 }
-                store.rules[idx].request_steps = .{ .start = start, .len = @intCast(request_rules.len) };
             }
             if (rule.response) |response_rules| {
-                var needs_options = false;
                 const start: u32 = @intCast(store.response_steps.items.len);
                 try store.response_steps.ensureUnusedCapacity(allocator, response_rules.len);
                 for (response_rules) |*step| {
-                    const root_node = try store.compileResponseMatch(&step.match, &needs_options);
-                    const actions = try store.compileActions(step.actions, &needs_options);
-                    try store.response_steps.append(allocator, .{
+                    const root_node = try store.compileResponseMatch(&step.match);
+                    const actions = try store.compileActions(&targets, step.actions);
+                    store.response_steps.appendAssumeCapacity(.{
                         .root_node = root_node,
                         .actions = actions,
                     });
-                }
-                if (needs_options) {
-                    if (store.response_options.bit_length == 0) {
-                        store.response_options = try std.bit_set.Dynamic.initEmpty(allocator, rules.len);
-                    }
-                    store.response_options.set(idx);
                 }
                 store.rules[idx].response_steps = .{ .start = start, .len = @intCast(response_rules.len) };
             }
         }
+        // Only steps with an indexed domain gate enter qname_fallback.
+        index.qtype_only = qtype_only and index.qtype.count() != 0;
+        index.domain_only = index.qname_fallback.items.len == store.request_steps.items.len;
         return store;
     }
 
     pub fn deinit(self: *Predicates) void {
-        self.response_options.deinit(self.allocator);
         self.request_steps.deinit(self.allocator);
         self.response_steps.deinit(self.allocator);
         self.actions.deinit(self.allocator);
+        self.time_transitions.deinit(self.allocator);
         self.child_indices.deinit(self.allocator);
         for (self.owned_domain_sets.items) |set| {
             set.map.deinit(self.allocator);
@@ -315,30 +358,21 @@ pub const Predicates = struct {
         self.* = .{ .allocator = self.allocator, .manager = null };
     }
 
-    pub fn needsResponseOptions(self: *const Predicates, idx: usize) bool {
-        return self.response_options.bit_length != 0 and self.response_options.isSet(idx);
-    }
-
-    fn internForwardTarget(self: *Predicates, name: []const u8) !u32 {
-        for (self.forward_targets.items, 0..) |existing, i| {
-            if (std.mem.eql(u8, existing, name)) return @intCast(i);
-        }
-        const idx: u32 = @intCast(self.forward_targets.items.len);
-        try self.forward_targets.append(self.allocator, name);
-        return idx;
-    }
-
-    fn compileActions(self: *Predicates, actions: []const types.Action, needs_options: *bool) !Span {
+    fn compileActions(self: *Predicates, targets: *std.StringHashMapUnmanaged(u32), actions: []const types.Action) !Span {
         if (actions.len == 0) return .{};
         const start: u32 = @intCast(self.actions.items.len);
         try self.actions.ensureUnusedCapacity(self.allocator, actions.len);
         for (actions, 0..) |*action, i| {
             const compiled: CompiledAction = switch (action.*) {
-                .@"continue" => |cont| .{ .@"continue" = cont.mark },
-                .forward => |fwd| .{ .forward = .{
-                    .upstream = fwd.upstream,
-                    .target_index = try self.internForwardTarget(fwd.upstream),
-                } },
+                .@"continue" => |cont| .{ .@"continue" = if (cont.mark) |mark| CompiledMark.init(mark) else null },
+                .forward => |fwd| blk: {
+                    const entry = try targets.getOrPut(self.allocator, fwd.upstream);
+                    if (!entry.found_existing) {
+                        entry.value_ptr.* = @intCast(self.forward_targets.items.len);
+                        try self.forward_targets.append(self.allocator, fwd.upstream);
+                    }
+                    break :blk .{ .forward = .{ .upstream = fwd.upstream, .target_index = entry.value_ptr.* } };
+                },
                 .accept => .accept,
                 .reject => |rej| if (rej.drop orelse false)
                     .reject_drop
@@ -353,11 +387,9 @@ pub const Predicates = struct {
                 } },
                 .modify => |*mod| blk: {
                     var compiled_ecs: ?packet.edns.EcsOption = null;
-                    if (mod.remove) |rem| needs_options.* = needs_options.* or rem.edns_ecs;
                     if (mod.set) |set| {
                         if (set.edns) |edns| {
                             if (edns.ecs) |cidr| {
-                                needs_options.* = true;
                                 // Invalid actions must still fail only when reached.
                                 if (packet.edns.EcsOption.fromCidr(cidr, self.allocator)) |ecs| {
                                     errdefer self.allocator.free(ecs.address);
@@ -380,7 +412,7 @@ pub const Predicates = struct {
                     break :blk .{ .modify = .{ .action = mod, .ecs = compiled_ecs, .has_following_modify = has_following_modify } };
                 },
             };
-            try self.actions.append(self.allocator, compiled);
+            self.actions.appendAssumeCapacity(compiled);
         }
         return .{ .start = start, .len = @intCast(actions.len) };
     }
@@ -471,27 +503,11 @@ pub const Predicates = struct {
                     set.has_bare = true;
                 }
             }
-            const key = try self.lowerDomainKey(&set.map, trimmed);
-            try set.map.put(self.allocator, key, {});
+            const key = try request_match.lowerDomainKey(self.allocator, &self.owned_strings, &set.map, trimmed);
+            set.map.putAssumeCapacity(key, {});
         }
         try self.owned_domain_sets.append(self.allocator, set);
         return set;
-    }
-
-    fn lowerDomainKey(self: *Predicates, map: *const std.StringHashMapUnmanaged(void), trimmed: []const u8) ![]const u8 {
-        for (trimmed) |ch| {
-            if (std.ascii.isUpper(ch)) break;
-        } else return trimmed;
-
-        var buf: [packet.name.MAX_WIRE_BYTES]u8 = undefined;
-        const owned = if (trimmed.len <= buf.len) blk: {
-            const lower = std.ascii.lowerString(&buf, trimmed);
-            if (map.getKey(lower)) |existing| return existing;
-            break :blk try self.allocator.dupe(u8, lower);
-        } else try std.ascii.allocLowerString(self.allocator, trimmed);
-        errdefer self.allocator.free(owned);
-        try self.owned_strings.append(self.allocator, owned);
-        return owned;
     }
 
     fn compileDomainMatcher(self: *Predicates, matcher: types.DomainMatcher, skip_sets: bool) !CompiledDomainMatcher {
@@ -544,12 +560,12 @@ pub const Predicates = struct {
         return .{ .start = start, .len = @intCast(children.len) };
     }
 
-    fn compileResponseChildren(self: *Predicates, children: []const types.ResponseMatch, needs_options: *bool) anyerror!Span {
+    fn compileResponseChildren(self: *Predicates, children: []const types.ResponseMatch) anyerror!Span {
         if (children.len == 0) return .{};
         const start: u32 = @intCast(self.child_indices.items.len);
         try self.child_indices.resize(self.allocator, start + children.len);
         for (children, 0..) |*child, i| {
-            const child_idx = try self.compileResponseMatch(child, needs_options);
+            const child_idx = try self.compileResponseMatch(child);
             self.child_indices.items[start + i] = child_idx;
         }
         return .{ .start = start, .len = @intCast(children.len) };
@@ -565,7 +581,7 @@ pub const Predicates = struct {
             .rcode => |names| .{ .rcode = dns_match.Rcodes.compile(names) },
             .flags => |flags| .{ .flags = flags },
             .listener => |listeners| .{ .listener = listeners },
-            .mark => |mark| .{ .mark = mark },
+            .mark => |mark| .{ .mark = CompiledMark.init(mark) },
             .qname => |domain| blk: {
                 const m = try self.compileDomainMatcher(domain, skip_sets);
                 const m_idx: u32 = @intCast(self.domain_matchers.items.len);
@@ -574,19 +590,19 @@ pub const Predicates = struct {
             },
             .qtype => |names| .{ .qtype = try self.compileTypes(names) },
             .source_addr => |addr| blk: {
+                self.vary_by_source = true;
                 const m = try self.compileAddrMatcher(addr);
                 const m_idx: u32 = @intCast(self.addr_matchers.items.len);
                 try self.addr_matchers.append(self.allocator, m);
                 break :blk .{ .source_addr = m_idx };
             },
-            .exists => |exists| blk: {
-                if (exists.edns) |opt| {
-                    if (opt == .fields) self.request_options = true;
-                }
-                break :blk .{ .exists = exists };
-            },
+            .exists => |exists| .{ .exists = exists },
             .edns => |edns| .{ .edns = edns },
-            .time_range => |ranges| .{ .time_range = ranges },
+            .time_range => |ranges| blk: {
+                const start = self.time_transitions.items.len;
+                try time_match.compile(ranges, self.allocator, &self.time_transitions);
+                break :blk .{ .time_range = .{ .start = @intCast(start), .len = @intCast(self.time_transitions.items.len - start) } };
+            },
         };
         const idx: u32 = @intCast(self.request_nodes.items.len);
         try self.request_nodes.append(self.allocator, compiled);
@@ -594,19 +610,14 @@ pub const Predicates = struct {
         return idx;
     }
 
-    fn compileResponseMatch(self: *Predicates, matcher: *const types.ResponseMatch, needs_options: *bool) !u32 {
+    fn compileResponseMatch(self: *Predicates, matcher: *const types.ResponseMatch) !u32 {
         const compiled: CompiledResponseMatch = switch (matcher.*) {
-            .@"and" => |children| .{ .@"and" = try self.compileResponseChildren(children, needs_options) },
-            .@"or" => |children| .{ .@"or" = try self.compileResponseChildren(children, needs_options) },
-            .not => |child| .{ .not = try self.compileResponseMatch(child, needs_options) },
+            .@"and" => |children| .{ .@"and" = try self.compileResponseChildren(children) },
+            .@"or" => |children| .{ .@"or" = try self.compileResponseChildren(children) },
+            .not => |child| .{ .not = try self.compileResponseMatch(child) },
             .rcode => |names| .{ .rcode = dns_match.Rcodes.compile(names) },
             .flags => |flags| .{ .flags = flags },
-            .exists => |exists| blk: {
-                if (exists.edns) |opt| {
-                    if (opt == .fields) needs_options.* = true;
-                }
-                break :blk .{ .exists = exists };
-            },
+            .exists => |exists| .{ .exists = exists },
             .answer => |rr| blk: {
                 const m = try self.compileRRMatch(rr);
                 const m_idx: u32 = @intCast(self.rr_matchers.items.len);

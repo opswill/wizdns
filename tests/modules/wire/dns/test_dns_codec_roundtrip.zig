@@ -461,6 +461,10 @@ test "wire.dns: singleton sections need no heap and multi-record spill rolls bac
     defer cache.deinit();
     for ([_][]const u8{ many, single, many }) |response| {
         const header = try dns.parseHeader(response);
+        try std.testing.expect(try dns.edns.parser.parseViewWithOffsets(response, null, &cache.offsets) == null);
+        try std.testing.expectEqual(query.len, cache.offsets[0].?);
+        try std.testing.expectEqual(response.len, cache.offsets[1].?);
+        try std.testing.expectEqual(response.len, cache.offsets[2].?);
         const answers = try cache.getSection(.answer, response, header);
         try std.testing.expectEqual(header.ancount, answers.len);
         for (answers) |rr| try std.testing.expectEqualStrings("a.long.owner.example.test", rr.name);

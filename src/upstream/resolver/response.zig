@@ -10,6 +10,7 @@ const SCOPE = "upstream.resolver";
 pub const OwnedQueryResponse = struct {
     body: ResponseBody,
     effective_rcode: u16,
+    layout: ?response_validation.Layout = null,
 
     pub fn deinit(self: *OwnedQueryResponse) void {
         self.body.deinit();
@@ -31,10 +32,10 @@ pub fn completeQueryResponse(
     }
     const body = owned.body.slice();
     if (owned.drop or body.len == 0) return error.NoResponse;
-    const effective_rcode = if (owned.validated) |validated| blk: {
+    const inspection: response_validation.Inspection = if (owned.validated) |validated| blk: {
         if (!validated.matches(body, expectation)) return error.InvalidUpstreamResponse;
-        break :blk validated.effective_rcode;
-    } else response_validation.validateResponseMatchesExpectation(body, expectation) catch return error.InvalidUpstreamResponse;
+        break :blk .{ .layout = validated.layout, .effective_rcode = validated.effective_rcode };
+    } else response_validation.inspect(body, expectation) catch return error.InvalidUpstreamResponse;
     logger.debugWithId(SCOPE, request_id, "上游查询成功: upstream={s} response_len={d}", .{ upstream_name, body.len });
-    return .{ .body = ResponseBody.moveFrom(&owned.body), .effective_rcode = effective_rcode };
+    return .{ .body = ResponseBody.moveFrom(&owned.body), .effective_rcode = inspection.effective_rcode, .layout = inspection.layout };
 }

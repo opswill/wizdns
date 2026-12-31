@@ -55,6 +55,7 @@ Example: match requests with the RD flag set
 
 > - **Fields use OR logic.** Any value in any field may match.
 > - Domain matching is **case-insensitive**.
+> - For query names, record owners and domain-valued RDATA, a dot inside a label is written as `\046` and a backslash as `\092`. Only dots between labels separate them. The labels `a.b` and `com` match against `a\046b.com`, so the suffix `b.com` does not match. Keywords and regexes see the same text. Escape backslashes as `\\` in JSON strings.
 > - `suffix` checks that the preceding character is `.` to avoid false matches such as `com` against `mycom.example`. A suffix beginning with `.` (such as `.home`) needs no additional boundary check.
 > - `prefix` checks that the following character is `.` so `api` does not match `apiary.example.com`.
 > - **`DomainMatcher` is also used** for response `answer/authority/additional.name` and `rdata.domain`.

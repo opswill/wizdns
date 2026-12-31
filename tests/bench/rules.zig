@@ -5,7 +5,7 @@ const bench = @import("main.zig");
 const core = @import("core.zig");
 const a = std.heap.c_allocator;
 const types = wiz.config.types;
-pub const Scale = enum { build_100k, domain_hit_100k, domain_miss_100k, cidr_hit_1k, cidr_miss_1k, suffix_1k, regex_100, exact_1k, miss_1k, full_first, full_middle, full_last, suffix_last, mixed_last, regex_batch, inline_4, inline_16, inline_64, inline_1k, build_inline, resource_single, resource_repeat, resource_many, marks_4, marks_256, marks_metrics, mixed_regex_hit, mixed_regex_miss, full_100x100, full_10000x1, build_full_10k, resume_10k, overlap_64, time_same, time_mixed, rr_single, rr_many };
+pub const Scale = enum { build_100k, domain_hit_100k, domain_miss_100k, cidr_hit_1k, cidr_miss_1k, suffix_1k, regex_100, exact_1k, miss_1k, normalized_hit, normalized_miss, normalized_resume, full_first, full_middle, full_last, suffix_last, mixed_last, regex_batch, inline_4, inline_16, inline_64, inline_1k, build_inline, resource_single, resource_repeat, resource_many, marks_4, marks_256, marks_metrics, mixed_regex_hit, mixed_regex_miss, full_100x100, full_10000x1, build_full_10k, resume_10k, overlap_64, time_same, time_mixed, rr_single, rr_many, validated_rr_many, edns_fields, dual_cache_miss };
 fn timed(report: *bench.Report, module: []const u8, comptime task: Scale, ctx: anytype) !void {
     try @import("measure.zig").timed(scaleOperation, "rules", if (task == .build_100k or task == .build_inline or task == .build_full_10k) "index" else "lookup", report, module, task, ctx);
 }
@@ -29,10 +29,47 @@ fn scaleOperation(comptime task: Scale, ctx: anytype, i: usize) !void {
             defer result.deinit(a);
             if (result.matched_rule_index != ctx.last or result.action != .reject_drop) return error.InvalidRuleMatch;
         },
+        .normalized_hit, .normalized_miss => {
+            const result = try ctx.engine.evaluateNormalizedRequestFromIndex(&.{ .request_id = "BENCH001", .query_domain = ctx.name, .query_domain_lower = ctx.name, .query_type = 1 }, null);
+            defer result.deinit(a);
+            if (result.matched_rule_index != ctx.expected) return error.InvalidRuleMatch;
+        },
+        .normalized_resume => {
+            const result = try ctx.evaluateNormalizedRequestFromIndex(&.{ .query_type = 1 }, 9999);
+            defer result.deinit(a);
+            if (result.matched_rule_index != 9999) return error.InvalidRuleMatch;
+        },
         .resume_10k => {
             const result = try ctx.evaluateRequestFromIndex(&.{ .query_type = 1 }, 9999);
             defer result.deinit(a);
             if (result.matched_rule_index != 9999) return error.InvalidRuleMatch;
+        },
+        .edns_fields, .dual_cache_miss => {
+            var op = wiz.query.operation.Operation.init();
+            defer op.deinit();
+            var result = try op.startForwardOnly(.{
+                .dispatcher = ctx.dispatcher,
+                .target = ctx.dispatcher.upstream,
+                .query_packet = ctx.packet,
+                .request_id = "BENCH001".*,
+                .allocator = a,
+                .record_client_metrics = false,
+                .completion_ctx = ctx.dispatcher,
+                .completion_fn = struct {
+                    fn complete(_: *anyopaque, _: u64, _: wiz.query.operation.UpstreamCompletion) void {
+                        unreachable;
+                    }
+                }.complete,
+            });
+            defer result.deinit();
+            if (task == .edns_fields) {
+                if (result != .drop) return error.InvalidRuleMatch;
+            } else if (result != .pending_upstream or op.pending_query.?.packet_cache_key == null or op.pending_query.?.response_cache_key == null) return error.InvalidCacheMiss;
+        },
+        .validated_rr_many => {
+            const result = try ctx.engine.evaluateResponseWithLayout(ctx.answer, ctx.header, null, null, 0, a, ctx.layout);
+            defer result.deinit(a);
+            if (result.action == null or result.action.? != .reject_rcode) return error.InvalidRuleMatch;
         },
         .rr_single, .rr_many => {
             const result = try ctx.engine.evaluateResponse(ctx.answer, ctx.header, null, null, 0, a);
@@ -93,6 +130,10 @@ pub fn run(report: *bench.Report) !void {
         }
         var engine = try wiz.rules.RuleEngine.init(rules, null, a);
         defer engine.deinit();
+        if (task == .exact_1k) {
+            try timed(report, "rules", .normalized_hit, .{ .engine = &engine, .name = names[n - 1], .expected = @as(?usize, n - 1) });
+            try timed(report, "rules", .normalized_miss, .{ .engine = &engine, .name = names[n], .expected = @as(?usize, null) });
+        }
         const name = if (task == .suffix_1k) "sub.item999.example" else names[if (task == .miss_1k) n else n - 1];
         try timed(report, "rules", task, .{ .engine = &engine, .name = name, .expected = if (task == .miss_1k) @as(?usize, null) else @as(?usize, n - 1) });
     }
@@ -181,6 +222,7 @@ pub fn run(report: *bench.Report) !void {
         var engine = try wiz.rules.RuleEngine.init(rules, null, a);
         defer engine.deinit();
         try timed(report, "rules", .resume_10k, &engine);
+        try timed(report, "rules", .normalized_resume, &engine);
     }
     {
         var domain: [130]u8 = @splat('a');
@@ -212,6 +254,26 @@ pub fn run(report: *bench.Report) !void {
     }
     const dns = wiz.wire.dns;
     const query = try @import("../support/dns/dns_helpers.zig").buildDnsQuery(mem, 123, names[0], 1);
+    {
+        const opts = @import("../support/cache_options.zig").make(128, 1024 * 1024);
+        const packet_cache = try wiz.cache.PacketCache.init(a, opts);
+        defer packet_cache.deinit();
+        const response_cache = try wiz.cache.ResponseCache.init(a, opts);
+        defer response_cache.deinit();
+        var server = wiz.upstream.Server{ .name = "bench", .allocator = a, .resolver = undefined };
+        var dispatcher = wiz.query.Dispatcher{ .upstream = .{ .server = &server }, .allocator = a, .refresh_queue = try wiz.query.RefreshQueue.init(std.testing.io, a, 1, 1) };
+        defer dispatcher.refresh_queue.deinit();
+        const padded = try std.mem.concat(mem, u8, &.{ query, &[_]u8{ 0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 5, 0, 12, 0, 1, 0 } });
+        padded[11] = 1;
+        var engine = try wiz.rules.RuleEngine.init(&.{.{ .name = "padding", .request = &.{.{ .match = .{ .exists = .{ .edns = .{ .fields = .{ .padding = true } } } }, .actions = &.{.{ .reject = .{ .drop = true } }} }} }}, null, a);
+        defer engine.deinit();
+        dispatcher.rules_engine = &engine;
+        try timed(report, "rules", .edns_fields, .{ .dispatcher = &dispatcher, .packet = padded });
+        dispatcher.rules_engine = null;
+        dispatcher.packet_cache = packet_cache;
+        dispatcher.response_cache = response_cache;
+        try timed(report, "rules", .dual_cache_miss, .{ .dispatcher = &dispatcher, .packet = padded });
+    }
     inline for (.{ Scale.rr_single, Scale.rr_many }, .{ 1, 32 }) |task, n| {
         const ips: [n][]const u8 = @splat("192.0.2.1");
         const answer = try dns.buildHostsResponseWithOptions(query, &ips, 1, .{}, 600, mem);
@@ -220,5 +282,6 @@ pub fn run(report: *bench.Report) !void {
         var engine = try wiz.rules.RuleEngine.init(&.{.{ .name = "response", .response = &.{.{ .match = .{ .answer = .{ .type = &.{"A"} } }, .actions = reject }} }}, null, a);
         defer engine.deinit();
         try timed(report, "rules", task, .{ .engine = &engine, .answer = answer, .header = header });
+        if (n == 32) try timed(report, "rules", .validated_rr_many, .{ .engine = &engine, .answer = answer, .header = header, .layout = (try dns.response_validation.inspect(answer, null)).layout });
     }
 }

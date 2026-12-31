@@ -16,8 +16,8 @@ Run `zig build bench` from the repository root. Zig builds the target binary and
 | `zig build bench -- upstream` | 16 groups | 7 protocols, auto H1/H2 negotiation, and 7 dual-server group strategies |
 | `zig build bench -- cache` | 14 groups | Hit ratios, working sets, eviction, negative caching, expiry, serve-stale, and contention |
 | `zig build bench -- core` | 58 items | Representative operations across 14 source modules |
-| `zig build bench -- rules` | 37 items | 100k-domain index, resource and inline CIDRs, 10k-value and multi-step domain rules, mixed suffixes and regex, repeated and distinct resources, mark chains with metrics controls, 10k-key builds, continuation, overlapping suffixes, alternating time zones and response sections |
-| `zig build bench -- all` | 274 items | Runs all six regular suites above |
+| `zig build bench -- rules` | 43 items | 100k-domain index, resource and inline CIDRs, 10k-value and multi-step domain rules, mixed suffixes and regex, repeated and distinct resources, mark chains with metrics controls, 10k-key builds, continuation, overlapping suffixes, alternating time zones and response sections, normalized hits, misses and continuation, EDNS predicates, dual cache misses and validated response matching |
+| `zig build bench -- all` | 280 items | Runs all six regular suites above |
 | `zig build bench -- pressure` | 129 groups | Overload and recovery tests (exits non-zero if samples fail) |
 
 ### Common Options

@@ -34,7 +34,7 @@ pub fn process(
                     .edns_opt = context.response_edns,
                     .allocator = allocator,
                     .request_id = request_id orelse "",
-                }, if (mod.has_following_modify) .full else .header_only)) continue;
+                }, .header_only)) continue;
                 metrics.noteAction(.modify);
                 const header = packet.parseHeader(edits.packet.?) catch |err| {
                     rules_log.errWithOptionalId(SCOPE, request_id, "响应头解析失败: error={any}", .{err});
@@ -46,7 +46,7 @@ pub fn process(
             .accept => return .{ .modified_packet = edits.takePacket(), .effective_rcode = effective_rcode },
             .@"continue" => |mark_opt| {
                 metrics.noteAction(.continue_kind);
-                return .{ .continue_from_index = rule_index + 1, .continue_mark = mark_opt };
+                return .{ .continue_from_index = rule_index + 1, .continue_mark = if (mark_opt) |mark| mark.name else null };
             },
             .reject_drop => {
                 metrics.noteAction(.drop);
@@ -57,7 +57,6 @@ pub fn process(
                     rules_log.errWithOptionalId(SCOPE, request_id, "RCODE 解析失败: error={any}", .{err});
                     return err;
                 };
-                metrics.noteAction(.reject);
                 metrics.noteRejectAction(rcode);
                 return .{ .action = .{ .reject_rcode = rcode } };
             },
@@ -66,7 +65,7 @@ pub fn process(
                 const rep = rep_info.action.*;
                 // Preserve the client's question casing and RD flag when available.
                 const base = original_query orelse edits.packet orelse response;
-                var name: [packet.name.MAX_WIRE_BYTES]u8 = undefined;
+                var name: [packet.name.MAX_PRESENTATION_BYTES]u8 = undefined;
                 const question = packet.parseQueryIntoBuffer(base, &name) catch |err| {
                     rules_log.errWithOptionalId(SCOPE, request_id, "reply(响应阶段) 解析 Question 失败: error={any}", .{err});
                     return err;

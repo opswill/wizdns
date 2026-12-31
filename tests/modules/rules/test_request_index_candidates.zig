@@ -6,13 +6,14 @@ const ref_eval = @import("../../support/rules/reference_eval.zig");
 test "rules: candidate merge preserves order and resets active slots between queries" {
     const types = @import("wizdns").config.types;
     const actions = &[_]types.Action{.{ .@"continue" = .{} }};
+    const stop = &[_]types.Action{.{ .reject = .{ .drop = true } }};
     const rules = [_]types.Rule{
         .{ .name = "fallback", .request = &.{.{ .match = .{ .mark = "m" }, .actions = actions }} },
         .{ .name = "suffix", .request = &.{
             .{ .match = .{ .qname = .{ .suffix = &.{ "test", ".test", "a.test" } } }, .actions = actions },
-            .{ .match = .{ .qtype = &.{"A"} }, .actions = actions },
+            .{ .match = .{ .qtype = &.{"A"} }, .actions = stop },
         } },
-        .{ .name = "listener", .request = &.{.{ .match = .{ .listener = &.{"udp"} }, .actions = actions }} },
+        .{ .name = "listener", .request = &.{.{ .match = .{ .listener = &.{"udp"} }, .actions = stop }} },
     };
     var engine = try @import("wizdns").rules.RuleEngine.init(&rules, null, std.testing.allocator);
     defer engine.deinit();
@@ -27,17 +28,21 @@ test "rules: candidate merge preserves order and resets active slots between que
     try marks.put(std.testing.allocator, "m", {});
     var ctx_with_mark = context;
     ctx_with_mark.marks = &marks;
+    const result = try engine.evaluateRequest(&ctx_with_mark);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?usize, 2), result.matched_rule_index);
+
     var all = engine.request_index.candidates(&ctx_with_mark, 0);
     for (0..4) |order| {
         const candidate = all.next() orelse return error.MissingCandidate;
-        try std.testing.expectEqual(@as(u32, @intCast(order)), candidate.order);
+        try std.testing.expectEqual(@as(u32, @intCast(order)), candidate.step_flat_index);
     }
     try std.testing.expect(all.next() == null);
 
     var continued = engine.request_index.candidates(&context, 1);
-    try std.testing.expectEqual(@as(u32, 1), continued.next().?.order);
+    try std.testing.expectEqual(@as(u32, 1), continued.next().?.step_flat_index);
     continued.skipRule(1);
-    try std.testing.expectEqual(@as(u32, 3), continued.next().?.order);
+    try std.testing.expectEqual(@as(u32, 3), continued.next().?.step_flat_index);
     try std.testing.expect(continued.next() == null);
 
     var sparse = engine.request_index.candidates(&.{}, 0);
@@ -46,26 +51,44 @@ test "rules: candidate merge preserves order and resets active slots between que
     try std.testing.expect(empty.next() == null);
 }
 
+test "rules: uppercase detection agrees with ASCII across block boundaries" {
+    const hasUpper = ti.rules.request_match.hasUpperAscii;
+    var buf: [66]u8 = @splat('a');
+    for (0..buf.len) |len| {
+        const value = buf[1..][0..len];
+        try std.testing.expect(!hasUpper(value));
+        for (value) |*byte| {
+            for (0..256) |n| {
+                byte.* = @intCast(n);
+                try std.testing.expectEqual(std.ascii.isUpper(byte.*), hasUpper(value));
+            }
+            byte.* = 'a';
+        }
+    }
+}
+
 fn checkMixedIndex(allocator: std.mem.Allocator) !void {
     const types = @import("wizdns").config.types;
     const reject = &[_]types.Action{.{ .reject = .{ .drop = true } }};
     const rules = [_]types.Rule{
         .{ .name = "mixed", .request = &.{.{
-            .match = .{ .qname = .{ .full = &.{"other.test"}, .suffix = &.{"Example.Test."} } },
+            .match = .{ .qname = .{ .full = &.{ "other.test", "OTHER.TEST.", "2.test", "3.test", "4.test", "5.test", "6.test" }, .suffix = &.{"Example.Test."} } },
             .actions = reject,
         }} },
         .{ .name = "exact", .request = &.{.{
-            .match = .{ .qname = .{ .full = &.{ "A.Example.Test.", "a.example.test" } } },
-            .actions = reject,
+            .match = .{ .qname = .{ .full = &.{ "A.Example.Test.", "a.example.test", "other.test", "7.test", "8.test", "9.test" } } },
+            .actions = &.{.{ .forward = .{ .upstream = "primary" } }},
         }} },
     };
     var engine = try @import("wizdns").rules.RuleEngine.init(&rules, null, allocator);
     defer engine.deinit();
+    try std.testing.expectEqual(10, engine.request_index.qname_full.count());
     const context = ti.rules.request_match.RequestMatchContext{ .query_domain_lower = "a.example.test." };
     const first = try engine.evaluateRequest(&context);
     try std.testing.expectEqual(@as(?usize, 0), first.matched_rule_index);
     const next = try engine.evaluateRequestFromIndex(&context, 1);
     try std.testing.expectEqual(@as(?usize, 1), next.matched_rule_index);
+    try std.testing.expectEqual(@as(?u32, 0), next.forward_target_index);
 }
 
 test "rules: mixed predicates keep suffix matches and index construction rolls back on allocation failure" {
@@ -80,8 +103,9 @@ test "rules: ordered reference agrees with indexed leaves, nested predicates and
     const name: types.RequestMatch = .{ .qname = .{ .full = &.{ "a.test", "A.TEST.", "." }, .suffix = &.{ ".test", "a.test" } } };
     const exact: types.RequestMatch = .{ .qname = .{ .full = &.{"test"} } };
     const qtype: types.RequestMatch = .{ .qtype = &.{ "A", "TYPE65000" } };
+    const nested: types.RequestMatch = .{ .@"and" = &.{ exact, .{ .qtype = &.{"A"} } } };
     const rules = [_]types.Rule{
-        .{ .name = "and", .request = &.{.{ .match = .{ .@"and" = &.{ qtype, exact } }, .actions = reject }} },
+        .{ .name = "and", .request = &.{.{ .match = .{ .@"and" = &.{ qtype, nested } }, .actions = reject }} },
         .{ .name = "mixed", .request = &.{.{ .match = name, .actions = reject }} },
         .{ .name = "alternatives", .request = &.{.{ .match = .{ .@"or" = &.{ exact, .{ .@"or" = &.{ name, exact } } } }, .actions = reject }} },
         .{ .name = "nested", .request = &.{.{ .match = .{ .@"or" = &.{ exact, .{ .not = &qtype } } }, .actions = reject }} },
@@ -110,8 +134,9 @@ test "rules: ordered reference agrees with indexed leaves, nested predicates and
         if (expected != null) try std.testing.expectEqual(@as(u8, 3), result.action.reject_rcode) else try std.testing.expect(result.action == .forward);
     }
     var indexed = engine.request_index.candidates(&.{ .query_domain_lower = "a.test" }, 1);
-    const step1 = engine.predicates.rules[1].request_steps.start;
-    try std.testing.expectEqual(engine.predicates.request_steps.items[step1].root_node, indexed.next().?.proven_node);
+    const first = indexed.next().?;
+    try std.testing.expectEqual(@as(u32, 1), first.rule_index);
+    try std.testing.expectEqual(engine.predicates.request_steps.items[first.step_flat_index].root_node, first.proven_node);
     try std.testing.expectEqual(@as(u32, 2), indexed.next().?.rule_index);
     try std.testing.expectEqual(@as(u32, 3), indexed.next().?.rule_index);
     var raw = engine.request_index.candidates(&.{ .query_domain = "A.TEST" }, 1);
@@ -154,6 +179,10 @@ fn checkPredicates(mem: std.mem.Allocator) !void {
         .{ .qtype = &.{"A"} },
         .{ .rcode = &.{"NOERROR"} },
         .{ .qname = .{ .regex = &.{ "test", "test" } } },
+        .{ .time_range = &.{
+            .{ .start_minutes = 0, .end_minutes = 1439, .timezone = .{ .fixed = 0 } },
+            .{ .start_minutes = 0, .end_minutes = 1439, .timezone = .{ .fixed = 3600 } },
+        } },
     } };
     const response_match = types.ResponseMatch{ .@"or" = &.{
         .{ .exists = .{ .edns = .{ .fields = .{ .cookie = true } } } },
@@ -169,10 +198,8 @@ fn checkPredicates(mem: std.mem.Allocator) !void {
     };
     var engine = try wiz.rules.RuleEngine.init(&rules, null, mem);
     defer engine.deinit();
-    try std.testing.expect(engine.predicates.request_options and engine.predicates.needsResponseOptions(1));
-    try std.testing.expect(!engine.predicates.needsResponseOptions(0));
-    const ip_step = engine.predicates.rules[0].request_steps.start;
-    const ip_node = engine.predicates.request_steps.items[ip_step].root_node;
+    try std.testing.expect(engine.predicates.vary_by_source);
+    const ip_node = engine.predicates.request_steps.items[0].root_node;
     const addr_idx = engine.predicates.request_nodes.items[ip_node].source_addr;
     const split = engine.predicates.addr_matchers.items[addr_idx].split_ranges.?;
     try std.testing.expectEqual(@as(usize, 2), split.v4.len);
@@ -235,23 +262,43 @@ test "rules: continuation jumps past duplicate keys and removes exhausted lists"
     const step = types.RequestRule{ .match = .{ .qtype = &.{ "A", "TYPE1", "A" } }, .actions = actions };
     var rules: [128]types.Rule = undefined;
     for (&rules) |*rule| rule.* = .{ .name = "same", .request = &.{ step, step } };
+    // Grow the type index after the shared A bucket has already been populated.
+    rules[99].request = &.{ step, .{ .match = .{ .qtype = &.{
+        "A", "NS", "CNAME", "SOA", "PTR", "MX", "TXT", "AAAA", "SRV", "TYPE65000",
+    } }, .actions = actions } };
+    {
+        var types_only = try wiz.rules.RuleEngine.init(&rules, null, std.testing.allocator);
+        defer types_only.deinit();
+        try std.testing.expect(types_only.request_index.qtype_only);
+        var resumed = types_only.request_index.candidates(&.{ .query_type = 1 }, 99);
+        try std.testing.expectEqual(198, resumed.next().?.step_flat_index);
+        try std.testing.expectEqual(199, resumed.next().?.step_flat_index);
+        var exhausted = types_only.request_index.candidates(&.{ .query_type = 65000 }, 100);
+        try std.testing.expect(exhausted.next() == null);
+        var missing = types_only.request_index.candidates(&.{}, 0);
+        try std.testing.expect(missing.next() == null);
+    }
     rules[100].request = &.{
         .{ .match = .{ .qname = .{ .full = &.{ "a.test", "A.TEST.", "a.test" }, .suffix = &.{ "test", ".test" } } }, .actions = actions },
         step,
     };
     var engine = try wiz.rules.RuleEngine.init(&rules, null, std.testing.allocator);
     defer engine.deinit();
-    try std.testing.expectEqual(1, engine.request_index.qname_full.get("a.test").?.items.len);
-    try std.testing.expectEqual(255, engine.request_index.qtype.get(1).?.items.len);
+    try std.testing.expect(engine.request_index.qname_full.get("a.test").? == .single);
+    try std.testing.expect(!engine.request_index.qtype_only);
+    var rare = engine.request_index.candidates(&.{ .query_type = 65000 }, 0);
+    try std.testing.expectEqual(99, rare.next().?.rule_index);
+    try std.testing.expect(rare.next() == null);
+    try std.testing.expectEqual(255, engine.request_index.shared_lists.items[engine.request_index.qtype.get(1).?.multiple].items.len);
     var list = engine.request_index.candidates(&.{ .query_domain_lower = "a.test", .query_type = 1 }, 100);
     try std.testing.expectEqual(4, list.count);
-    try std.testing.expectEqual(200, list.next().?.order);
+    try std.testing.expectEqual(200, list.next().?.step_flat_index);
     try std.testing.expectEqual(1, list.count);
     list.skipRule(100);
-    try std.testing.expectEqual(202, list.next().?.order);
+    try std.testing.expectEqual(202, list.next().?.step_flat_index);
     list.skipRule(126);
-    try std.testing.expectEqual(254, list.next().?.order);
-    try std.testing.expectEqual(255, list.next().?.order);
+    try std.testing.expectEqual(254, list.next().?.step_flat_index);
+    try std.testing.expectEqual(255, list.next().?.step_flat_index);
     try std.testing.expect(list.next() == null);
 }
 
@@ -341,6 +388,7 @@ test "rules: safe AND promotes mixed qname gate and mark gate skips unmatched ru
     try std.testing.expect(!engine.request_index.has_dotted_suffix and engine.request_index.has_bare_suffix);
     try std.testing.expect(engine.request_index.qtype.get(1) == null);
     try std.testing.expectEqual(@as(usize, 2), engine.request_index.mark_fallback.items.len);
+    try std.testing.expect(!engine.request_index.domain_only);
 
     const hit_full = try engine.evaluateRequest(&.{ .query_domain_lower = "exact.test", .query_type = 1 });
     defer hit_full.deinit(a);
@@ -360,4 +408,253 @@ test "rules: safe AND promotes mixed qname gate and mark gate skips unmatched ru
     defer mark_chain.deinit(a);
     try std.testing.expectEqual(@as(?usize, 3), mark_chain.matched_rule_index);
     try std.testing.expect(marks.contains("m1") and marks.contains("m2"));
+}
+
+test "rules: every AND gate respects earlier failures and short circuit across nesting" {
+    const wiz = @import("wizdns");
+    const Match = wiz.config.types.RequestMatch;
+    const mem = std.testing.allocator;
+    const subject = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!";
+    const fail: Match = .{ .qname = .{ .regex = &.{"(*LIMIT_MATCH=1)(*NO_START_OPT)(a+)+$"} } };
+    const hit: Match = .{ .qtype = &.{"A"} };
+    const misses = [_]Match{
+        .{ .mark = "absent" },
+        .{ .qtype = &.{"AAAA"} },
+        .{ .listener = &.{"other"} },
+        .{ .qname = .{ .full = &.{"other"} } },
+        .{ .qname = .{ .suffix = &.{"test"} } },
+        .{ .qname = .{ .full = &.{"other"}, .suffix = &.{"test"} } },
+    };
+    var marks: ti.rules.request_match.MarkList = .empty;
+    defer marks.deinit(mem);
+    const ctx = ti.rules.request_match.RequestMatchContext{ .query_domain_lower = subject, .query_type = 1, .listener_name = "udp", .marks = &marks };
+    for (misses) |miss| {
+        const cases = [_]Match{
+            .{ .@"and" = &.{ fail, miss } },
+            .{ .@"and" = &.{ .{ .@"and" = &.{ hit, fail } }, miss } },
+            .{ .@"and" = &.{ fail, .{ .@"and" = &.{ hit, miss } } } },
+            .{ .@"and" = &.{ .{ .@"or" = &.{ miss, fail } }, miss } },
+            .{ .@"and" = &.{ .{ .not = &fail }, miss } },
+            .{ .@"and" = &.{ miss, fail } },
+        };
+        for (&cases, 0..) |*m, i| {
+            var engine = try wiz.rules.RuleEngine.init(&.{.{ .name = "gate", .request = &.{.{ .match = m.*, .actions = &.{.{ .reject = .{ .drop = true } }} }} }}, null, mem);
+            defer engine.deinit();
+            if (i + 1 == cases.len) {
+                try std.testing.expect(!try ref_eval.evaluateRequestMatch(m, &ctx, mem));
+                const result = try engine.evaluateRequest(&ctx);
+                defer result.deinit(mem);
+                try std.testing.expect(result.matched_rule_index == null);
+            } else {
+                try std.testing.expectError(error.RegexMatchFailed, ref_eval.evaluateRequestMatch(m, &ctx, mem));
+                try std.testing.expectError(error.RegexMatchFailed, engine.evaluateRequest(&ctx));
+            }
+        }
+    }
+}
+
+test "rules: noncanonical suffix equality agrees with sequential matching even inside OR" {
+    const wiz = @import("wizdns");
+    const Match = wiz.config.types.RequestMatch;
+    const mem = std.testing.allocator;
+    const suffix = Match{ .qname = .{ .suffix = &.{"Example.Test.."} } };
+    const alternatives = Match{ .@"or" = &.{ suffix, .{ .qname = .{ .full = &.{"other"} } } } };
+    for ([_]Match{ suffix, alternatives }) |match| {
+        var engine = try wiz.rules.RuleEngine.init(&.{.{ .name = "suffix", .request = &.{.{ .match = match, .actions = &.{.{ .reject = .{ .drop = true } }} }} }}, null, mem);
+        defer engine.deinit();
+        for ([_][]const u8{ "example.test", "child.example.test", "example.test.." }) |name| {
+            const ctx = ti.rules.request_match.RequestMatchContext{ .query_domain_lower = name };
+            const expected = try ref_eval.evaluateRequestMatch(&match, &ctx, mem);
+            const result = try engine.evaluateRequest(&ctx);
+            defer result.deinit(mem);
+            try std.testing.expectEqual(expected, result.action == .reject_drop);
+        }
+    }
+}
+
+test "rules: distinct exact names do not allocate a list per key" {
+    const a = std.testing.allocator;
+    const buffers = try a.alloc([32]u8, 10000);
+    defer a.free(buffers);
+    const names = try a.alloc([]const u8, buffers.len);
+    defer a.free(names);
+    for (names, buffers, 0..) |*name, *buf, i| name.* = try std.fmt.bufPrint(buf, "host{d}.example", .{i});
+    var counter = std.testing.FailingAllocator.init(a, .{});
+    {
+        var engine = try @import("wizdns").rules.RuleEngine.init(&.{.{
+            .name = "large",
+            .request = &.{.{
+                .match = .{ .qname = .{ .full = names } },
+                .actions = &.{.{ .reject = .{ .drop = true } }},
+            }},
+        }}, null, counter.allocator());
+        defer engine.deinit();
+        try std.testing.expect(counter.allocations < 16);
+        try std.testing.expectEqual(names.len, engine.request_index.qname_full.count());
+        try std.testing.expect(engine.request_index.domain_only);
+        for (names) |name| {
+            const result = try engine.evaluateRequest(&.{ .query_domain_lower = name });
+            defer result.deinit(counter.allocator());
+            try std.testing.expect(result.action == .reject_drop);
+        }
+    }
+    try std.testing.expectEqual(counter.allocated_bytes, counter.freed_bytes);
+}
+
+test "rules: suffix length bounds include both ends with bare and dotted keys" {
+    const wiz = @import("wizdns");
+    const a = std.testing.allocator;
+    for ([_][]const []const u8{ &.{"com"}, &.{".com"}, &.{ "com", ".long.example." }, &.{ ".com", "long.example." } }) |suffixes| {
+        const match = wiz.config.types.RequestMatch{ .qname = .{ .suffix = suffixes } };
+        var engine = try wiz.rules.RuleEngine.init(&.{.{ .name = "suffix", .request = &.{.{ .match = match, .actions = &.{.{ .reject = .{ .drop = true } }} }} }}, null, a);
+        defer engine.deinit();
+        for ([_][]const u8{ "x", "com", "x.com", "other.com.", "xcom", "long.example", "a.long.example", "long.prefix.long.example", "long.prefix.com", "x..com" }) |name| {
+            const ctx = ti.rules.request_match.RequestMatchContext{ .query_domain = name, .query_domain_lower = name };
+            const result = try engine.evaluateNormalizedRequestFromIndex(&ctx, null);
+            defer result.deinit(a);
+            try std.testing.expectEqual(try ref_eval.evaluateRequestMatch(&match, &ctx, a), result.action == .reject_drop);
+        }
+    }
+}
+
+test "rules: exact length filter uses normalized keys and preserves long-name fallback" {
+    const wiz = @import("wizdns");
+    const a = std.testing.allocator;
+    const label = &@as([63]u8, @splat('a'));
+    const longest = label ++ "." ++ label ++ "." ++ label ++ "." ++ &@as([61]u8, @splat('b'));
+    const extended = longest ++ "c";
+    const match = wiz.config.types.RequestMatch{ .qname = .{ .full = &.{ "AbC.", "length", longest, extended } } };
+    var engine = try wiz.rules.RuleEngine.init(&.{.{ .name = "full", .request = &.{.{ .match = match, .actions = &.{.{ .reject = .{ .drop = true } }} }} }}, null, a);
+    defer engine.deinit();
+    try std.testing.expectEqual(3, engine.request_index.full_lengths.count());
+    for ([_][]const u8{ "a", "abc", "abc.", "abd", "abcd", "length", longest, longest ++ ".", extended, extended ++ "x" }) |name| {
+        const ctx = ti.rules.request_match.RequestMatchContext{ .query_domain = name, .query_domain_lower = name };
+        const result = try engine.evaluateNormalizedRequestFromIndex(&ctx, null);
+        defer result.deinit(a);
+        try std.testing.expectEqual(try ref_eval.evaluateRequestMatch(&match, &ctx, a), result.action == .reject_drop);
+    }
+}
+
+test "rules: compiled marks interoperate with existing keys and keep insertion order after growth" {
+    const wiz = @import("wizdns");
+    const allocator = std.testing.allocator;
+    var marks: ti.rules.request_match.MarkList = .empty;
+    defer marks.deinit(allocator);
+    for ([_][]const u8{ "one", "two", "three", "four", "five" }) |name| try marks.put(allocator, name, {});
+    var engine = try wiz.rules.RuleEngine.init(&.{
+        .{ .name = "existing", .request = &.{.{ .match = .{ .mark = "one" }, .actions = &.{.{ .@"continue" = .{ .mark = "two" } }} }} },
+        .{ .name = "insert", .request = &.{.{ .match = .{ .mark = "three" }, .actions = &.{.{ .@"continue" = .{ .mark = "six" } }} }} },
+        .{ .name = "case", .request = &.{.{ .match = .{ .mark = "SIX" }, .actions = &.{.{ .reject = .{ .drop = true } }} }} },
+        .{ .name = "hit", .request = &.{.{ .match = .{ .mark = "six" }, .actions = &.{.{ .reject = .{ .drop = true } }} }} },
+    }, null, allocator);
+    defer engine.deinit();
+    const result = try engine.evaluateRequest(&.{ .marks = &marks });
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(?usize, 3), result.matched_rule_index);
+    try std.testing.expect(marks.contains("six"));
+    try std.testing.expectEqual(6, marks.count());
+    for (marks.keys(), [_][]const u8{ "one", "two", "three", "four", "five", "six" }) |actual, expected| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "rules: a full mark table accepts an existing mark when growth fails" {
+    const wiz = @import("wizdns");
+    const a = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    const alloc = failing.allocator();
+    var marks: ti.rules.request_match.MarkList = .empty;
+    defer marks.deinit(alloc);
+    try marks.put(alloc, "same", {});
+    const size = marks.capacity();
+    const names = try a.alloc(u8, size);
+    defer a.free(names);
+    for (1..size) |i| {
+        names[i] = @intCast(i);
+        try marks.put(alloc, names[i..][0..1], {});
+    }
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    var engine = try wiz.rules.RuleEngine.init(&.{
+        .{ .name = "duplicate", .request = &.{.{ .match = .{ .mark = "same" }, .actions = &.{.{ .@"continue" = .{ .mark = "same" } }} }} },
+        .{ .name = "stop", .request = &.{.{ .match = .{ .mark = "same" }, .actions = &.{.{ .reject = .{ .drop = true } }} }} },
+    }, null, a);
+    defer engine.deinit();
+    const result = try engine.evaluateRequest(&.{ .marks = &marks, .result_allocator = alloc });
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(?usize, 1), result.matched_rule_index);
+    try std.testing.expectEqual(size, marks.count());
+}
+
+test "rules: resume verifies both boundaries of dense and sparse candidate lists" {
+    const wiz = @import("wizdns");
+    const types = wiz.config.types;
+    const step = types.RequestRule{ .match = .{ .qname = .{ .full = &.{"hit.test"} } }, .actions = &.{.{ .reject = .{ .drop = true } }} };
+    const miss = types.RequestRule{ .match = .{ .qname = .{ .full = &.{"other.test"} } }, .actions = step.actions };
+    const rules = [_]types.Rule{
+        .{ .name = "one", .request = &.{step} },
+        .{ .name = "gap", .request = &.{miss} },
+        .{ .name = "two", .request = &.{ step, step, step } },
+        .{ .name = "last", .request = &.{step} },
+    };
+    var engine = try wiz.rules.RuleEngine.init(&rules, null, std.testing.allocator);
+    defer engine.deinit();
+    for ([_]usize{ 0, 2, 2, 3 }, 0..) |expected, start| {
+        const result = try engine.evaluateRequestFromIndex(&.{ .query_domain_lower = "hit.test" }, start);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(?usize, expected), result.matched_rule_index);
+    }
+}
+
+test "rules: ordered candidate ranges resume merging when a mark enables an earlier rule" {
+    const wiz = @import("wizdns");
+    const types = wiz.config.types;
+    const a = std.testing.allocator;
+    const full = types.RequestMatch{ .qname = .{ .full = &.{"a.test"} } };
+    const suffix = types.RequestMatch{ .qname = .{ .suffix = &.{"test"} } };
+    const stop = &[_]types.Action{.{ .reject = .{ .drop = true } }};
+    const rules = [_]types.Rule{
+        .{ .name = "first", .request = &.{.{ .match = full, .actions = &.{.{ .@"continue" = .{ .mark = "ready" } }} }} },
+        .{ .name = "enabled", .request = &.{.{ .match = .{ .mark = "ready" }, .actions = stop }} },
+        .{ .name = "second", .request = &.{.{ .match = full, .actions = stop }} },
+        .{ .name = "last", .request = &.{.{ .match = suffix, .actions = stop }} },
+    };
+    var engine = try wiz.rules.RuleEngine.init(&rules, null, a);
+    defer engine.deinit();
+    var marks: ti.rules.request_match.MarkList = .empty;
+    defer marks.deinit(a);
+    const ctx = ti.rules.request_match.RequestMatchContext{ .query_domain_lower = "a.test", .marks = &marks };
+    var candidates = engine.request_index.candidates(&ctx, 0);
+    for ([_]u32{ 0, 2, 3 }) |rule| try std.testing.expectEqual(rule, candidates.next().?.rule_index);
+    try std.testing.expect(candidates.next() == null);
+    const result = try engine.evaluateRequest(&ctx);
+    defer result.deinit(a);
+    try std.testing.expectEqual(@as(?usize, 1), result.matched_rule_index);
+}
+
+test "rules: skipping exhausted candidates preserves ordered ranges before and after merging" {
+    const wiz = @import("wizdns");
+    const stop = &[_]wiz.config.types.Action{.{ .reject = .{ .drop = true } }};
+    const rules = [_]wiz.config.types.Rule{
+        .{ .name = "full", .request = &.{.{ .match = .{ .qname = .{ .full = &.{"a.test"} } }, .actions = stop }} },
+        .{ .name = "suffix", .request = &.{.{ .match = .{ .qname = .{ .suffix = &.{"test"} } }, .actions = stop }} },
+        .{ .name = "type", .request = &.{.{ .match = .{ .qtype = &.{"A"} }, .actions = stop }} },
+        .{ .name = "listener", .request = &.{.{ .match = .{ .listener = &.{"udp"} }, .actions = stop }} },
+    };
+    var engine = try wiz.rules.RuleEngine.init(&rules, null, std.testing.allocator);
+    defer engine.deinit();
+    const context = ti.rules.request_match.RequestMatchContext{ .query_domain_lower = "a.test", .query_type = 1, .listener_name = "udp" };
+    for (0..2) |start| {
+        var list = engine.request_index.candidates(&context, start);
+        if (start == 0) {
+            try std.testing.expectEqual(0, list.next().?.rule_index);
+            list.skipRule(1);
+        } else {
+            try std.testing.expectEqual(1, list.next().?.rule_index);
+        }
+        try std.testing.expect(list.order == .disjoint);
+        try std.testing.expectEqual(2, list.next().?.rule_index);
+        try std.testing.expectEqual(3, list.next().?.rule_index);
+        try std.testing.expect(list.next() == null);
+    }
 }

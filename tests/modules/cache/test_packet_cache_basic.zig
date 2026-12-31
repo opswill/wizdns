@@ -131,6 +131,24 @@ test "cache.key: response keys isolate matched rule" {
     try std.testing.expect(!std.mem.eql(u8, a, packet));
 }
 
+test "cache.key: packet source bytes and exact output bounds" {
+    const key = wizdns.cache.key;
+    const sources = [_]key.SourceAddress{ .none, .{ .ip4 = .{ 192, 0, 2, 1 } }, .{ .ip6 = @splat(0xab) } };
+    const source_bytes = [_][]const u8{ "\x00", "\x04\xc0\x00\x02\x01", "\x06" ++ @as([16]u8, @splat(0xab)) };
+    for (sources, source_bytes) |source, bytes| {
+        const input = key.PacketInput{ .qname = "a", .qtype = 28, .qclass = 1, .listener = "", .source = source, .variant = "v" };
+        const prefix = "\x01\x00\x00\x00\x00\x01a\x00\x1c\x00\x01\x00\x00\x00\x00";
+        const suffix = "\x00\x00\x00\x01v";
+        const len = prefix.len + bytes.len + suffix.len;
+        var buf: [64]u8 = undefined;
+        for (0..len) |size| try std.testing.expectError(error.WriteFailed, key.encodePacket(input, buf[0..size]));
+        const packet = try key.encodePacket(input, buf[0..len]);
+        try std.testing.expectEqualSlices(u8, prefix, packet[0..prefix.len]);
+        try std.testing.expectEqualSlices(u8, bytes, packet[prefix.len..][0..bytes.len]);
+        try std.testing.expectEqualSlices(u8, suffix, packet[prefix.len + bytes.len ..]);
+    }
+}
+
 test "cache.packet: full keys isolate response contexts and CLOCK respects capacity" {
     const allocator = std.testing.allocator;
     const cache = try wizdns.cache.ResponseCache.init(allocator, cacheOptions(1, 1024 * 1024));
@@ -147,6 +165,34 @@ test "cache.packet: full keys isolate response contexts and CLOCK respects capac
     const hit = try cache.lookup("route-b", query, 1, allocator) orelse return error.TestExpectedCacheHit;
     defer allocator.free(hit.packet);
     try std.testing.expectEqual(@as(usize, 1), cache.stats().entries);
+}
+
+test "cache.packet: keys sharing low hash bits spread across shards and survive map growth" {
+    const a = std.testing.allocator;
+    const cache = try wizdns.cache.PacketCache.init(a, cacheOptions(512, 16 * 1024 * 1024));
+    defer cache.deinit();
+    cache.hash_seed = 0;
+    try std.testing.expectEqual(16, cache.shard_count);
+    const query = try buildDnsQuery(a, 1, "shards.test", 1);
+    defer a.free(query);
+    const response = try buildAResponse(a, query, 60);
+    defer a.free(response);
+
+    var keys: [128][4]u8 = undefined;
+    var n: u32 = 0;
+    for (&keys) |*key| {
+        while (true) {
+            std.mem.writeInt(u32, key, n, .big);
+            n += 1;
+            if (std.hash.Wyhash.hash(cache.hash_seed, key) & 15 == 0) break;
+        }
+        try std.testing.expect(try cache.store(key, response, 1, 1));
+    }
+    try std.testing.expectEqual(keys.len, cache.stats().entries);
+    for (&keys) |*key| {
+        const hit = try cache.lookup(key, query, 1, a) orelse return error.TestExpectedCacheHit;
+        defer a.free(hit.packet);
+    }
 }
 
 test "cache.packet: hit copy reports allocation failure" {

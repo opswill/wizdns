@@ -9,6 +9,7 @@ pub const UpstreamCompletion = union(enum) {
     ok: struct {
         body: ResponseBody,
         effective_rcode: u16,
+        layout: ?@import("../wire/dns/response_validation.zig").Layout = null,
     },
     failed: anyerror,
     rejected: anyerror,

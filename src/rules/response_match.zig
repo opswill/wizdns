@@ -99,6 +99,21 @@ fn matchCompiledSection(
 ) !bool {
     const response_packet = context.response_packet orelse return false;
     const response_header = context.response_header orelse return false;
+    // The EDNS/validation scan already checked every record boundary.
+    const idx = @backingInt(section);
+    if (rr_match.name == null and rr_match.rdata == null and !parse_cache.parsed[idx]) {
+        if (parse_cache.offsets[idx]) |start| {
+            const end = if (section == .additional) response_packet.len else parse_cache.offsets[@as(usize, idx) + 1];
+            if (end) |limit| {
+                var pos = start;
+                while (pos < limit) {
+                    const rr = try packet.wire_scan.scanResourceRecord(response_packet, &pos);
+                    if (rr_match.types == null or rr_match.types.?.matches(rr.rtype)) return true;
+                }
+                return false;
+            }
+        }
+    }
     const section_rrs = try parse_cache.getSection(section, response_packet, response_header);
     if (section_rrs.len == 0) return false;
 
@@ -157,19 +172,15 @@ fn matchCompiledRdata(
                     rules_log.debugWithOptionalId(SCOPE, context.request_id, "资源管理器未初始化，跳过 resource 匹配", .{});
                     return false;
                 };
-                const addr = switch (bytes) {
-                    .ip4 => |v4| dns_resolve.initIp4(v4, 0),
-                    .ip6 => |v6| dns_resolve.initIp6(v6, 0, 0, 0),
-                };
                 const bound = if (context.predicates) |store| (if (store.manager == resources) addr_matcher.bound_resources else null) else null;
-                if (request_ip_match.matchResources(resources, names, bound, addr)) return true;
+                if (request_ip_match.matchResources(resources, names, bound, bytes)) return true;
             }
         }
     }
 
     if (rdata_matcher.domain) |*domain_matcher| {
         const response_packet = context.response_packet orelse return false;
-        var buf: [packet.name.MAX_WIRE_BYTES]u8 = undefined;
+        var buf: [packet.name.MAX_PRESENTATION_BYTES]u8 = undefined;
         const domain = try packet.extractDomainInto(rr, response_packet, &buf);
         if (domain) |d| {
             const domain_ctx = request_match.DomainValueMatchContext{

@@ -503,7 +503,7 @@ pub const UdpAsyncDriver = struct {
             self.discarded_responses_total += 1;
             return;
         };
-        const rcode = packet.response_validation.validateResponseMatchesExpectation(response, expectation) catch {
+        const inspection = packet.response_validation.inspect(response, expectation) catch {
             self.discarded_responses_total += 1;
             return;
         };
@@ -523,7 +523,7 @@ pub const UdpAsyncDriver = struct {
         out.appendAssumeCapacity(.{
             .token = req.query_token,
             .body = async_driver.ResponseBody.allocatorOwned(allocator, body),
-            .validated = .{ .packet = body, .expectation = expectation, .effective_rcode = rcode },
+            .validated = .{ .packet = body, .expectation = expectation, .effective_rcode = inspection.effective_rcode, .layout = inspection.layout },
         });
     }
 

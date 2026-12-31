@@ -1085,6 +1085,12 @@ test "query.operation: response continue re-enters request phase with mark" {
 }
 
 test "query.operation: response continue can return second pending upstream" {
+    try checkSecondPending(.plain);
+    try checkSecondPending(.cached);
+    try checkSecondPending(.modified);
+}
+
+fn checkSecondPending(mode: enum { plain, cached, modified }) !void {
     const allocator = std.testing.allocator;
 
     var first_driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
@@ -1098,12 +1104,22 @@ test "query.operation: response continue can return second pending upstream" {
     var dispatcher = try makeDispatcher(allocator, &first_server);
     defer dispatcher.refresh_queue.deinit();
 
+    const options = @import("../../support/cache_options.zig").make(4, 1024 * 1024);
+    if (mode == .cached) dispatcher.packet_cache = try wizdns.cache.PacketCache.init(allocator, options);
+    defer if (dispatcher.packet_cache) |cache| cache.deinit();
+    if (mode == .cached) dispatcher.response_cache = try wizdns.cache.ResponseCache.init(allocator, options);
+    defer if (dispatcher.response_cache) |cache| cache.deinit();
+
     var upstream_map = std.StringHashMap(upstreams.Upstream).init(allocator);
     defer upstream_map.deinit();
     try upstream_map.put("first", .{ .server = &first_server });
     try upstream_map.put("next", .{ .server = &next_server });
     dispatcher.upstream_map = &upstream_map;
 
+    const next_actions = [_]config_types.Action{
+        .{ .modify = .{ .set = .{ .edns = .{ .ecs = "1.2.3.0/24" } } } },
+        .{ .forward = .{ .upstream = "next" } },
+    };
     const rules = [_]config_types.Rule{
         .{
             .name = "response-continue-first",
@@ -1120,7 +1136,7 @@ test "query.operation: response continue can return second pending upstream" {
             .name = "response-continue-next",
             .request = &[_]config_types.RequestRule{.{
                 .match = .{ .mark = "retry" },
-                .actions = &[_]config_types.Action{.{ .forward = .{ .upstream = "next" } }},
+                .actions = if (mode == .modified) &next_actions else next_actions[1..],
             }},
         },
     };
@@ -1128,7 +1144,7 @@ test "query.operation: response continue can return second pending upstream" {
     defer engine.deinit();
     dispatcher.rules_engine = &engine;
 
-    const query = try buildDnsQuery(allocator, 0x4609, "response-continue-forward.operation.test", 1);
+    const query = try buildDnsQuery(allocator, 0x4609, if (mode == .cached) "Response-Continue-Forward.Operation.Test" else "response-continue-forward.operation.test", 1);
     defer allocator.free(query);
 
     var ctx: u8 = 0;
@@ -1146,6 +1162,7 @@ test "query.operation: response continue can return second pending upstream" {
     });
     const first_generation = switch (start) {
         .pending_upstream => |pending| blk: {
+            try std.testing.expectEqual(mode == .cached, op.original_request.?.has_lower_tail);
             try std.testing.expectEqualStrings("u-operation-response-continue-first", pending.target.getName());
             break :blk pending.request.generation;
         },
@@ -1164,6 +1181,22 @@ test "query.operation: response continue can return second pending upstream" {
     const second_generation = switch (continued) {
         .pending_upstream => |pending| blk: {
             try std.testing.expectEqualStrings("u-operation-response-continue-next", pending.target.getName());
+            const owned = op.pending_query.?;
+            if (mode == .cached) {
+                try std.testing.expectEqual(op.original_request.?.packet_cache_key.?.ptr, owned.packet_cache_key.?.ptr);
+                try std.testing.expectEqualSlices(u8, owned.storage, owned.response_cache_key.?);
+                const keys = wizdns.internals.query_cache_key;
+                _ = try keys.response("unrelated.test", 1, 1, "udp", "other", 1, query, .stream);
+                try std.testing.expectEqualSlices(u8, try keys.response("response-continue-forward.operation.test", 1, 1, "udp", pending.target.getName(), 1, query, .datagram), owned.response_cache_key.?);
+            } else if (mode == .plain) try std.testing.expectEqual(0, owned.storage.len);
+            if (mode == .modified) {
+                try std.testing.expectEqualSlices(u8, query, op.original_request.?.packet);
+                try std.testing.expectEqual(1, (try dns.parseHeader(pending.request.query_packet)).arcount);
+                try std.testing.expectEqual(owned.storage.ptr, pending.request.query_packet.ptr);
+            } else {
+                try std.testing.expectEqual(op.original_request.?.packet.ptr, pending.request.query_packet.ptr);
+                try std.testing.expectEqual(op.original_request.?.name.ptr, pending.request.name.ptr);
+            }
             try std.testing.expect(pending.request.generation != first_generation);
             break :blk pending.request.generation;
         },

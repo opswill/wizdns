@@ -51,7 +51,12 @@ pub fn response(
         input.query_packet,
         input.transport_profile,
     ) catch return false;
-    return response_cache.store(key, response_packet, input.qtype, policy_epoch) catch |err| {
+    return responseWithKey(response_cache, key, input.qtype, response_packet, policy_epoch, request_id);
+}
+
+pub fn responseWithKey(response_cache: *cache.ResponseCache, key: []const u8, qtype: u16, response_packet: []const u8, policy_epoch: u64, request_id: []const u8) bool {
+    if (policy_epoch != cache.policy_epoch.current()) return false;
+    return response_cache.store(key, response_packet, qtype, policy_epoch) catch |err| {
         logger.warnWithId(SCOPE, request_id, "Response Cache 写入失败: error={any}", .{err});
         return false;
     };

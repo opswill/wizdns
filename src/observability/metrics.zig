@@ -349,6 +349,11 @@ pub const MetricsCollector = struct {
         metrics_recording.noteRuleEvaluation(self, phase);
     }
 
+    pub fn noteRequestTotals(self: *MetricsCollector, matched: usize, continued: usize) void {
+        if (matched != 0) _ = self.matched_request_total.fetchAdd(matched, .monotonic);
+        if (continued != 0) _ = self.action_continue_total.fetchAdd(continued, .monotonic);
+    }
+
     pub fn noteRuleMatched(self: *MetricsCollector, phase: RulePhase) void {
         metrics_recording.noteRuleMatched(self, phase);
     }

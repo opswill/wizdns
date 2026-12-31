@@ -105,7 +105,9 @@ pub fn parse(
 fn lookupEntries(data: *const types.ResourceData, query_domain: []const u8) []const types.DomainEntry {
     if (data.* != .hosts) return &.{};
     var buf: [dns.name.MAX_TEXT_BYTES]u8 = undefined;
-    const name = dns.name.normalizeLowerWithoutTrailingDotInto(query_domain, &buf) catch return &.{};
+    var literal: [dns.name.MAX_WIRE_BYTES]u8 = undefined;
+    const owner = dns.name.literalLabels(query_domain, &literal) orelse return &.{};
+    const name = dns.name.normalizeLowerWithoutTrailingDotInto(owner, &buf) catch return &.{};
     const range = data.hosts.index.get(name) orelse return &.{};
     return data.hosts.entries[range.start..][0..range.len];
 }

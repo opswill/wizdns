@@ -20,7 +20,7 @@ pub const RequestActionOutcome = struct {
     modified_packet: ?[]u8 = null,
     forward_target_index: ?u32 = null,
     continue_rule: bool = false,
-    has_mark: bool = false,
+    first_mark: bool = false,
 };
 
 pub const ResponseEvalResult = struct {

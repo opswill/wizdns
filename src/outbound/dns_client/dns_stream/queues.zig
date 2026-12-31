@@ -112,7 +112,7 @@ pub const Requests = struct {
             if (req.upstream_id == response_id) break req;
         } else return error.InvalidUpstreamResponse;
         var expectation = req.expectation orelse return error.InvalidUpstreamResponse;
-        const rcode = validation.validateResponseMatchesExpectation(body, expectation) catch return error.InvalidUpstreamResponse;
+        const inspection = validation.inspect(body, expectation) catch return error.InvalidUpstreamResponse;
         front.response = null;
         front.response_off = 0;
         front.response_len_read = 0;
@@ -122,7 +122,7 @@ pub const Requests = struct {
             req.completion = .{
                 .token = req.token,
                 .body = async_driver.ResponseBody.allocatorOwned(self.objects.allocator, body),
-                .validated = .{ .packet = body, .expectation = expectation, .effective_rcode = rcode },
+                .validated = .{ .packet = body, .expectation = expectation, .effective_rcode = inspection.effective_rcode, .layout = inspection.layout },
             };
         } else self.objects.allocator.free(body);
         self.inflight.remove(req);

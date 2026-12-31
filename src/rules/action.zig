@@ -39,7 +39,7 @@ pub const ModifyContext = struct {
 
 /// Each action borrows the previous packet until the replacement and its EDNS view are ready.
 pub const PacketEdits = struct {
-    pub const EdnsParseMode = enum { none, header_only, full };
+    pub const EdnsParseMode = enum { none, header_only };
 
     packet: ?[]u8 = null,
     opt: ?edns.EdnsOpt = null,
@@ -55,7 +55,6 @@ pub const PacketEdits = struct {
         const opt: ?edns.EdnsOpt = switch (edns_mode) {
             .none => null,
             .header_only => try edns.parser.parseView(updated, null),
-            .full => try edns.parseEdnsFromPacket(updated, context.allocator),
         };
         self.deinit(context.allocator);
         self.* = .{ .packet = updated, .opt = opt };
@@ -116,7 +115,7 @@ fn applyEdnsOps(
     if (!remove_ecs and set_ecs == null) return;
     if (remove_ecs and set_ecs == null) {
         const current = context.edns_opt orelse return;
-        if (edns.findEdnsOption(&current, .CLIENT_SUBNET) == null) return;
+        if (!edns.hasEdnsOption(&current, .CLIENT_SUBNET)) return;
     }
 
     const request_id = context.request_id;

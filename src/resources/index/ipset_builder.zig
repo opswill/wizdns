@@ -78,8 +78,9 @@ pub fn mergeRangesToSplitAddrRanges(
     return .{ .v4 = v4, .v6 = v6 };
 }
 
-pub fn contains(ranges_v4: []const types.AddrRangeV4, ranges_v6: []const types.AddrRangeV6, ip: @import("../../platform/mod.zig").compat.dns_resolve.IpBytes) bool {
+pub inline fn contains(ranges_v4: []const types.AddrRangeV4, ranges_v6: []const types.AddrRangeV6, ip: @import("../../platform/mod.zig").compat.dns_resolve.IpBytes) bool {
     if (ip == .ip4) {
+        if (ranges_v4.len == 0) return false;
         const query = std.mem.readInt(u32, &ip.ip4, .big);
         var low: usize = 0;
         var high = ranges_v4.len;
@@ -90,12 +91,13 @@ pub fn contains(ranges_v4: []const types.AddrRangeV4, ranges_v6: []const types.A
         return low != 0 and query <= ranges_v4[low - 1].to;
     }
 
-    const query_slice = &ip.ip6;
+    if (ranges_v6.len == 0) return false;
+    const query = std.mem.readInt(u128, &ip.ip6, .big);
     var low: usize = 0;
     var high = ranges_v6.len;
     while (low < high) {
         const mid = low + (high - low) / 2;
-        if (std.mem.order(u8, &ranges_v6[mid].from, query_slice) != .gt) low = mid + 1 else high = mid;
+        if (std.mem.readInt(u128, &ranges_v6[mid].from, .big) <= query) low = mid + 1 else high = mid;
     }
-    return low != 0 and std.mem.order(u8, query_slice, &ranges_v6[low - 1].to) != .gt;
+    return low != 0 and query <= std.mem.readInt(u128, &ranges_v6[low - 1].to, .big);
 }

@@ -56,6 +56,8 @@ pub const StartInput = struct {
     bypass_cache: bool = false,
     cache_write_mode: response_commit.WriteMode = .automatic,
     record_client_metrics: bool = true,
+    /// Written during start only. The listener owns the destination.
+    udp_payload_size: ?*u16 = null,
 };
 
 pub const StepResult = union(enum) {
@@ -96,13 +98,19 @@ const PendingGeneration = union(enum) {
     continuation: usize,
 };
 
+// A failed encoding is final for the unchanged packet during this synchronous step.
+const RequestVariant = union(enum) { pending, encoded: ?[]const u8 };
+
 const ForwardStepInput = struct {
     dispatcher: ?*pipeline.Dispatcher,
     allocator: std.mem.Allocator,
     listener_name: ?[]const u8,
     request_id: [8]u8,
     original: ForwardState,
+    lower_name: []const u8,
     request_header: dns_packet.DnsHeader,
+    opt: edns_mod.parser.Summary,
+    variant: RequestVariant,
     deadline_ns: ?u64,
     completion_ctx: *anyopaque,
     completion_fn: upstream_async.CompletionFn,
@@ -129,17 +137,6 @@ fn noteDurationMetrics(listener_name: ?[]const u8, started_ns: u64) void {
     if (metrics_registry.metricsCollector()) |collector| {
         collector.observeRequestDuration(listener_name, platform.compat.time.monotonicNs() -| started_ns);
     }
-}
-
-fn parseRequestEdns(packet: []const u8, allocator: std.mem.Allocator, retain_options: bool) !?edns_mod.EdnsOpt {
-    const opt = try edns_mod.parser.parseView(packet, if (retain_options) allocator else null);
-    if (opt) |view| {
-        if (view.version > 0) {
-            view.deinitView(allocator);
-            return error.UnsupportedEdnsVersion;
-        }
-    }
-    return opt;
 }
 
 pub const Operation = struct {
@@ -220,16 +217,15 @@ pub const Operation = struct {
     fn forwardRequest(
         self: *Operation,
         input: *const ForwardStepInput,
-        normalized_name: []const u8,
         marks: *request_match.MarkList,
         edns_opt: ?edns_mod.EdnsOpt,
     ) !StepResult {
-        const dispatcher = input.dispatcher orelse return self.finishForwardStep(input, input.original, normalized_name);
-        const engine = dispatcher.rules_engine orelse return self.finishForwardStep(input, input.original, normalized_name);
+        const dispatcher = input.dispatcher orelse return self.finishForwardStep(input, input.original, null);
+        const engine = dispatcher.rules_engine orelse return self.finishForwardStep(input, input.original, null);
         var context = request_match.RequestMatchContext{
             .listener_name = input.listener_name,
             .query_domain = input.original.name,
-            .query_domain_lower = normalized_name,
+            .query_domain_lower = input.lower_name,
             .query_type = input.original.qtype,
             .request_id = input.request_id[0..],
             .result_allocator = input.allocator,
@@ -249,17 +245,19 @@ pub const Operation = struct {
 
         var forward = input.original;
         forward.matched_rule_index = result.matched_rule_index;
-        var actual_name_buf: [255]u8 = undefined;
+        var actual_name_buf: [dns_packet.name.MAX_PRESENTATION_BYTES]u8 = undefined;
+        var modified: ?dns_packet.ParsedRequestView = null;
         if (result.modified_packet) |packet| {
             forward.packet = packet;
-            const actual = try dns_packet.parseQueryIntoBuffer(packet, &actual_name_buf);
+            const actual = try dns_packet.parseRequestWithHeaderIntoBuffer(packet, &actual_name_buf);
+            modified = actual;
             forward.name = actual.name;
             forward.qtype = actual.qtype;
             forward.qclass = actual.class;
         }
 
         if (try self.applyRequestAction(dispatcher, input, &result, &forward)) |step| return step;
-        return self.finishForwardStep(input, forward, if (result.modified_packet == null) normalized_name else null);
+        return self.finishForwardStep(input, forward, modified);
     }
 
     fn applyRequestAction(
@@ -287,7 +285,7 @@ pub const Operation = struct {
             },
             .reject_rcode => |rcode| {
                 const response = try dns_packet.buildRejectResponse(forward.packet, rcode, allocator);
-                self.noteFinalPacket(input.listener_name, response);
+                self.noteFinalResponse(input.listener_name, response.len, rcode & 0xf);
                 query_metrics.logCompletion(request_id[0..], log_name, log_qtype, "rejected_rcode", "-", response.len);
                 return .{ .final_response = .{ .body = ResponseBody.allocatorOwned(allocator, response) } };
             },
@@ -305,28 +303,22 @@ pub const Operation = struct {
         };
     }
 
-    fn finishForwardStep(self: *Operation, input: *const ForwardStepInput, forward: ForwardState, lower_name: ?[]const u8) !StepResult {
+    fn finishForwardStep(self: *Operation, input: *const ForwardStepInput, forward: ForwardState, modified: ?dns_packet.ParsedRequestView) !StepResult {
         const target = forward.target.?;
-        var normalized_name_buf: [dns_packet.name.MAX_WIRE_BYTES]u8 = undefined;
-        var normalized_name_view: ?[]const u8 = null;
-
+        var normalized_name_buf: [dns_packet.name.MAX_PRESENTATION_BYTES]u8 = undefined;
+        var response_key: ?[]const u8 = null;
         if (input.dispatcher) |dispatcher| {
             if (dispatcher.response_cache) |response_cache| {
-                const normalized_name = if (lower_name) |lower|
-                    dns_packet.name.withoutTrailingDot(lower)
-                else
-                    try dns_packet.name.normalizeLowerWithoutTrailingDotInto(forward.name, &normalized_name_buf);
-                if (!input.bypass_cache) {
-                    if (try cache_lookup.response(response_cache, .{
-                        .listener_name = input.listener_name,
-                        .query_packet = forward.packet,
-                        .normalized_qname = normalized_name,
-                        .qtype = forward.qtype,
-                        .qclass = forward.qclass,
-                        .upstream_name = target.getName(),
-                        .matched_rule_index = forward.matched_rule_index,
-                        .transport_profile = input.transport_profile,
-                    }, input.allocator)) |cached_response| {
+                const normalized_name = if (modified == null) dns_packet.name.withoutTrailingDot(input.lower_name) else try dns_packet.name.normalizeLowerWithoutTrailingDotInto(forward.name, &normalized_name_buf);
+                const variant = if (modified) |m|
+                    cache_key.parsedVariant(forward.packet, m.name, m.header.arcount, m.opt, input.transport_profile)
+                else switch (input.variant) {
+                    .pending => cache_key.parsedVariant(forward.packet, forward.name, input.request_header.arcount, input.opt, input.transport_profile),
+                    .encoded => |encoded| encoded,
+                };
+                if (variant) |v| response_key = cache_key.responseWithVariant(normalized_name, forward.qtype, forward.qclass, input.listener_name, target.getName(), forward.matched_rule_index, v) catch null;
+                if (!input.bypass_cache and response_key != null) {
+                    if (try cache_lookup.lookup(response_cache, response_key.?, forward.packet, input.allocator)) |cached_response| {
                         var cached = cached_response;
                         if (cached.needs_refresh) enqueueRefresh(
                             dispatcher,
@@ -345,7 +337,6 @@ pub const Operation = struct {
                         return .{ .final_response = .{ .body = ResponseBody.moveFrom(&cached.response.body) } };
                     }
                 }
-                normalized_name_view = normalized_name;
             }
         }
 
@@ -353,20 +344,24 @@ pub const Operation = struct {
             .current => |generation| generation,
             .continuation => try self.beginContinuationPending(),
         };
+        const engine = if (input.dispatcher) |d| d.rules_engine else null;
+        const preserve = input.generation == .current and engine != null and engine.?.hasResponseRules(forward.matched_rule_index);
+        const lower_tail = if (preserve and input.original.name.ptr != input.lower_name.ptr) input.lower_name else "";
         self.pending_query = try OwnedQuery.init(input.allocator, .{
+            .borrowed_original = if (input.generation == .continuation and modified == null) &self.original_request.? else null,
             .packet = forward.packet,
             .name = forward.name,
-            .normalized_name = normalized_name_view,
+            .response_cache_key = response_key,
             .qtype = forward.qtype,
-            .qclass = forward.qclass,
             .target_name = target.getName(),
             .listener_name = input.listener_name,
             .matched_rule_index = forward.matched_rule_index,
             .packet_cache_key = input.packet_cache_key,
-            .transport_profile = input.transport_profile,
+            .lower_tail = if (modified == null) lower_tail else "",
             .policy_epoch = input.policy_epoch,
             .cache_write_mode = input.cache_write_mode,
         });
+        if (preserve) try self.storeOriginalRequest(input, modified == null, lower_tail);
         const owned = self.pending_query.?;
 
         return .{ .pending_upstream = .{
@@ -385,10 +380,11 @@ pub const Operation = struct {
     }
 
     pub fn startForwardOnly(self: *Operation, input: StartInput) !StepResult {
+        if (input.udp_payload_size) |size| size.* = 512;
         if (self.isCanceled()) return .drop;
         self.beginMetrics(input.listener_name, input.record_client_metrics);
 
-        var name_buf: [255]u8 = undefined;
+        var name_buf: [dns_packet.name.MAX_PRESENTATION_BYTES]u8 = undefined;
         const parsed = dns_packet.parseRequestWithHeaderIntoBuffer(input.query_packet, name_buf[0..]) catch |err| {
             self.recordDuration();
             if (err == error.NotQuery) return .drop;
@@ -396,7 +392,7 @@ pub const Operation = struct {
                 const response_rcode = if (err == error.UnsupportedOpcode) dns_packet.rcode.NOTIMP else dns_packet.rcode.FORMERR;
                 const response = dns_packet.buildHeaderOnlyResponse(input.query_packet, response_rcode, input.allocator) catch |build_err|
                     return .{ .failed = build_err };
-                self.noteFinalPacket(input.listener_name, response);
+                self.noteFinalResponse(input.listener_name, response.len, response_rcode);
                 return .{ .final_response = .{ .body = ResponseBody.allocatorOwned(input.allocator, response) } };
             }
             return .{ .failed = err };
@@ -407,22 +403,37 @@ pub const Operation = struct {
         self.request_id = input.request_id;
         errdefer self.finishCompletion();
 
-        var lower_name_buf: [255]u8 = undefined;
-        const normalized_name = std.ascii.lowerString(lower_name_buf[0..parsed.name.len], parsed.name);
+        var lower_name_buf: [dns_packet.name.MAX_PRESENTATION_BYTES]u8 = undefined;
+        const normalized_name = if (request_match.hasUpperAscii(parsed.name))
+            std.ascii.lowerString(lower_name_buf[0..parsed.name.len], parsed.name)
+        else
+            parsed.name;
         noteStartMetrics(input, normalized_name, parsed.qtype);
+        const edns_opt = parsed.opt.view(input.query_packet);
+        if (edns_opt) |opt| {
+            if (input.udp_payload_size) |size| size.* = @max(512, opt.udp_size);
+            if (opt.version != 0) {
+                const response = try dns_packet.buildBadVersResponse(input.query_packet, input.allocator);
+                self.noteFinalResponse(input.listener_name, response.len, 16);
+                self.finishCompletion();
+                return .{ .final_response = .{ .body = ResponseBody.allocatorOwned(input.allocator, response) } };
+            }
+        }
+        var variant: RequestVariant = .pending;
         var packet_cache_key: ?[]const u8 = null;
         if (input.dispatcher) |dispatcher| {
             const use_packet_cache = !input.bypass_cache or input.cache_write_mode == .automatic;
             if (use_packet_cache) if (dispatcher.packet_cache) |packet_cache| {
-                packet_cache_key = cache_key.packet(
+                const encoded = cache_key.parsedVariant(input.query_packet, parsed.name, parsed.header.arcount, parsed.opt, input.transport_profile);
+                variant = .{ .encoded = encoded };
+                if (encoded) |v| packet_cache_key = cache_key.packetWithVariant(
                     normalized_name,
                     parsed.qtype,
                     parsed.class,
                     input.listener_name,
                     input.source_addr,
-                    dispatcher.packet_variation.vary_by_source,
-                    input.query_packet,
-                    input.transport_profile,
+                    dispatcher.variesBySource(),
+                    v,
                 ) catch null;
                 if (!input.bypass_cache) if (packet_cache_key) |key| {
                     if (try cache_lookup.lookup(packet_cache, key, input.query_packet, input.allocator)) |cached_response| {
@@ -437,28 +448,8 @@ pub const Operation = struct {
             };
         }
 
-        const engine = if (input.dispatcher) |dispatcher| dispatcher.rules_engine else null;
         var marks: request_match.MarkList = .empty;
         defer marks.deinit(input.allocator);
-        const edns_opt: ?edns_mod.EdnsOpt = if (parsed.header.arcount == 0)
-            null
-        else
-            parseRequestEdns(input.query_packet, input.allocator, if (engine) |e| e.predicates.request_options else false) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                const response = if (err == error.UnsupportedEdnsVersion)
-                    try dns_packet.buildBadVersResponse(input.query_packet, input.allocator)
-                else
-                    try dns_packet.buildHeaderOnlyResponse(input.query_packet, dns_packet.rcode.FORMERR, input.allocator);
-                self.noteFinalResponse(
-                    input.listener_name,
-                    response.len,
-                    if (err == error.UnsupportedEdnsVersion) 16 else dns_packet.rcode.FORMERR,
-                );
-                self.finishCompletion();
-                return .{ .final_response = .{ .body = ResponseBody.allocatorOwned(input.allocator, response) } };
-            };
-        defer if (edns_opt) |opt| opt.deinitView(input.allocator);
-
         const step = try self.forwardRequest(&.{
             .dispatcher = input.dispatcher,
             .allocator = input.allocator,
@@ -471,7 +462,10 @@ pub const Operation = struct {
                 .qtype = parsed.qtype,
                 .qclass = parsed.class,
             },
+            .lower_name = normalized_name,
             .request_header = parsed.header,
+            .opt = parsed.opt,
+            .variant = variant,
             .deadline_ns = input.deadline_ns,
             .completion_ctx = input.completion_ctx,
             .completion_fn = input.completion_fn,
@@ -482,15 +476,12 @@ pub const Operation = struct {
             .source_addr = input.source_addr,
             .policy_epoch = policy_epoch,
             .cache_write_mode = input.cache_write_mode,
-        }, normalized_name, &marks, edns_opt);
+        }, &marks, edns_opt);
         if (step != .pending_upstream) {
             self.finishCompletion();
-        } else if (engine) |e| {
-            if (e.hasResponseRules(self.pending_query.?.matched_rule_index)) {
-                try self.storeOriginalRequest(input, parsed.name, parsed.qtype, parsed.class, packet_cache_key, policy_epoch);
-                self.original_request.?.marks = marks;
-                marks = .empty;
-            }
+        } else if (self.original_request) |*original| {
+            original.marks = marks;
+            marks = .empty;
         }
         return step;
     }
@@ -608,6 +599,7 @@ pub const Operation = struct {
         return switch (completion) {
             .ok => |*ok| blk: {
                 const upstream_effective_rcode = ok.effective_rcode;
+                const layout = ok.layout;
                 var body = ResponseBody.moveFrom(&ok.body);
                 completion.deinit();
                 if (self.pending_query) |owned| {
@@ -615,13 +607,14 @@ pub const Operation = struct {
                         if (d.rules_engine) |engine| {
                             if (engine.hasResponseRules(owned.matched_rule_index)) {
                                 if (dns_packet.parseHeader(body.slice())) |header| {
-                                    var response_eval = engine.evaluateResponse(
+                                    var response_eval = engine.evaluateResponseWithLayout(
                                         body.slice(),
                                         header,
                                         if (self.original_request) |orig| orig.packet else owned.packet,
                                         self.request_id[0..],
                                         owned.matched_rule_index,
                                         owned.allocator,
+                                        layout,
                                     ) catch |err| {
                                         body.deinit();
                                         break :blk .{ .failed = err };
@@ -657,7 +650,7 @@ pub const Operation = struct {
                                         .reject_rcode => |rcode| {
                                             final_body.deinit();
                                             const reject_resp = dns_packet.buildRejectResponse(owned.packet, rcode, owned.allocator) catch |err| break :blk .{ .failed = err };
-                                            self.noteFinalPacket(owned.listener_name, reject_resp);
+                                            self.noteFinalResponse(owned.listener_name, reject_resp.len, rcode & 0xf);
                                             query_metrics.logCompletion(self.request_id[0..], owned.name, owned.qtype, "rejected_rcode", owned.target_name, reject_resp.len);
                                             break :blk .{ .final_response = .{ .body = ResponseBody.allocatorOwned(owned.allocator, reject_resp) } };
                                         },
@@ -678,7 +671,10 @@ pub const Operation = struct {
 
                                     response_commit.accept(d, final_body.slice(), final_effective_rcode, operation_state.responseCommitContext(owned, self.request_id[0..]), self.record_client_metrics);
                                     break :blk .{ .final_response = .{ .body = final_body } };
-                                } else |_| {}
+                                } else |err| {
+                                    body.deinit();
+                                    break :blk .{ .failed = err };
+                                }
                             }
                         }
                         response_commit.accept(d, body.slice(), upstream_effective_rcode, operation_state.responseCommitContext(owned, self.request_id[0..]), self.record_client_metrics);
@@ -717,36 +713,26 @@ pub const Operation = struct {
         return self.state.load(.acquire) == @backingInt(State.canceled);
     }
 
-    fn storeOriginalRequest(
-        self: *Operation,
-        input: StartInput,
-        name: []const u8,
-        qtype: u16,
-        qclass: u16,
-        packet_cache_key: ?[]const u8,
-        policy_epoch: u64,
-    ) !void {
-        self.clearOriginalRequest();
-        const shared = if (self.pending_query) |pending|
-            std.mem.eql(u8, pending.packet, input.query_packet) and
-                std.mem.eql(u8, pending.name, name) and
-                std.mem.eql(u8, pending.packet_cache_key orelse "", packet_cache_key orelse "")
-        else
-            false;
-        const storage = if (shared) self.pending_query.?.storage else try std.mem.concat(input.allocator, u8, &.{ input.query_packet, name, packet_cache_key orelse "" });
-        const packet = if (shared) self.pending_query.?.packet else storage[0..input.query_packet.len];
-        const name_end = input.query_packet.len + name.len;
-        const owned_name = if (shared) self.pending_query.?.name else storage[input.query_packet.len..name_end];
-        const owned_key = if (shared) self.pending_query.?.packet_cache_key else if (packet_cache_key != null) storage[name_end..] else null;
+    fn storeOriginalRequest(self: *Operation, input: *const ForwardStepInput, shared: bool, lower_tail: []const u8) !void {
+        const pending = &self.pending_query.?;
+        const original = input.original;
+        const key = input.packet_cache_key orelse "";
+        const storage = if (shared) pending.storage else try std.mem.concat(input.allocator, u8, &.{ original.packet, original.name, key, lower_tail });
+        const packet = storage[0..original.packet.len];
+        const owned_name = storage[packet.len..][0..original.name.len];
+        const owned_key = if (shared) pending.packet_cache_key else if (input.packet_cache_key != null) storage[packet.len + owned_name.len ..][0..key.len] else null;
         // OriginalRequest owns the immutable backing; pending borrows until continuation clears it.
-        if (shared) self.pending_query.?.storage = &.{};
+        if (shared) pending.storage = &.{};
         self.original_request = .{
             .allocator = input.allocator,
             .storage = storage,
             .packet = packet,
             .name = owned_name,
-            .qtype = qtype,
-            .qclass = qclass,
+            .qtype = original.qtype,
+            .qclass = original.qclass,
+            .opt = input.opt,
+            .header = input.request_header,
+            .has_lower_tail = lower_tail.len != 0,
             .listener_name = input.listener_name,
             .source_addr = input.source_addr,
             .completion_ctx = input.completion_ctx,
@@ -754,7 +740,7 @@ pub const Operation = struct {
             .deadline_ns = input.deadline_ns,
             .packet_cache_key = owned_key,
             .transport_profile = input.transport_profile,
-            .policy_epoch = policy_epoch,
+            .policy_epoch = input.policy_epoch,
             .bypass_cache = input.bypass_cache,
             .cache_write_mode = input.cache_write_mode,
         };
@@ -771,14 +757,8 @@ pub const Operation = struct {
 
         var original = &(self.original_request orelse return error.MissingOriginalRequest);
         const allocator = original.allocator;
-        const header = dns_packet.parseHeader(original.packet) catch unreachable;
-        const edns_opt: ?edns_mod.EdnsOpt = if (header.arcount == 0)
-            null
-        else
-            try parseRequestEdns(original.packet, allocator, if (dispatcher.rules_engine) |e| e.predicates.request_options else false);
-        defer if (edns_opt) |opt| opt.deinitView(allocator);
-        var lower_name_buf: [255]u8 = undefined;
-        const query_domain_lower = std.ascii.lowerString(lower_name_buf[0..original.name.len], original.name);
+        const edns_opt = original.opt.view(original.packet);
+        const query_domain_lower = if (original.has_lower_tail) original.storage[original.storage.len - original.name.len ..] else original.name;
 
         return self.forwardRequest(&.{
             .dispatcher = dispatcher,
@@ -792,7 +772,10 @@ pub const Operation = struct {
                 .qtype = original.qtype,
                 .qclass = original.qclass,
             },
-            .request_header = header,
+            .request_header = original.header,
+            .lower_name = query_domain_lower,
+            .opt = original.opt,
+            .variant = .pending,
             .deadline_ns = original.deadline_ns,
             .completion_ctx = original.completion_ctx,
             .completion_fn = original.completion_fn,
@@ -803,7 +786,7 @@ pub const Operation = struct {
             .source_addr = original.source_addr,
             .policy_epoch = original.policy_epoch,
             .cache_write_mode = original.cache_write_mode,
-        }, query_domain_lower, &original.marks, edns_opt);
+        }, &original.marks, edns_opt);
     }
 
     fn beginMetrics(self: *Operation, listener_name: ?[]const u8, record_client_metrics: bool) void {

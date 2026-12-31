@@ -13,11 +13,23 @@ pub const QueryExpectation = struct {
     question_hash: [2]u64,
 };
 
+/// Borrow-free facts from a validated DNS payload, unchanged by TXID restoration.
+pub const Layout = struct {
+    offsets: [3]u16,
+    opt: edns_parser.Summary,
+};
+
+pub const Inspection = struct {
+    layout: Layout,
+    effective_rcode: u16,
+};
+
 /// Valid only for this unchanged body and expectation. TXID restoration updates the expectation.
 pub const ValidatedResponse = struct {
     packet: []const u8,
     expectation: QueryExpectation,
     effective_rcode: u16,
+    layout: Layout,
 
     pub fn matches(self: ValidatedResponse, body: []const u8, expectation: QueryExpectation) bool {
         return self.packet.ptr == body.ptr and self.packet.len == body.len and std.meta.eql(self.expectation, expectation);
@@ -42,7 +54,7 @@ pub fn validateResponse(response_packet: []const u8) !void {
 }
 
 pub fn validateResponseRcode(response_packet: []const u8) !u16 {
-    return validateResponseCore(response_packet, null);
+    return (try inspect(response_packet, null)).effective_rcode;
 }
 
 pub fn validateResponseMatchesQuery(response_packet: []const u8, query_packet: []const u8) !void {
@@ -51,10 +63,11 @@ pub fn validateResponseMatchesQuery(response_packet: []const u8, query_packet: [
 }
 
 pub fn validateResponseMatchesExpectation(response_packet: []const u8, expectation: QueryExpectation) !u16 {
-    return validateResponseCore(response_packet, expectation);
+    return (try inspect(response_packet, expectation)).effective_rcode;
 }
 
-fn validateResponseCore(response_packet: []const u8, expectation_opt: ?QueryExpectation) !u16 {
+pub fn inspect(response_packet: []const u8, expectation_opt: ?QueryExpectation) !Inspection {
+    if (response_packet.len > framing.MAX_PAYLOAD_BYTES) return error.InvalidDnsResponse;
     if (response_packet.len < framing.HEADER_BYTES) return error.InvalidDnsResponse;
 
     const header = packet_reader.parseHeader(response_packet) catch return error.InvalidDnsResponse;
@@ -78,29 +91,25 @@ fn validateResponseCore(response_packet: []const u8, expectation_opt: ?QueryExpe
         }
     }
 
+    const answer: u16 = @intCast(pos);
     for (0..header.ancount) |_| {
         const rr = validateResourceRecord(response_packet, &pos) catch return error.InvalidDnsResponse;
         if (rr.rtype == 41) return error.InvalidDnsResponse;
     }
+    const authority: u16 = @intCast(pos);
     for (0..header.nscount) |_| {
         const rr = validateResourceRecord(response_packet, &pos) catch return error.InvalidDnsResponse;
         if (rr.rtype == 41) return error.InvalidDnsResponse;
     }
-    var opt_found = false;
-    var extended_rcode: u8 = 0;
+    const additional: u16 = @intCast(pos);
+    var opt: edns_parser.Summary = .{};
     for (0..header.arcount) |_| {
-        const owner_is_root = pos < response_packet.len and response_packet[pos] == 0;
         const rr = validateResourceRecord(response_packet, &pos) catch return error.InvalidDnsResponse;
-        if (rr.rtype == 41) {
-            if (!owner_is_root or opt_found) return error.InvalidDnsResponse;
-            opt_found = true;
-            extended_rcode = @intCast(rr.ttl >> 24);
-            var options = edns_parser.OptionIterator.init(response_packet[rr.rdata_start..rr.rdata_end]);
-            while (options.next() catch return error.InvalidDnsResponse) |_| {}
-        }
+        if (rr.rtype == 41) opt.observe(response_packet, rr) catch return error.InvalidDnsResponse;
     }
     if (pos != response_packet.len) return error.InvalidDnsResponse;
-    return (@as(u16, extended_rcode) << 4) | header.rcode;
+    const extended: u16 = if (opt.view(response_packet)) |v| v.extended_rcode else 0;
+    return .{ .effective_rcode = (extended << 4) | header.rcode, .layout = .{ .offsets = .{ answer, authority, additional }, .opt = opt } };
 }
 
 fn validateResourceRecord(packet: []const u8, pos: *usize) !wire_scan.ResourceRecordInfo {

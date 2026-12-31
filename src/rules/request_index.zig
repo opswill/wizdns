@@ -4,23 +4,24 @@ const std = @import("std");
 const types = @import("../config/mod.zig").types;
 const packet = @import("../wire/dns/mod.zig");
 const request_match = @import("request_match.zig");
-const predicates_mod = @import("predicates.zig");
 
 pub const NO_PROVEN: u32 = std.math.maxInt(u32);
 
 pub const StepRef = struct {
     rule_index: u32,
     step_flat_index: u32,
-    order: u32,
     proven_node: u32 = NO_PROVEN,
 };
 
 const RefList = std.ArrayList(StepRef);
-const QtypeMap = std.AutoHashMapUnmanaged(u16, RefList);
-const StringMap = std.StringHashMapUnmanaged(RefList);
+// The immutable map owns singleton references. Only shared keys need a list.
+const Bucket = union(enum) { single: StepRef, multiple: u32 };
+const QtypeMap = std.AutoHashMapUnmanaged(u16, Bucket);
+const StringMap = std.StringHashMapUnmanaged(Bucket);
 
 pub const RequestIndex = struct {
     allocator: std.mem.Allocator,
+    shared_lists: std.ArrayList(RefList) = .empty,
     fallback: RefList = .empty,
     qname_fallback: RefList = .empty,
     qname_resource_fallback: RefList = .empty,
@@ -28,59 +29,43 @@ pub const RequestIndex = struct {
     qtype: QtypeMap = .empty,
     listener: StringMap = .empty,
     qname_full: StringMap = .empty,
+    full_lengths: std.StaticBitSet(packet.name.MAX_TEXT_BYTES + 1) = .empty,
     qname_suffix: StringMap = .empty,
+    domain_only: bool = false,
+    qtype_only: bool = false,
     has_dotted_suffix: bool = false,
     has_bare_suffix: bool = false,
+    min_suffix_len: u8 = 255,
+    max_suffix_len: u8 = 0,
     owned_keys: std.ArrayList([]u8) = .empty,
 
-    pub fn build(allocator: std.mem.Allocator, rules: []const types.Rule, predicates: *const predicates_mod.Predicates) !RequestIndex {
-        var index = RequestIndex{ .allocator = allocator };
-        errdefer index.deinit();
-
-        var order: u32 = 0;
-        for (rules, 0..) |*rule, rule_idx| {
-            const request_rules = rule.request orelse continue;
-            const steps_span = predicates.rules[rule_idx].request_steps;
-            for (request_rules, 0..) |*request_rule, step_idx| {
-                const flat_idx: u32 = steps_span.start + @as(u32, @intCast(step_idx));
-                const ref = StepRef{
-                    .rule_index = @intCast(rule_idx),
-                    .step_flat_index = flat_idx,
-                    .order = order,
-                };
-                order += 1;
-
-                if (extractGate(&request_rule.match, true)) |leaf| {
-                    var hit = ref;
-                    hit.proven_node = predicates.request_steps.items[flat_idx].gate_node;
-                    switch (leaf.*) {
-                        .qtype => |qtypes| try index.addQtypes(qtypes, hit),
-                        .listener => |listeners| try index.addStrings(&index.listener, listeners, hit, false, false),
-                        .mark => try index.mark_fallback.append(allocator, ref),
-                        .qname, .@"or" => {
-                            if (leaf.* == .qname and leaf.qname.resource != null) {
-                                try index.qname_resource_fallback.append(allocator, ref);
-                                continue;
-                            }
-                            try index.qname_fallback.append(allocator, ref);
-                            try index.addDomains(leaf, hit);
-                        },
-                        else => unreachable,
-                    }
-                } else {
-                    try index.fallback.append(allocator, ref);
-                }
-            }
+    pub fn addStep(self: *RequestIndex, gate: ?*const types.RequestMatch, rule_index: u32, flat_index: u32, gate_node: u32) !void {
+        const ref = StepRef{ .rule_index = rule_index, .step_flat_index = flat_index };
+        const leaf = gate orelse return self.fallback.append(self.allocator, ref);
+        var hit = ref;
+        hit.proven_node = gate_node;
+        switch (leaf.*) {
+            .qtype => |qtypes| try self.addQtypes(qtypes, hit),
+            .listener => |listeners| try self.addStrings(&self.listener, listeners, hit, false, false),
+            .mark => try self.mark_fallback.append(self.allocator, ref),
+            .qname, .@"or" => {
+                if (leaf.* == .qname and leaf.qname.resource != null)
+                    return self.qname_resource_fallback.append(self.allocator, ref);
+                try self.qname_fallback.append(self.allocator, ref);
+                try self.addDomains(leaf, hit);
+            },
+            else => unreachable,
         }
-        return index;
     }
 
     pub fn deinit(self: *RequestIndex) void {
-        deinitMap(self.allocator, &self.qtype);
-        deinitMap(self.allocator, &self.listener);
-        deinitMap(self.allocator, &self.qname_full);
-        deinitMap(self.allocator, &self.qname_suffix);
+        self.qtype.deinit(self.allocator);
+        self.listener.deinit(self.allocator);
+        self.qname_full.deinit(self.allocator);
+        self.qname_suffix.deinit(self.allocator);
 
+        for (self.shared_lists.items) |*list| list.deinit(self.allocator);
+        self.shared_lists.deinit(self.allocator);
         for (self.owned_keys.items) |key| self.allocator.free(key);
         self.owned_keys.deinit(self.allocator);
         self.mark_fallback.deinit(self.allocator);
@@ -99,18 +84,12 @@ pub const RequestIndex = struct {
 
     /// Populates `set` in-place. Returns false only if `set` is too small for the matched lists.
     pub fn populateCandidates(self: *const RequestIndex, set: anytype, context: *const request_match.RequestMatchContext, start_index: usize) bool {
-        if (!set.tryAdd(self.fallback.items)) return false;
-
-        if (self.qtype.count() != 0) if (context.query_type) |qt| {
-            if (self.qtype.get(qt)) |refs| {
-                if (!set.tryAdd(refs.items)) return false;
-            }
-        };
-        if (self.listener.count() != 0) if (context.listener_name) |listener_name| {
-            if (self.listener.get(listener_name)) |refs| {
-                if (!set.tryAdd(refs.items)) return false;
-            }
-        };
+        if (self.qtype_only) {
+            const qt = context.query_type orelse return true;
+            const bucket = self.qtype.getPtr(qt) orelse return true;
+            const refs = self.references(bucket);
+            return set.tryAdd(if (start_index == 0) refs else sliceAfterRule(refs, @intCast(start_index - 1)));
+        }
         if (self.qname_fallback.items.len != 0) {
             if (context.query_domain_lower) |domain| {
                 const normalized = request_match.trimDomainTrailingDot(domain);
@@ -121,9 +100,9 @@ pub const RequestIndex = struct {
                     if (!set.tryAdd(self.qname_fallback.items)) return false;
                 } else {
                     const saved_count = set.count;
-                    if (self.qname_full.count() != 0) {
-                        if (self.qname_full.get(normalized)) |refs| {
-                            if (!set.tryAdd(refs.items)) return false;
+                    if (self.full_lengths.isSet(normalized.len)) {
+                        if (self.qname_full.getPtr(normalized)) |refs| {
+                            if (!set.tryAdd(self.references(refs))) return false;
                         }
                     }
                     if (self.qname_suffix.count() != 0) {
@@ -140,7 +119,23 @@ pub const RequestIndex = struct {
             } else if (context.query_domain != null) {
                 if (!set.tryAdd(self.qname_fallback.items)) return false;
             }
+            if (self.domain_only) {
+                if (start_index != 0) set.skipRule(@intCast(start_index - 1));
+                return true;
+            }
         }
+        if (!set.tryAdd(self.fallback.items)) return false;
+
+        if (self.qtype.count() != 0) if (context.query_type) |qt| {
+            if (self.qtype.getPtr(qt)) |refs| {
+                if (!set.tryAdd(self.references(refs))) return false;
+            }
+        };
+        if (self.listener.count() != 0) if (context.listener_name) |listener_name| {
+            if (self.listener.getPtr(listener_name)) |refs| {
+                if (!set.tryAdd(self.references(refs))) return false;
+            }
+        };
         if (context.query_domain != null or context.query_domain_lower != null) {
             if (!set.tryAdd(self.qname_resource_fallback.items)) return false;
         }
@@ -151,35 +146,29 @@ pub const RequestIndex = struct {
         return true;
     }
 
-    pub fn activateMarkFallback(self: *const RequestIndex, set: anytype, after_rule_index: u32) void {
-        if (self.mark_fallback.items.len == 0 or set.has_mark_fallback) return;
-        set.addMarkFallback(self.mark_fallback.items, after_rule_index);
-    }
-
     const SuffixStatus = enum { ok, overflow, invalid_dots };
 
     fn addSuffixCandidates(self: *const RequestIndex, set: anytype, domain: []const u8) SuffixStatus {
-        if (self.has_bare_suffix) {
-            if (self.qname_suffix.get(domain)) |refs| {
-                if (!set.tryAdd(refs.items)) return .overflow;
+        if (domain.len < self.min_suffix_len) return .ok;
+        if (self.has_bare_suffix and domain.len <= self.max_suffix_len) {
+            if (self.qname_suffix.getPtr(domain)) |refs| {
+                if (!set.tryAdd(self.references(refs))) return .overflow;
             }
         }
-        var prev_dot = false;
-        for (domain, 0..) |ch, idx| {
-            if (ch != '.') {
-                prev_dot = false;
-                continue;
-            }
-            if (prev_dot) return .invalid_dots;
-            prev_dot = true;
+        // A bare key starts one byte after a separator. A dotted key includes it.
+        const first = domain.len -| (@as(usize, self.max_suffix_len) + 1);
+        const end = domain.len -| (self.min_suffix_len -| @as(u8, @intFromBool(self.has_dotted_suffix)));
+        for (domain[first..end], first..) |ch, idx| {
+            if (ch != '.') continue;
+            if (idx > 0 and domain[idx - 1] == '.') return .invalid_dots;
             if (self.has_dotted_suffix) {
-                if (self.qname_suffix.get(domain[idx..])) |refs| {
-                    if (!set.tryAdd(refs.items)) return .overflow;
+                if (self.qname_suffix.getPtr(domain[idx..])) |refs| {
+                    if (!set.tryAdd(self.references(refs))) return .overflow;
                 }
             }
             if (self.has_bare_suffix and idx + 1 < domain.len) {
-                if (self.qname_suffix.get(domain[idx + 1 ..])) |refs| {
-                    if (!set.tryAdd(refs.items)) return .overflow;
+                if (self.qname_suffix.getPtr(domain[idx + 1 ..])) |refs| {
+                    if (!set.tryAdd(self.references(refs))) return .overflow;
                 }
             }
         }
@@ -195,43 +184,77 @@ pub const RequestIndex = struct {
         if (leaf.qname.suffix) |names| try self.addStrings(&self.qname_suffix, names, hit, true, true);
     }
 
+    fn references(self: *const RequestIndex, bucket: *const Bucket) []const StepRef {
+        return switch (bucket.*) {
+            .single => |*ref| @as(*const [1]StepRef, @ptrCast(ref)),
+            .multiple => |idx| self.shared_lists.items[idx].items,
+        };
+    }
+
+    inline fn appendMapRef(self: *RequestIndex, entry: anytype, ref: StepRef) !void {
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .{ .single = ref };
+            return;
+        }
+        switch (entry.value_ptr.*) {
+            .single => |first| {
+                if (first.step_flat_index == ref.step_flat_index) return;
+                const idx = self.shared_lists.items.len;
+                try self.shared_lists.append(self.allocator, .empty);
+                try self.shared_lists.items[idx].appendSlice(self.allocator, &.{ first, ref });
+                entry.value_ptr.* = .{ .multiple = @intCast(idx) };
+            },
+            .multiple => |idx| {
+                const list = &self.shared_lists.items[idx];
+                if (list.getLast().step_flat_index != ref.step_flat_index) try list.append(self.allocator, ref);
+            },
+        }
+    }
+
     fn addQtypes(self: *RequestIndex, qtypes: []const []const u8, ref: StepRef) !void {
         for (qtypes) |qtype_str| {
             const code = packet.rr_types.queryTypeCodeFromString(qtype_str) orelse continue;
-            try appendMapRef(self.allocator, &self.qtype, code, ref);
+            try self.appendMapRef(try self.qtype.getOrPut(self.allocator, code), ref);
         }
     }
 
     fn addStrings(self: *RequestIndex, map: *StringMap, values: []const []const u8, ref: StepRef, comptime normalize_domain: bool, comptime is_suffix: bool) !void {
-        for (values) |value| {
-            const key = if (normalize_domain) try self.domainKey(map, value) else value;
-            if (is_suffix) {
-                if (key.len > 0 and key[0] == '.') {
-                    self.has_dotted_suffix = true;
-                } else {
-                    self.has_bare_suffix = true;
-                }
+        // Reserve for the largest batch, without assuming disjoint keys across steps.
+        if (values.len > 1) try map.ensureTotalCapacity(self.allocator, @intCast(values.len));
+        if (values.len > 1 and map.count() == 0) {
+            // Even duplicate keys in this batch all refer to the same step.
+            for (values) |value| {
+                const key = try self.indexKey(map, value, normalize_domain, is_suffix);
+                const slot = @call(.always_inline, StringMap.getOrPutAssumeCapacityAdapted, .{ map, key, std.hash_map.StringContext{} });
+                if (slot.found_existing) continue;
+                slot.key_ptr.* = key;
+                slot.value_ptr.* = .{ .single = ref };
             }
-            try appendMapRef(self.allocator, map, key, ref);
+            return;
+        }
+        for (values) |value| {
+            const key = try self.indexKey(map, value, normalize_domain, is_suffix);
+            try self.appendMapRef(try map.getOrPut(self.allocator, key), ref);
         }
     }
 
-    fn domainKey(self: *RequestIndex, map: *const StringMap, value: []const u8) ![]const u8 {
-        const trimmed = request_match.trimDomainTrailingDot(value);
-        // Lowercase keys can borrow configuration storage for the index lifetime.
-        for (trimmed) |ch| {
-            if (std.ascii.isUpper(ch)) break;
-        } else return trimmed;
-
-        var buf: [packet.name.MAX_WIRE_BYTES]u8 = undefined;
-        const owned = if (trimmed.len <= buf.len) blk: {
-            const lower = std.ascii.lowerString(&buf, trimmed);
-            if (map.getKey(lower)) |key| return key;
-            break :blk try self.allocator.dupe(u8, lower);
-        } else try std.ascii.allocLowerString(self.allocator, trimmed);
-        errdefer self.allocator.free(owned);
-        try self.owned_keys.append(self.allocator, owned);
-        return owned;
+    inline fn indexKey(self: *RequestIndex, map: *StringMap, value: []const u8, comptime normalize_domain: bool, comptime is_suffix: bool) ![]const u8 {
+        if (!normalize_domain) return value;
+        const key = try request_match.lowerDomainKey(self.allocator, &self.owned_keys, map, request_match.trimDomainTrailingDot(value));
+        if (is_suffix) {
+            // Longer presentation names use the ordered fallback.
+            const len: u8 = @intCast(@min(key.len, 255));
+            self.min_suffix_len = @min(self.min_suffix_len, len);
+            self.max_suffix_len = @max(self.max_suffix_len, len);
+            if (key.len > 0 and key[0] == '.') {
+                self.has_dotted_suffix = true;
+            } else {
+                self.has_bare_suffix = true;
+            }
+        } else if (key.len <= packet.name.MAX_TEXT_BYTES) {
+            self.full_lengths.set(key.len);
+        }
+        return key;
     }
 };
 
@@ -239,24 +262,25 @@ pub fn CandidateList(comptime max_lists: usize) type {
     return struct {
         const Self = @This();
         lists: [max_lists][]const StepRef = undefined,
-        count: usize = 0,
-        has_mark_fallback: bool = false,
+        count: if (max_lists <= 255) u8 else usize = 0,
+        order: enum { unchecked, disjoint, merge } = .unchecked,
 
         /// Reserves the final slot so activating mark_fallback mid-evaluation never overflows.
         pub fn tryAdd(self: *Self, refs: []const StepRef) bool {
             if (refs.len == 0) return true;
             if (self.count + 1 >= max_lists) return false;
+            self.order = .unchecked;
             self.lists[self.count] = refs;
             self.count += 1;
             return true;
         }
 
         pub fn addMarkFallback(self: *Self, refs: []const StepRef, after_rule_index: ?u32) void {
-            if (self.has_mark_fallback or refs.len == 0) return;
+            if (refs.len == 0) return;
             const tail = if (after_rule_index) |idx| sliceAfterRule(refs, idx) else refs;
-            self.has_mark_fallback = true;
             if (tail.len == 0) return;
             std.debug.assert(self.count < max_lists);
+            self.order = .unchecked;
             self.lists[self.count] = tail;
             self.count += 1;
         }
@@ -268,16 +292,40 @@ pub fn CandidateList(comptime max_lists: usize) type {
                 if (list.len == 1) self.count = 0 else self.lists[0] = list[1..];
                 return list[0];
             }
+            return self.nextMerged();
+        }
+
+        // Ordered ranges need one boundary check per list instead of a scan per step.
+        fn prepareMerge(self: *Self) void {
+            const lists = self.lists[0..self.count];
+            for (lists[1..], lists[0 .. lists.len - 1]) |list, prev| {
+                if (prev[prev.len - 1].step_flat_index >= list[0].step_flat_index) {
+                    self.order = .merge;
+                    return;
+                }
+            }
+            std.mem.reverse([]const StepRef, lists);
+            self.order = .disjoint;
+        }
+
+        noinline fn nextMerged(self: *Self) StepRef {
+            if (self.order == .unchecked) self.prepareMerge();
+            if (self.order == .disjoint) {
+                const i = self.count - 1;
+                const list = self.lists[i];
+                if (list.len == 1) self.count = i else self.lists[i] = list[1..];
+                return list[0];
+            }
             var selected = self.lists[0][0];
             var min_idx: usize = 0;
             var has_dup = false;
             for (self.lists[1..self.count], 1..) |list, idx| {
                 const head = list[0];
-                if (head.order < selected.order) {
+                if (head.step_flat_index < selected.step_flat_index) {
                     selected = head;
                     min_idx = idx;
                     has_dup = false;
-                } else if (head.order == selected.order) {
+                } else if (head.step_flat_index == selected.step_flat_index) {
                     if (selected.proven_node == NO_PROVEN) selected.proven_node = head.proven_node;
                     has_dup = true;
                 }
@@ -294,7 +342,7 @@ pub fn CandidateList(comptime max_lists: usize) type {
             var i: usize = 0;
             while (i < self.count) {
                 const list = self.lists[i];
-                if (list[0].order == selected.order) {
+                if (list[0].step_flat_index == selected.step_flat_index) {
                     if (list.len == 1) {
                         self.remove(i);
                         continue;
@@ -309,26 +357,24 @@ pub fn CandidateList(comptime max_lists: usize) type {
         fn remove(self: *Self, idx: usize) void {
             self.count -= 1;
             self.lists[idx] = self.lists[self.count];
+            self.order = .merge;
         }
 
         pub fn skipRule(self: *Self, rule_index: u32) void {
-            var i: usize = 0;
-            while (i < self.count) {
-                const list = self.lists[i];
-                if (list[0].rule_index <= rule_index) {
-                    if (list[list.len - 1].rule_index <= rule_index) {
-                        self.remove(i);
-                        continue;
-                    }
-                    self.lists[i] = list[std.sort.upperBound(StepRef, list, rule_index, compareRule)..];
-                }
-                i += 1;
+            // Trimming prefixes preserves disjoint order, including the reversed traversal order.
+            const lists = self.lists[0..self.count];
+            self.count = 0;
+            for (lists) |list| {
+                const tail = sliceAfterRule(list, rule_index);
+                if (tail.len == 0) continue;
+                self.lists[self.count] = tail;
+                self.count += 1;
             }
         }
     };
 }
 
-/// Small stack fast-path (264 bytes) covering typical multi-label DNS queries.
+/// Small stack fast-path covering typical multi-label DNS queries.
 pub const SmallCandidateSet = CandidateList(16);
 /// Full bound for a 253-byte DNS name (127 labels * 2 suffix lookups + 6 fixed lists + mark fallback).
 pub const CandidateSet = CandidateList(264);
@@ -338,8 +384,12 @@ fn compareRule(index: u32, ref: StepRef) std.math.Order {
 }
 
 fn sliceAfterRule(refs: []const StepRef, rule_index: u32) []const StepRef {
-    if (refs.len == 0 or refs[refs.len - 1].rule_index <= rule_index) return &.{};
-    if (refs[0].rule_index > rule_index) return refs;
+    if (refs.len == 0 or refs[0].rule_index > rule_index) return refs;
+    if (refs[refs.len - 1].rule_index <= rule_index) return &.{};
+    // Dense lists have one step per rule. Verify both sides for gaps or repeated rules.
+    const offset = rule_index - refs[0].rule_index;
+    if (offset < refs.len - 1 and refs[offset].rule_index <= rule_index and refs[offset + 1].rule_index > rule_index)
+        return refs[offset + 1 ..];
     return refs[std.sort.upperBound(StepRef, refs, rule_index, compareRule)..];
 }
 
@@ -367,57 +417,55 @@ fn isFallible(match: *const types.RequestMatch) bool {
     };
 }
 
-pub fn extractGate(match: *const types.RequestMatch, root: bool) ?*const types.RequestMatch {
-    return extractGateWithErrorGuard(match, root, false);
+pub fn extractGate(match: *const types.RequestMatch) ?*const types.RequestMatch {
+    if (match.* == .@"or") return if (pureDomainAlternatives(match)) match else null;
+    var fallible = false;
+    return prefixGate(match, &fallible);
 }
 
-fn extractGateWithErrorGuard(match: *const types.RequestMatch, root: bool, has_preceding_fallible: bool) ?*const types.RequestMatch {
+fn indexableDomain(m: types.DomainMatcher) bool {
+    if (m.keyword != null or m.prefix != null or m.regex != null or m.resource != null) return false;
+    // Linear suffix equality also trims the already trimmed suffix. A single
+    // suffix key cannot express both equality and subdomain semantics here.
+    if (m.suffix) |values| for (values) |raw| {
+        if (raw.len > 2 and std.mem.endsWith(u8, raw, "..")) return false;
+    };
+    return m.full != null or m.suffix != null;
+}
+
+fn pureDomainAlternatives(match: *const types.RequestMatch) bool {
     switch (match.*) {
-        .qtype, .listener, .mark => return match,
-        .qname => |m| {
-            if (m.keyword != null or m.prefix != null or m.regex != null) return null;
-            if (m.resource != null) return if (m.full == null and m.suffix == null) match else null;
-            // Only suppress mixed full+suffix AND gates when an earlier sibling can error.
-            if (!root and has_preceding_fallible and m.full != null and m.suffix != null) return null;
-            return if (m.full != null or m.suffix != null) match else null;
-        },
         .@"or" => |children| {
-            if (!root or children.len == 0) return null;
-            for (children) |*child| {
-                if (child.* != .qname and child.* != .@"or") return null;
-                if (child.* == .qname and child.qname.resource != null) return null;
-                if (extractGateWithErrorGuard(child, true, false) == null) return null;
-            }
-            return match;
+            if (children.len == 0) return false;
+            for (children) |*child| if (!pureDomainAlternatives(child)) return false;
+            return true;
         },
-        .@"and" => |conditions| {
-            var best: ?*const types.RequestMatch = null;
-            var seen_fallible = has_preceding_fallible;
-            for (conditions) |*condition| {
-                const candidate = extractGateWithErrorGuard(condition, false, seen_fallible);
-                if (isFallible(condition)) seen_fallible = true;
-                if (candidate) |cand| {
-                    if (best == null or gatePriority(cand) > gatePriority(best.?)) best = cand;
-                }
-            }
-            return best;
-        },
-        else => return null,
+        .qname => |m| return indexableDomain(m),
+        else => return false,
     }
 }
 
-fn appendMapRef(allocator: std.mem.Allocator, map: anytype, key: anytype, ref: StepRef) !void {
-    const entry = try map.getOrPut(allocator, key);
-    if (!entry.found_existing) {
-        entry.value_ptr.* = .empty;
-        // Most keys select a single step. Publish an empty list before any fallible allocation.
-        try entry.value_ptr.ensureTotalCapacityPrecise(allocator, 1);
-    } else if (entry.value_ptr.getLast().order == ref.order) return;
-    try entry.value_ptr.append(allocator, ref);
-}
-
-fn deinitMap(allocator: std.mem.Allocator, map: anytype) void {
-    var lists = map.valueIterator();
-    while (lists.next()) |list| list.deinit(allocator);
-    map.deinit(allocator);
+// A miss can exclude the entire step only before the first possible error.
+// Nested ANDs share this boundary with their enclosing siblings.
+fn prefixGate(match: *const types.RequestMatch, fallible: *bool) ?*const types.RequestMatch {
+    switch (match.*) {
+        .@"and" => |children| {
+            var best: ?*const types.RequestMatch = null;
+            for (children) |*child| {
+                if (prefixGate(child, fallible)) |candidate| {
+                    if (best == null or gatePriority(candidate) > gatePriority(best.?)) best = candidate;
+                }
+                if (fallible.*) break;
+            }
+            return best;
+        },
+        .qtype, .listener, .mark => return match,
+        else => {
+            fallible.* = isFallible(match);
+            if (match.* != .qname) return null;
+            const m = match.qname;
+            if (m.resource != null and m.full == null and m.suffix == null and m.keyword == null and m.prefix == null and m.regex == null) return match;
+            return if (indexableDomain(m)) match else null;
+        },
+    }
 }

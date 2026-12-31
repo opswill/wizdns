@@ -1,6 +1,7 @@
 // Runtime LOUDS succinct set matchers for sing-box SRS domain and AdGuard rules.
 const std = @import("std");
 
+const max_name_bytes = @import("../../wire/dns/name.zig").MAX_PRESENTATION_BYTES;
 const prefixLabel: u8 = '\r';
 const rootLabel: u8 = '\n';
 const anyLabel: u8 = '*';
@@ -27,19 +28,14 @@ fn consumeAdGuardMatchBudget(budget: *usize) bool {
 pub const DomainMatcher = struct {
     set: SuccinctSet,
 
-    /// Reverse bytes exactly as the index builder does.
     pub fn match(self: *const DomainMatcher, domain: []const u8) bool {
-        var reverse_buf: [255]u8 = undefined;
-        const reversed = reverseDomain(&reverse_buf, domain) orelse return false;
-        return self.has(reversed);
-    }
-
-    fn has(self: *const DomainMatcher, key: []const u8) bool {
+        if (domain.len > max_name_bytes) return false;
         var node_id: usize = 0;
         var bm_idx: usize = 0;
-        var i: usize = 0;
-        while (i < key.len) : (i += 1) {
-            const current_char = key[i];
+        var remaining = domain.len;
+        while (remaining != 0) {
+            remaining -= 1;
+            const current_char = domain[remaining];
             while (true) : (bm_idx += 1) {
                 if (self.set.getBit(self.set.label_bitmap, bm_idx) != 0) {
                     return false;
@@ -49,7 +45,7 @@ pub const DomainMatcher = struct {
                     return true;
                 }
                 if (next_label == rootLabel) {
-                    const next_node_id = self.set.countZeros(self.set.label_bitmap, self.set.ranks, bm_idx + 1);
+                    const next_node_id = childNode(bm_idx, node_id);
                     const has_next = self.set.getBit(self.set.leaves, next_node_id) != 0;
                     if (current_char == '.' and has_next) {
                         return true;
@@ -59,8 +55,9 @@ pub const DomainMatcher = struct {
                     break;
                 }
             }
-            node_id = self.set.countZeros(self.set.label_bitmap, self.set.ranks, bm_idx + 1);
-            bm_idx = self.set.selectIthOne(self.set.label_bitmap, self.set.ranks, self.set.selects, node_id - 1) + 1;
+            const child = childNode(bm_idx, node_id);
+            bm_idx = self.set.childStart(node_id, bm_idx, child);
+            node_id = child;
         }
         if (self.set.getBit(self.set.leaves, node_id) != 0) {
             return true;
@@ -86,20 +83,20 @@ pub const AdGuardMatcher = struct {
 
     /// Matches reversed domain bytes; root `suffixLabel` edges already explore all suffix positions.
     pub fn match(self: *const AdGuardMatcher, domain: []const u8) bool {
-        var reverse_buf: [255]u8 = undefined;
-        const reversed = reverseDomain(&reverse_buf, domain) orelse return false;
-        var budget = initialAdGuardMatchBudget(reversed.len);
-        return self.has(reversed, 0, 0, &budget);
+        if (domain.len > max_name_bytes) return false;
+        var budget = initialAdGuardMatchBudget(domain.len);
+        return self.has(domain, 0, 0, &budget);
     }
 
-    fn has(self: *const AdGuardMatcher, key: []const u8, node_id: usize, bm_idx: usize, budget: *usize) bool {
+    fn has(self: *const AdGuardMatcher, domain: []const u8, node_id: usize, bm_idx: usize, budget: *usize) bool {
         // Charge the shared budget per expanded state.
         if (!consumeAdGuardMatchBudget(budget)) return false;
         var cur_node_id = node_id;
         var cur_bm_idx = bm_idx;
-        var i: usize = 0;
-        while (i < key.len) : (i += 1) {
-            const current_char = key[i];
+        var remaining = domain.len;
+        while (remaining != 0) {
+            remaining -= 1;
+            const current_char = domain[remaining];
             while (true) : (cur_bm_idx += 1) {
                 if (self.set.getBit(self.set.label_bitmap, cur_bm_idx) != 0) {
                     return false;
@@ -109,7 +106,7 @@ pub const AdGuardMatcher = struct {
                     return true;
                 }
                 if (next_label == rootLabel) {
-                    const next_node_id = self.set.countZeros(self.set.label_bitmap, self.set.ranks, cur_bm_idx + 1);
+                    const next_node_id = childNode(cur_bm_idx, cur_node_id);
                     const has_next = self.set.getBit(self.set.leaves, next_node_id) != 0;
                     if (current_char == '.' and has_next) return true;
                 }
@@ -117,17 +114,18 @@ pub const AdGuardMatcher = struct {
                     break;
                 }
                 if (next_label == anyLabel or next_label == suffixLabel) {
-                    const next_node_id = self.set.countZeros(self.set.label_bitmap, self.set.ranks, cur_bm_idx + 1);
-                    const next_bm_idx = self.set.selectIthOne(self.set.label_bitmap, self.set.ranks, self.set.selects, next_node_id - 1) + 1;
-                    if (self.has(key[i..], next_node_id, next_bm_idx, budget)) return true;
-                    var j: usize = i + 1;
-                    while (j <= key.len) : (j += 1) {
-                        if (self.has(key[j..], next_node_id, next_bm_idx, budget)) return true;
+                    const next_node_id = childNode(cur_bm_idx, cur_node_id);
+                    const next_bm_idx = self.set.childStart(cur_node_id, cur_bm_idx, next_node_id);
+                    var end = remaining + 1;
+                    while (true) : (end -= 1) {
+                        if (self.has(domain[0..end], next_node_id, next_bm_idx, budget)) return true;
+                        if (end == 0) break;
                     }
                 }
             }
-            cur_node_id = self.set.countZeros(self.set.label_bitmap, self.set.ranks, cur_bm_idx + 1);
-            cur_bm_idx = self.set.selectIthOne(self.set.label_bitmap, self.set.ranks, self.set.selects, cur_node_id - 1) + 1;
+            const child = childNode(cur_bm_idx, cur_node_id);
+            cur_bm_idx = self.set.childStart(cur_node_id, cur_bm_idx, child);
+            cur_node_id = child;
         }
         if (self.set.getBit(self.set.leaves, cur_node_id) != 0) return true;
         while (true) : (cur_bm_idx += 1) {
@@ -139,8 +137,8 @@ pub const AdGuardMatcher = struct {
                 return true;
             }
             if (next_label == anyLabel) {
-                const next_node_id = self.set.countZeros(self.set.label_bitmap, self.set.ranks, cur_bm_idx + 1);
-                const next_bm_idx = self.set.selectIthOne(self.set.label_bitmap, self.set.ranks, self.set.selects, next_node_id - 1) + 1;
+                const next_node_id = childNode(cur_bm_idx, cur_node_id);
+                const next_bm_idx = self.set.childStart(cur_node_id, cur_bm_idx, next_node_id);
                 return self.has(&[_]u8{}, next_node_id, next_bm_idx, budget);
             }
         }
@@ -176,12 +174,10 @@ pub const SuccinctSet = struct {
         return bm[i >> 6] & (@as(u64, 1) << @intCast(i & 63));
     }
 
-    fn countZeros(_: *const SuccinctSet, bm: []const u64, ranks: []const i32, i: usize) usize {
-        return i - @as(usize, @intCast(rank64(bm, ranks, @intCast(i))));
-    }
-
-    fn selectIthOne(_: *const SuccinctSet, bm: []const u64, ranks: []const i32, selects: []const i32, i: usize) usize {
-        return @intCast(selectSampledR64(bm, selects, ranks, @intCast(i)));
+    inline fn childStart(self: *const SuccinctSet, parent: usize, edge: usize, child: usize) usize {
+        // If the child immediately follows its parent and this edge ends the row, skip select.
+        if (child == parent + 1 and self.getBit(self.label_bitmap, edge + 1) != 0) return edge + 2;
+        return @as(usize, @intCast(selectSampledR64(self.label_bitmap, self.selects, self.ranks, @intCast(child - 1)))) + 1;
     }
 };
 
@@ -212,13 +208,9 @@ pub fn cloneAdGuardMatcher(allocator: std.mem.Allocator, matcher: AdGuardMatcher
     return .{ .set = try cloneSuccinctSet(allocator, matcher.set) };
 }
 
-fn rank64(words: []const u64, rindex: []const i32, i: i32) i32 {
-    const word_i: usize = @intCast(i >> 6);
-    const j: u32 = @intCast(i & 63);
-    const n: i32 = rankBeforeWord(words, rindex, word_i);
-    const w: u64 = words[word_i];
-    const c1: i32 = n + @as(i32, @intCast(@popCount(w & mask[j])));
-    return c1;
+// Each preceding node contributes one delimiter bit. Edge zeroes number children from 1.
+fn childNode(bit_index: usize, node_id: usize) usize {
+    return bit_index - node_id + 1;
 }
 
 fn rankBeforeWord(words: []const u64, rindex: []const i32, word_i: usize) i32 {
@@ -235,10 +227,16 @@ fn rankBeforeWord(words: []const u64, rindex: []const i32, word_i: usize) i32 {
 fn selectSampledR64(words: []const u64, select_index: []const i32, rank_index: []const i32, i: i32) i32 {
     var a: i32 = 0;
     var word_i: i32 = @intCast(select_index[@intCast(i >> SELECT_SAMPLE_SHIFT)] >> 6);
-    while (rankBeforeWord(words, rank_index, @intCast(word_i + 1)) <= i) : (word_i += 1) {}
-    var ww: u64 = words[@intCast(word_i)];
+    var find_ith = i - rankBeforeWord(words, rank_index, @intCast(word_i));
+    var ww = words[@intCast(word_i)];
+    while (true) {
+        const count: i32 = @popCount(ww);
+        if (find_ith < count) break;
+        find_ith -= count;
+        word_i += 1;
+        ww = words[@intCast(word_i)];
+    }
     const base: i32 = word_i << 6;
-    var find_ith: i32 = i - rankBeforeWord(words, rank_index, @intCast(word_i));
     var offset: i32 = 0;
     var ones: i32 = @intCast(@popCount(@as(u32, @truncate(ww))));
     if (ones <= find_ith) {
@@ -304,15 +302,6 @@ fn indexRankSampled(allocator: std.mem.Allocator, words: []const u64) ![]i32 {
     return idx;
 }
 
-const mask = blk: {
-    var m: [65]u64 = undefined;
-    var i: usize = 0;
-    while (i < 65) : (i += 1) {
-        m[i] = if (i == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(i)) - 1;
-    }
-    break :blk m;
-};
-
 const select8_lookup = blk: {
     @setEvalBranchQuota(4000);
     var lookup: [256 * 8]u8 = undefined;
@@ -328,12 +317,3 @@ const select8_lookup = blk: {
     }
     break :blk lookup;
 };
-
-fn reverseDomain(buf: *[255]u8, domain: []const u8) ?[]const u8 {
-    if (domain.len > buf.len) return null;
-    var i: usize = 0;
-    while (i < domain.len) : (i += 1) {
-        buf[i] = domain[domain.len - 1 - i];
-    }
-    return buf[0..domain.len];
-}

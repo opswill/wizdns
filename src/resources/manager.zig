@@ -361,7 +361,7 @@ pub const ResourceManager = struct {
 
     /// Checks whether an IP address matches a resource.
     pub fn isAddrInResource(self: *ResourceManager, resource_name: []const u8, addr: dns_resolve.Address) bool {
-        return snapshot_match.matchAddr(self, self.getResource(resource_name) orelse return false, addr);
+        return snapshot_match.matchIp(self, self.getResource(resource_name) orelse return false, addr.getIpBytes() catch null);
     }
 
     pub const ResourceReplyPacket = union(enum) {

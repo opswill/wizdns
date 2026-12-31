@@ -10,7 +10,7 @@ const rr_types = @import("rr_types.zig");
 const framing = @import("framing.zig");
 
 const calculateRdataLength = response_records.calculateRdataLength;
-const encodedReplyRecordNameLength = response_records.encodedReplyRecordNameLength;
+const dns_name = @import("name.zig");
 const writeSection = response_records.writeSection;
 
 fn ensureRecordCountFits(count: usize) !u16 {
@@ -216,7 +216,7 @@ pub fn buildReplyResponse(
     const nscount = try ensureRecordCountFits(authority.len);
     const arcount = try ensureRecordCountFits(additional.len);
 
-    var question_name_buf: [255]u8 = undefined;
+    var question_name_buf: [dns_name.MAX_PRESENTATION_BYTES]u8 = undefined;
     const question_name = try wire_scan.reconstructNameInto(original_packet, &pos, question_name_buf[0..]);
 
     if (pos + 4 > original_packet.len) {
@@ -226,10 +226,14 @@ pub fn buildReplyResponse(
     pos += 4;
     const sections = [_][]const record_model.ResponseRecord{ answer, authority, additional };
     var response_len = pos;
+    var all_question_owners = true;
     for (sections) |section| {
         for (section) |*record| {
             const rdata_len = try calculateRdataLength(record);
-            const name_len = try encodedReplyRecordNameLength(record, question_name);
+            const name_len: usize = if (response_records.canUseQuestionNamePointer(record.name, question_name)) 2 else blk: {
+                all_question_owners = false;
+                break :blk try dns_name.encodedWireLength(record.name);
+            };
             response_len = try checkedAdd(response_len, try checkedAdd(name_len + 10, rdata_len));
         }
     }
@@ -244,7 +248,7 @@ pub fn buildReplyResponse(
     });
     var out_pos = pos;
     for (sections) |section| {
-        out_pos = try writeSection(response, out_pos, section, qclass, question_name);
+        out_pos = try writeSection(response, out_pos, section, qclass, question_name, all_question_owners);
     }
     std.debug.assert(out_pos == response_len);
 

@@ -194,6 +194,6 @@ def comparable(old, new):
             if left.get(field) != right.get(field):
                 raise ValueError(f"{left['workload']} changed {field}")
         for a, b in zip(left["samples"], right["samples"]):
-            for field in ("packet_hits", "response_hits", "request_rules", "response_rules"):
+            for field in ("packet_hits", "response_hits", "request_rules", "response_rules", "forwarded", "secondary_queries"):
                 if a.get(field) != b.get(field):
                     raise ValueError(f"{left['workload']} sample {a['sample']} changed {field}")

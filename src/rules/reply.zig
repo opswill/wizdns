@@ -99,7 +99,6 @@ pub fn buildFromResource(
         },
         .nxdomain => {
             rules_log.debugWithOptionalId(SCOPE, request_id, "reply(resource) 未命中: resource={s} domain={s} qtype={d} action=return_nxdomain", .{ res_name, query_domain, qtype });
-            metrics_observe.noteAction(.reject);
             metrics_observe.noteRejectAction(packet.rcode.NXDOMAIN);
             return .{ .reject_rcode = packet.rcode.NXDOMAIN };
         },

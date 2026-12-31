@@ -135,7 +135,7 @@ pub const UpstreamStats = struct {
 /// Case-insensitive QNAME hash (ignoring a single trailing dot) for `qname_hash`.
 pub fn hashDomain(domain: []const u8) u64 {
     var hasher = std.hash.Wyhash.init(0);
-    var normalized_buf: [255]u8 = undefined;
+    var normalized_buf: [@import("../wire/dns/name.zig").MAX_PRESENTATION_BYTES]u8 = undefined;
     var end = domain.len;
     if (end > 1 and domain[end - 1] == '.') end -= 1;
     if (end <= normalized_buf.len) {

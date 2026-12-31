@@ -37,7 +37,7 @@ pub fn parseResourceRecord(
     pos: *usize,
     allocator: std.mem.Allocator,
 ) !types.DnsResourceRecord {
-    var buf: [@import("name.zig").MAX_TEXT_BYTES]u8 = undefined;
+    var buf: [@import("name.zig").MAX_PRESENTATION_BYTES]u8 = undefined;
     var record = try parseResourceRecordInto(packet, pos, &buf);
     record.name = try allocator.dupe(u8, record.name);
     return record;
@@ -135,14 +135,14 @@ fn formatIpv6Rdata(buf: []u8, bytes: [16]u8) ![]const u8 {
 
 /// Only the first question is returned.
 pub fn parseQuery(packet: []const u8, allocator: std.mem.Allocator) !types.DnsQueryInfo {
-    var name_buf: [255]u8 = undefined;
+    var name_buf: [@import("name.zig").MAX_PRESENTATION_BYTES]u8 = undefined;
     const parsed = try parseQueryIntoBuffer(packet, name_buf[0..]);
     const name = try allocator.dupe(u8, parsed.name);
     return .{ .name = name, .qtype = parsed.qtype, .class = parsed.class };
 }
 
 pub fn reconstructName(packet: []const u8, pos: *usize, allocator: std.mem.Allocator) ![]u8 {
-    var name_buf: [255]u8 = undefined;
+    var name_buf: [@import("name.zig").MAX_PRESENTATION_BYTES]u8 = undefined;
     const name = try wire_scan.reconstructNameInto(packet, pos, name_buf[0..]);
     return allocator.dupe(u8, name);
 }
@@ -174,6 +174,7 @@ fn readQuestion(packet: []const u8, pos: *usize, name_buf: []u8) !types.DnsQuery
 }
 
 pub const ParsedRequestView = struct {
+    opt: @import("edns/parser.zig").Summary,
     header: types.DnsHeader,
     name: []const u8,
     qtype: u16,
@@ -187,16 +188,26 @@ pub fn parseRequestWithHeaderIntoBuffer(packet: []const u8, name_buf: []u8) !Par
     if (header.qr != 0) return error.NotQuery;
     if (header.opcode != 0) return error.UnsupportedOpcode;
     if (header.z != 0 or header.rcode != 0) return error.InvalidQueryFlags;
+    return readRequestSections(packet, header, name_buf);
+}
+
+/// Variant encoding includes all flag bits, independently of ingress acceptance.
+pub fn readRequestSections(packet: []const u8, header: types.DnsHeader, name_buf: []u8) !ParsedRequestView {
     if (header.qdcount != 1) return error.UnsupportedQuestionCount;
     if (header.ancount != 0 or header.nscount != 0) return error.UnsupportedQuerySection;
 
     var pos: usize = framing.HEADER_BYTES;
     const question = try readQuestion(packet, &pos, name_buf);
-    for (0..header.arcount) |_| try wire_scan.skipResourceRecord(packet, &pos);
+    var opt: @import("edns/parser.zig").Summary = .{};
+    for (0..header.arcount) |_| {
+        const rr = try wire_scan.scanResourceRecord(packet, &pos);
+        if (rr.rtype == 41) try opt.observe(packet, rr);
+    }
     if (pos != packet.len) return error.TrailingQueryData;
 
     return .{
         .header = header,
+        .opt = opt,
         .name = question.name,
         .qtype = question.qtype,
         .class = question.class,

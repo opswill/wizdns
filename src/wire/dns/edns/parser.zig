@@ -33,36 +33,59 @@ pub const OptionIterator = struct {
     }
 };
 
-const OptRecordView = struct {
-    udp_size: u16,
-    ttl: u32,
-    rdata: []const u8,
+/// Offsets survive ownership transfers and TXID restoration. Zero means no OPT.
+pub const Summary = struct {
+    rdata_start: u16 = 0,
+    presence: types.Presence = .{},
+
+    pub fn observe(self: *Summary, packet: []const u8, rr: wire_scan.ResourceRecordInfo) !void {
+        if (packet[rr.start] != 0) return error.InvalidEdnsOptName;
+        if (self.rdata_start != 0) return error.DuplicateEdnsOpt;
+        self.rdata_start = std.math.cast(u16, rr.rdata_start) orelse return error.PacketTooLong;
+        var it = OptionIterator.init(packet[rr.rdata_start..rr.rdata_end]);
+        while (try it.next()) |option| self.presence.note(option.code);
+    }
+
+    /// Only for the unchanged packet scanned by observe.
+    pub fn view(self: Summary, packet: []const u8) ?types.EdnsOpt {
+        const start: usize = self.rdata_start;
+        if (start == 0) return null;
+        const fields = packet[start - 8 .. start];
+        const len = std.mem.readInt(u16, fields[6..8], .big);
+        const flags = std.mem.readInt(u16, fields[4..6], .big);
+        return .{
+            .udp_size = std.mem.readInt(u16, fields[0..2], .big),
+            .extended_rcode = fields[2],
+            .version = fields[3],
+            .dnssec_ok = flags & 0x8000 != 0,
+            .z = @truncate(flags),
+            .presence = self.presence,
+            .raw_options = packet[start..][0..len],
+            .options = &.{},
+        };
+    }
 };
 
-fn findOptRecord(dns_packet: []const u8) !?OptRecordView {
+fn findOptRecord(dns_packet: []const u8, offsets: ?*[3]?usize) !Summary {
     const header = try packet_parser.parseHeader(dns_packet);
     var pos = try wire_scan.questionSectionEnd(dns_packet, header.qdcount);
+    if (offsets) |out| out[0] = pos;
     for (0..header.ancount) |_| {
         const rr = try wire_scan.scanResourceRecord(dns_packet, &pos);
         if (rr.rtype == 41) return error.InvalidEdnsOptSection;
     }
+    if (offsets) |out| out[1] = pos;
     for (0..header.nscount) |_| {
         const rr = try wire_scan.scanResourceRecord(dns_packet, &pos);
         if (rr.rtype == 41) return error.InvalidEdnsOptSection;
     }
 
-    var found: ?OptRecordView = null;
+    if (offsets) |out| out[2] = pos;
+    var found: Summary = .{};
     for (0..header.arcount) |_| {
-        const name_is_root = pos < dns_packet.len and dns_packet[pos] == 0;
         const rr = try wire_scan.scanResourceRecord(dns_packet, &pos);
         if (rr.rtype != 41) continue;
-        if (!name_is_root) return error.InvalidEdnsOptName;
-        if (found != null) return error.DuplicateEdnsOpt;
-        found = .{
-            .udp_size = rr.class,
-            .ttl = rr.ttl,
-            .rdata = dns_packet[rr.rdata_start..rr.rdata_end],
-        };
+        try found.observe(dns_packet, rr);
     }
     if (pos != dns_packet.len) return error.TrailingPacketData;
     return found;
@@ -94,19 +117,18 @@ pub fn parseEdnsFromPacket(
 
 /// A null allocator retains only the OPT header but still validates every option.
 pub fn parseView(dns_packet: []const u8, allocator: ?std.mem.Allocator) !?types.EdnsOpt {
-    const record = try findOptRecord(dns_packet) orelse return null;
-    if (allocator == null) {
-        var it = OptionIterator.init(record.rdata);
-        while (try it.next()) |_| {}
+    return parseViewWithOffsets(dns_packet, allocator, null);
+}
+
+/// Reuse the validating scan for subsequent RR matching on the same packet.
+pub fn parseViewWithOffsets(dns_packet: []const u8, allocator: ?std.mem.Allocator, offsets: ?*[3]?usize) !?types.EdnsOpt {
+    const summary = try findOptRecord(dns_packet, offsets);
+    var view = summary.view(dns_packet) orelse return null;
+    if (allocator) |a| {
+        view.options = try parseEdnsOptions(view.raw_options, a);
+        view.raw_options = &.{};
     }
-    return .{
-        .udp_size = record.udp_size,
-        .extended_rcode = @intCast((record.ttl >> 24) & 0xff),
-        .version = @intCast((record.ttl >> 16) & 0xff),
-        .dnssec_ok = ((record.ttl >> 15) & 1) == 1,
-        .z = @intCast(record.ttl & 0x7fff),
-        .options = if (allocator) |a| try parseEdnsOptions(record.rdata, a) else &.{},
-    };
+    return view;
 }
 
 fn parseEdnsOptions(
@@ -128,6 +150,10 @@ fn parseEdnsOptions(
 }
 
 pub fn findEdnsOption(edns: *const types.EdnsOpt, code: types.OptionCode) ?types.EdnsOption {
+    var it = OptionIterator.init(edns.raw_options);
+    while (it.next() catch unreachable) |option| {
+        if (option.code == code) return .{ .code = code, .data = option.data };
+    }
     for (edns.options) |option| {
         if (option.code == code) return option;
     }
@@ -135,5 +161,11 @@ pub fn findEdnsOption(edns: *const types.EdnsOpt, code: types.OptionCode) ?types
 }
 
 pub fn hasEdnsOption(edns: *const types.EdnsOpt, code: types.OptionCode) bool {
+    if (edns.raw_options.len != 0) switch (code) {
+        .CLIENT_SUBNET => return edns.presence.ecs,
+        .COOKIE => return edns.presence.cookie,
+        .PADDING => return edns.presence.padding,
+        else => {},
+    };
     return findEdnsOption(edns, code) != null;
 }

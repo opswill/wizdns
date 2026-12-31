@@ -13,7 +13,7 @@ pub fn matchDomain(manager: anytype, resource: *Resource, domain: []const u8, co
     const data = &(resource.data orelse return false);
     if (resource.status != .ready) return false;
     return switch (data.*) {
-        .sing_box => if (normalized and domain.len <= @import("../../wire/dns/name.zig").MAX_TEXT_BYTES and (domain.len == 0 or domain[domain.len - 1] != '.'))
+        .sing_box => if (normalized and domain.len <= @import("../../wire/dns/name.zig").MAX_PRESENTATION_BYTES and (domain.len == 0 or domain[domain.len - 1] != '.'))
             try sing_box_match.matchNormalized(data, domain)
         else
             try sing_box_match.match(data, domain),
@@ -22,13 +22,13 @@ pub fn matchDomain(manager: anytype, resource: *Resource, domain: []const u8, co
     };
 }
 
-pub fn matchAddr(manager: anytype, resource: *Resource, addr: dns_resolve.Address) bool {
+pub fn matchIp(manager: anytype, resource: *Resource, ip: ?dns_resolve.IpBytes) bool {
     resource.mutex.lockSharedUncancelable(manager.io);
     defer resource.mutex.unlockShared(manager.io);
     const data = &(resource.data orelse return false);
     if (resource.status != .ready) return false;
     return switch (data.*) {
-        .sing_box => sing_box_match.matchAddr(data, addr),
+        .sing_box => sing_box_match.matchIp(data, ip),
         else => false,
     };
 }

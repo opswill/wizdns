@@ -2131,7 +2131,7 @@
       "type": "object",
       "properties": {
         "continue": {
-          "description": "跳过当前规则，继续匹配下一条规则。\n\nEnglish: Leave the current rule and continue matching at the next rule.",
+          "description": "从下一条规则继续请求匹配。只有响应阶段触发的重入计入每次查询 128 次的上限。\n\nEnglish: Resume request matching at the next rule. Only transitions from the response phase count toward the limit of 128 per query.",
           "type": "object",
           "properties": {
             "mark": {
@@ -2866,7 +2866,7 @@
     },
     "DomainMatcher": {
       "type": "object",
-      "description": "域名匹配器，支持多种匹配方式和资源引用\n\nEnglish: Domain matcher supporting multiple match methods and resource references.",
+      "description": "域名匹配器，支持多种匹配方式和资源引用。匹配文本中，标签内的点写作 \\046，反斜杠写作 \\092。\n\nEnglish: Domain matcher supporting multiple match methods and resource references. In the matched text, a dot within a label is written as \\046 and a backslash as \\092.",
       "properties": {
         "full": {
           "type": "array",

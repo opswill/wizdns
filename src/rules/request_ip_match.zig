@@ -20,7 +20,7 @@ pub fn matchIpAgainstPatterns(ip: dns_resolve.IpBytes, patterns: []const IpPrefi
     return false;
 }
 
-pub fn matchCompiledIp(ip: dns_resolve.IpBytes, matcher: *const predicates_mod.CompiledAddrMatcher) bool {
+pub inline fn matchCompiledIp(ip: dns_resolve.IpBytes, matcher: *const predicates_mod.CompiledAddrMatcher) bool {
     if (matcher.split_ranges) |split| return ipset.contains(split.v4, split.v6, ip);
     if (matcher.raw_addrs) |patterns| return matchIpAgainstPatterns(ip, patterns);
     return false;
@@ -30,24 +30,25 @@ pub fn matchResources(
     resources: *ResourceManager,
     names: []const []const u8,
     bound: ?[]const ?*Resource,
-    addr: dns_resolve.Address,
+    ip: ?dns_resolve.IpBytes,
 ) bool {
     for (names, 0..) |name, i| {
         const resource = (if (bound) |refs| refs[i] else resources.getResource(name)) orelse continue;
-        if (@import("../resources/query/snapshot_match.zig").matchAddr(resources, resource, addr)) return true;
+        if (@import("../resources/query/snapshot_match.zig").matchIp(resources, resource, ip)) return true;
     }
     return false;
 }
 
 pub fn matchCompiledSourceAddr(
     matcher: *const predicates_mod.CompiledAddrMatcher,
-    context: anytype,
+    context: *const @import("request_match.zig").RequestMatchContext,
+    bound_manager: ?*ResourceManager,
 ) bool {
-    const src = context.source_addr orelse return false;
+    const src = if (context.source_addr) |*addr| addr else return false;
+    const ip = src.getIpBytes();
 
     if (matcher.split_ranges != null or matcher.raw_addrs != null) {
-        const ip = src.getIpBytes() catch return false;
-        if (matchCompiledIp(ip, matcher)) return true;
+        if (matchCompiledIp(ip catch return false, matcher)) return true;
     }
 
     if (matcher.resource_names) |resource_names| {
@@ -55,8 +56,8 @@ pub fn matchCompiledSourceAddr(
             rules_log.debugWithOptionalId(SCOPE, context.request_id, "资源管理器未初始化，跳过 resource 匹配", .{});
             return false;
         };
-        const bound = if (context.predicates) |store| (if (store.manager == resources) matcher.bound_resources else null) else null;
-        return matchResources(resources, resource_names, bound, src);
+        const bound = if (bound_manager == resources) matcher.bound_resources else null;
+        return matchResources(resources, resource_names, bound, ip catch null);
     }
 
     return false;

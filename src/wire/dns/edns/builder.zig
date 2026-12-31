@@ -12,6 +12,8 @@ pub fn fromEdns(edns_opt: *const types.EdnsOpt, allocator: std.mem.Allocator) !E
     builder.dnssec_ok = edns_opt.dnssec_ok;
     builder.z = edns_opt.z;
 
+    var it = @import("parser.zig").OptionIterator.init(edns_opt.raw_options);
+    while (try it.next()) |option| try builder.addOption(option.code, try allocator.dupe(u8, option.data));
     for (edns_opt.options) |option| {
         const data = try allocator.dupe(u8, option.data);
         try builder.addOption(option.code, data);

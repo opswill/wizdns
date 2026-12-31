@@ -119,6 +119,12 @@ test "integration: resources + rules (qname.resource) uses context resource_mana
         .reject_rcode => |rcode| try std.testing.expectEqual(@as(u8, 3), rcode),
         else => return error.UnexpectedActionResult,
     }
+    const literal = [_]u8{ 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 8, 'a', 'd', 's', '.', 't', 'e', 's', 't', 0, 0, 1, 0, 1 };
+    var buf: [dns.name.MAX_PRESENTATION_BYTES]u8 = undefined;
+    const parsed = try dns.parseRequestIntoBuffer(&literal, &buf);
+    const distinct = try engine.evaluateNormalizedRequestFromIndex(&.{ .resource_manager = &res_mgr, .query_domain_lower = parsed.name }, null);
+    defer distinct.deinit(allocator);
+    try std.testing.expect(distinct.action == .forward);
     var unmatched_ctx = ctx;
     unmatched_ctx.query_domain = "allowed.test";
     unmatched_ctx.query_domain_lower = "allowed.test";
@@ -134,8 +140,7 @@ fn checkBoundResources(allocator: std.mem.Allocator, manager: *resources_mod.Res
     const match = config_types.RequestMatch{ .qname = .{ .resource = &names } };
     var engine = try RuleEngine.init(&.{.{ .name = "bound", .request = &.{.{ .match = match, .actions = actions }} }}, manager, allocator);
     defer engine.deinit();
-    const step_start = engine.predicates.rules[0].request_steps.start;
-    const root_node = engine.predicates.request_steps.items[step_start].root_node;
+    const root_node = engine.predicates.request_steps.items[0].root_node;
     const matcher_idx = engine.predicates.request_nodes.items[root_node].qname;
     const refs = engine.predicates.domain_matchers.items[matcher_idx].bound_resources.?;
     try std.testing.expect(refs[0] == null and refs[1] != null and refs[1] == refs[2]);

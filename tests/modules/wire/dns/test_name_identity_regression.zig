@@ -91,3 +91,40 @@ test "wire.dns: removing OPT preserves compressed label bytes and case" {
     try std.testing.expectEqualSlices(u8, &expected, result[header.len + question.len ..]);
     try dns.response_validation.validateResponse(result);
 }
+
+test "wire.dns: escaped names preserve separators, compression and wire limits" {
+    const prefix = [_]u8{ 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const packet = prefix ++ [_]u8{ 3, 'A', '.', 'B', 4, '\\', '0', '4', '6', 0, 192, 12 };
+    var buf: [dns.name.MAX_PRESENTATION_BYTES]u8 = undefined;
+    var pos: usize = 12;
+    for (0..2) |_| try std.testing.expectEqualStrings("A\\046B.\\092046", try dns.reconstructNameInto(&packet, &pos, &buf));
+    try std.testing.expectEqual(packet.len, pos);
+    var literal: [dns.name.MAX_WIRE_BYTES]u8 = undefined;
+    try std.testing.expect(dns.name.literalLabels("A\\046B.com", &literal) == null);
+    try std.testing.expectEqualStrings("A\\046B.com", dns.name.literalLabels("A\\092046B.com", &literal).?);
+    const label = [_]u8{63} ++ @as([63]u8, @splat('.'));
+    const longest = prefix ++ label ++ label ++ label ++ [_]u8{61} ++ @as([61]u8, @splat('.')) ++ [_]u8{0};
+    pos = 12;
+    try std.testing.expectEqual(@as(usize, 250 * 4 + 3), (try dns.reconstructNameInto(&longest, &pos, &buf)).len);
+    const excessive = prefix ++ label ++ label ++ label ++ label ++ [_]u8{0};
+    pos = 12;
+    try std.testing.expectError(error.NameTooLong, dns.reconstructNameInto(&excessive, &pos, &buf));
+}
+
+test "wire.dns: reply compresses implicit owners without aliasing explicit literal labels" {
+    const a = std.testing.allocator;
+    const query = [_]u8{ 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 'a', '.', 'b', 0, 0, 1, 0, 1 };
+    const response = try dns.buildReplyResponse(&query, 0, .{}, &.{
+        .{ .name = "", .rtype = .A, .ttl = 30, .rdata = .{ .A = .{ 192, 0, 2, 1 } } },
+        .{ .name = "a\\046b", .rtype = .A, .ttl = 30, .rdata = .{ .A = .{ 192, 0, 2, 2 } } },
+    }, &.{}, &.{}, a);
+    defer a.free(response);
+    var pos: usize = query.len;
+    const implicit = try dns.parseResourceRecord(response, &pos, a);
+    defer a.free(implicit.name);
+    const explicit = try dns.parseResourceRecord(response, &pos, a);
+    defer a.free(explicit.name);
+    try std.testing.expectEqualStrings("a\\046b", implicit.name);
+    try std.testing.expectEqualStrings("a\\092046b", explicit.name);
+    try std.testing.expectEqual(response.len, pos);
+}

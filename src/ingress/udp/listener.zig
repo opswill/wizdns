@@ -103,7 +103,7 @@ const Context = struct {
             const body = packet.response.slice();
             if (body.len == 0) continue;
             // Query processing is complete. Its receive buffer can hold a truncated reply.
-            const response = udpPayload(packet.slice(), body, &packet.bytes, &packet.request_id) orelse continue;
+            const response = udpPayload(packet.udp_payload_size, body, &packet.bytes, &packet.request_id) orelse continue;
             batch[count] = .{ .addr = &packet.client_addr, .len = packet.client_len, .id = &packet.request_id, .body = response };
             count += 1;
             if (count == batch.len) {
@@ -234,14 +234,8 @@ const MetricsRuntimeCtx = struct {
     }
 };
 
-fn udpPayload(query: []const u8, body: []const u8, truncated: []u8, request_id: *const [8]u8) ?[]const u8 {
-    var limit: usize = 512;
-    if (body.len > limit) {
-        if (dns_packet.edns.udpPayloadSizeFromPacket(query) catch null) |udp_size| {
-            limit = @min(MAX_UDP_PACKET_BYTES, @max(limit, udp_size));
-        }
-    }
-
+fn udpPayload(udp_size: u16, body: []const u8, truncated: []u8, request_id: *const [8]u8) ?[]const u8 {
+    const limit: usize = @min(MAX_UDP_PACKET_BYTES, @max(512, udp_size));
     return dns_packet.truncateResponseForUdp(body, limit, truncated) catch {
         logger.warnWithId(SCOPE, request_id, "无法截断 UDP 响应，丢弃响应: protocol=udp bytes={d} limit={d}", .{ body.len, limit });
         return null;
@@ -266,7 +260,9 @@ fn sendUdpServfailOrDrop(
 
     logger.debugWithId(SCOPE, request_id, "返回 SERVFAIL: protocol=udp reason={s}", .{reason});
     var truncated: [MAX_UDP_PACKET_BYTES]u8 = undefined;
-    const response = udpPayload(query, servfail.bodySlice(), &truncated, request_id) orelse return;
+    const body = servfail.bodySlice();
+    const udp_size = if (body.len > 512) (dns_packet.edns.udpPayloadSizeFromPacket(query) catch null) orelse 512 else 512;
+    const response = udpPayload(udp_size, body, &truncated, request_id) orelse return;
     send_queue.sendOrQueue(sock, client_addr, client_len, request_id, response);
 }
 

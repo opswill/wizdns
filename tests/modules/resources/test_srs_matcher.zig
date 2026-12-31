@@ -186,3 +186,69 @@ test "resources.types: split addr ranges rejects a reversed range" {
     }};
     try std.testing.expectError(error.InvalidFormat, types.splitAddrRanges(std.testing.allocator, &ranges));
 }
+
+test "resources.query.matcher: reverse traversal preserves wildcard consumption and name bounds" {
+    const allocator = std.testing.allocator;
+    var matcher = (try ti.resources.index.adguard_builder.buildMatcher(allocator, &.{ "|a*b*c.test^", "|needle" })).?;
+    defer matcher.deinit(allocator);
+    try std.testing.expect(matcher.match("abc.test"));
+    try std.testing.expect(matcher.match("a123b456c.test"));
+    try std.testing.expect(!matcher.match("xa123b456c.test"));
+    try std.testing.expect(!matcher.match("a123c.test"));
+    try std.testing.expect(matcher.match("needle.example"));
+    const max_len = @import("wizdns").wire.dns.name.MAX_PRESENTATION_BYTES;
+    const oversized = &@as([max_len]u8, @splat('a')) ++ "bc.test";
+    try std.testing.expect(!matcher.match(oversized));
+    var suffix = (try ti.resources.index.domain_builder.buildMatcher(allocator, &.{}, &.{"test"})).?;
+    defer suffix.deinit(allocator);
+    try std.testing.expect(suffix.match(oversized[oversized.len - max_len ..]));
+    try std.testing.expect(!suffix.match(oversized));
+}
+
+test "resources.index: shared prefixes preserve terminal keys and exact bitmap lengths" {
+    const a = std.testing.allocator;
+    const names = [_][]const u8{ "aa.test", "a.test", "test", "a.test", "b.test" };
+    var matcher = (try ti.resources.index.domain_builder.buildMatcher(a, &names, &.{})).?;
+    defer matcher.deinit(a);
+    for (names) |name| try std.testing.expect(matcher.match(name));
+    try std.testing.expect(!matcher.match("ba.test"));
+    try std.testing.expectEqual(8, matcher.set.labels.len);
+    try std.testing.expectEqual(1, matcher.set.label_bitmap.len);
+    try std.testing.expectEqual(1, matcher.set.leaves.len);
+}
+
+test "resources.index: adjacent LOUDS children cross words and stop at sibling labels" {
+    const allocator = std.testing.allocator;
+    const suffix = "abcdefghijklmnopqrstuvwxyzabcdefghij.example";
+    const names = [_][]const u8{ "a." ++ suffix, "b." ++ suffix, "tail.b." ++ suffix };
+    var domain = (try ti.resources.index.domain_builder.buildMatcher(allocator, &names, &.{})).?;
+    defer domain.deinit(allocator);
+    var ad = (try ti.resources.index.adguard_builder.buildMatcher(allocator, &.{ "|a." ++ suffix ++ "^", "|b." ++ suffix ++ "^", "|tail.b." ++ suffix ++ "^" })).?;
+    defer ad.deinit(allocator);
+    for (names) |name| {
+        try std.testing.expect(domain.match(name));
+        try std.testing.expect(ad.match(name));
+    }
+    for ([_][]const u8{ suffix, "c." ++ suffix, "tail.a." ++ suffix }) |name| {
+        try std.testing.expect(!domain.match(name));
+        try std.testing.expect(!ad.match(name));
+    }
+}
+
+test "resources.index: IPv6 range bounds compare both halves in network order" {
+    const wiz = @import("wizdns");
+    var manager = try wiz.resources.ResourceManager.init(std.testing.io, std.testing.allocator, null);
+    defer manager.deinit();
+    try manager.addResource(.{
+        .name = "v6",
+        .type = .@"inline",
+        .format = .addr_list,
+        .source = .{ .@"inline" = .{ .data = &.{ "2001:db8::ff", "2001:db8::100", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" } } },
+    });
+    manager.freeze();
+    const names = [_][]const u8{ "2001:db8::fe", "2001:db8::ff", "2001:db8::100", "2001:db8::101", "2001:db9::ff", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" };
+    for (names, [_]bool{ false, true, true, false, false, true }) |name, expected| {
+        const addr = try wiz.platform.compat.dns_resolve.parseIpLiteral(name, 0);
+        try std.testing.expectEqual(expected, manager.isAddrInResource("v6", addr));
+    }
+}

@@ -5,6 +5,28 @@ const std = @import("std");
 pub const MAX_LABEL_BYTES: usize = 63;
 pub const MAX_WIRE_BYTES: usize = 255;
 pub const MAX_TEXT_BYTES: usize = 253;
+/// Decimal escapes keep dots inside labels distinct from separators.
+pub const MAX_PRESENTATION_BYTES = MAX_TEXT_BYTES * 4;
+
+/// Hosts and zone owners use literal labels separated by dots. A label containing
+/// a dot has no such representation. Decode backslashes without a second pass.
+pub fn literalLabels(domain: []const u8, buf: *[MAX_WIRE_BYTES]u8) ?[]const u8 {
+    var i = std.mem.findScalar(u8, domain, '\\') orelse return domain;
+    if (i >= buf.len) return null;
+    @memcpy(buf[0..i], domain[0..i]);
+    var n = i;
+    while (i < domain.len) {
+        if (n == buf.len) return null;
+        if (domain[i] == '\\') {
+            if (!std.mem.startsWith(u8, domain[i..], "\\092")) return null;
+            i += 3;
+            buf[n] = '\\';
+        } else buf[n] = domain[i];
+        n += 1;
+        i += 1;
+    }
+    return buf[0..n];
+}
 
 pub fn encodedWireLength(domain: []const u8) !usize {
     if (domain.len == 0 or std.mem.eql(u8, domain, ".")) return 1;

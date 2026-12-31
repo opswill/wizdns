@@ -14,23 +14,15 @@ fn encodedTxtLength(text_len: usize) !usize {
     return checkedAdd(text_len, segment_count);
 }
 
-pub fn resolveReplyRecordName(record: *const record_model.ResponseRecord, question_name: []const u8) []const u8 {
-    if (record.name.len == 0) return question_name;
-    return record.name;
-}
-
 fn stripTrailingDot(name: []const u8) []const u8 {
     if (name.len > 1 and name[name.len - 1] == '.') return name[0 .. name.len - 1];
     return name;
 }
 
 pub fn canUseQuestionNamePointer(name: []const u8, question_name: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(stripTrailingDot(name), stripTrailingDot(question_name));
-}
-
-pub fn encodedReplyRecordNameLength(record: *const record_model.ResponseRecord, question_name: []const u8) !usize {
-    const name = resolveReplyRecordName(record, question_name);
-    return if (canUseQuestionNamePointer(name, question_name)) 2 else try dns_name.encodedWireLength(name);
+    // Explicit owners use literal labels. Escaped questions can always use the implicit owner.
+    return name.len == 0 or (std.ascii.eqlIgnoreCase(stripTrailingDot(name), stripTrailingDot(question_name)) and
+        std.mem.findScalar(u8, question_name, '\\') == null);
 }
 
 pub fn writeSection(
@@ -39,15 +31,15 @@ pub fn writeSection(
     records: []const record_model.ResponseRecord,
     qclass: u16,
     question_name: []const u8,
+    all_question_owners: bool,
 ) !usize {
     var out_pos = start_pos;
-    for (records) |record| {
-        const name = resolveReplyRecordName(&record, question_name);
-        if (canUseQuestionNamePointer(name, question_name)) {
+    for (records) |*record| {
+        if (all_question_owners or canUseQuestionNamePointer(record.name, question_name)) {
             std.mem.writeInt(u16, response[out_pos..][0..2], framing.QUESTION_NAME_POINTER, .big);
             out_pos += 2;
         } else {
-            out_pos = try dns_name.encodeInto(response, out_pos, name);
+            out_pos = try dns_name.encodeInto(response, out_pos, record.name);
         }
         std.mem.writeInt(u16, response[out_pos..][0..2], @backingInt(record.rtype), .big);
         out_pos += 2;
@@ -55,10 +47,10 @@ pub fn writeSection(
         out_pos += 2;
         std.mem.writeInt(u32, response[out_pos..][0..4], record.ttl, .big);
         out_pos += 4;
-        const rdata_len = try calculateRdataLength(&record);
-        std.mem.writeInt(u16, response[out_pos..][0..2], @intCast(rdata_len), .big);
-        out_pos += 2;
-        out_pos = try writeRdata(response, out_pos, &record);
+        const data_start = out_pos + 2;
+        const end = try writeRdata(response, data_start, record);
+        std.mem.writeInt(u16, response[out_pos..][0..2], @intCast(end - data_start), .big);
+        out_pos = end;
     }
     return out_pos;
 }

@@ -68,8 +68,10 @@ pub fn match(
 
     const zone_data = data.zone_file;
 
+    var literal: [dns_name.MAX_WIRE_BYTES]u8 = undefined;
+    const owner = dns_name.literalLabels(query_domain, &literal) orelse return false;
     var normalized_buf: [255]u8 = undefined;
-    const normalized = try dns_name.normalizeAbsoluteInto(query_domain, &normalized_buf);
+    const normalized = try dns_name.normalizeAbsoluteInto(owner, &normalized_buf);
 
     return zone_data.index.contains(normalized);
 }
@@ -88,9 +90,11 @@ pub fn lookup(
     var matches = std.ArrayList(types.ZoneRecord).empty;
     errdefer matches.deinit(allocator);
 
+    var literal: [dns_name.MAX_WIRE_BYTES]u8 = undefined;
+    const owner = dns_name.literalLabels(query_name, &literal) orelse return null;
     var names: [MAX_CNAME_DEPTH + 1][255]u8 = undefined;
     var name_lengths: [MAX_CNAME_DEPTH + 1]usize = undefined;
-    var current_name = try dns_name.normalizeAbsoluteInto(query_name, &names[0]);
+    var current_name = try dns_name.normalizeAbsoluteInto(owner, &names[0]);
     name_lengths[0] = current_name.len;
     var depth: usize = 0;
 

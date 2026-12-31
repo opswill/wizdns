@@ -95,3 +95,22 @@ test "rules.engine: regex batches keep DNS and TXT case semantics and stop on ma
     try std.testing.expectError(error.RegexMatchFailed, PatternSet.matchCodes(full_codes, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!", &scratch));
     try std.testing.expect(try PatternSet.matchCodes(full_codes, "HELLO", &scratch));
 }
+
+test "rules.engine: anchored domain misses defer scratch without skipping regex alternatives" {
+    const patterns = [_][]const u8{ "^FIRST[.]test$", "^second\\.test$", "^other$", "^ab?c$", "^no|yes$", "^a[.]test|other$", "^x.*$" };
+    var engine = try rules.RuleEngine.init(&.{.{
+        .name = "prefix",
+        .request = &.{.{ .match = .{ .qname = .{ .regex = &patterns } }, .actions = &.{} }},
+    }}, null, std.testing.allocator);
+    defer engine.deinit();
+    var scratch: @import("wizdns").internals.rules.request_match.Scratch = .{};
+    defer scratch.deinit();
+    const PatternSet = @TypeOf(engine.predicates.domain);
+    const codes = engine.predicates.domain.owned_batches.items[0];
+    try std.testing.expect(!try PatternSet.matchCodes(codes[0..3], "missing", &scratch));
+    try std.testing.expect(scratch.state == null);
+    for ([_][]const u8{ "first.test", "SECOND.TEST", "other\n", "ac", "yes", "other", "xyz" }, 0..) |subject, i| {
+        try std.testing.expect(try PatternSet.matchCodes(codes[i..][0..1], subject, &scratch));
+    }
+    try std.testing.expect(!try PatternSet.matchCodes(codes[0..1], "firstXtest", &scratch));
+}

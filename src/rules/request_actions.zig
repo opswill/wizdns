@@ -12,18 +12,81 @@ const request_match = @import("request_match.zig");
 
 const SCOPE = "rules.engine";
 
-pub fn process(
-    result_allocator: std.mem.Allocator,
+pub inline fn process(
+    evaluation: *const request_match.Evaluation,
     resource_manager: ?*ResourceManager,
     actions: []const predicates_mod.CompiledAction,
-    context: *const request_match.RequestMatchContext,
 ) !eval_types.RequestActionOutcome {
+    if (actions.len != 0) switch (actions[0]) {
+        .@"continue" => |*mark| return continueRule(evaluation.allocator, evaluation.context.marks, mark),
+        .forward => |fwd| return forward(evaluation.context.request_id orelse "", fwd.upstream, fwd.target_index, null),
+        .reject_drop, .reject_rcode => return reject(evaluation.context.request_id orelse "", &actions[0]),
+        else => {},
+    };
+    return processEditsAndTerminal(evaluation, resource_manager, actions);
+}
+
+fn forward(request_id: []const u8, upstream: []const u8, target_index: u32, modified: ?[]u8) eval_types.RequestActionOutcome {
+    logger.debugWithId(SCOPE, request_id, "执行动作: type=forward upstream={s}", .{upstream});
+    metrics_observe.noteForwardAction(upstream);
+    return .{
+        .action = .{ .forward = .{ .named = upstream } },
+        .modified_packet = modified,
+        .forward_target_index = target_index,
+    };
+}
+
+fn reject(request_id: []const u8, action: *const predicates_mod.CompiledAction) !eval_types.RequestActionOutcome {
+    switch (action.*) {
+        .reject_drop => {
+            logger.debugWithId(SCOPE, request_id, "执行动作: type=reject_drop", .{});
+            metrics_observe.noteAction(.drop);
+            return .{ .action = .reject_drop };
+        },
+        .reject_rcode => |rej| {
+            const rcode = rej.code orelse action_mod.parseRcode(rej.token) catch |err| {
+                logger.errWithId(SCOPE, request_id, "RCODE 解析失败: error={any}", .{err});
+                return err;
+            };
+            logger.debugWithId(SCOPE, request_id, "执行动作: type=reject_rcode value={s} numeric={d}", .{ rej.token, rcode });
+            metrics_observe.noteRejectAction(rcode);
+            return .{ .action = .{ .reject_rcode = rcode } };
+        },
+        else => unreachable,
+    }
+}
+
+inline fn continueRule(allocator: std.mem.Allocator, marks_opt: ?*request_match.MarkList, mark_opt: *const ?predicates_mod.CompiledMark) !eval_types.RequestActionOutcome {
+    var first_mark = false;
+    if (mark_opt.*) |*mark| {
+        if (marks_opt) |marks| {
+            first_mark = try putMark(allocator, marks, mark);
+        }
+    }
+    return .{ .continue_rule = true, .first_mark = first_mark };
+}
+
+fn putMark(allocator: std.mem.Allocator, marks: *request_match.MarkList, mark: *const predicates_mod.CompiledMark) !bool {
+    const entry = try marks.getOrPutAdapted(allocator, mark, predicates_mod.CompiledMark.Lookup{});
+    if (entry.found_existing) return false;
+    entry.key_ptr.* = mark.name;
+    // Marks only accumulate. Only insertion at index zero enables mark predicates.
+    return entry.index == 0;
+}
+
+fn processEditsAndTerminal(
+    evaluation: *const request_match.Evaluation,
+    resource_manager: ?*ResourceManager,
+    actions: []const predicates_mod.CompiledAction,
+) !eval_types.RequestActionOutcome {
+    const context = evaluation.context;
+    const result_allocator = evaluation.allocator;
     const request_id = context.request_id orelse "";
     var edits: action_mod.PacketEdits = .{};
     defer edits.deinit(result_allocator);
 
-    for (actions) |compiled| {
-        switch (compiled) {
+    for (actions) |*compiled| {
+        switch (compiled.*) {
             .modify => |mod| {
                 if (try edits.apply(mod.action, .{
                     .dns_packet = context.request_packet orelse return error.NoDnsPacket,
@@ -31,25 +94,10 @@ pub fn process(
                     .edns_opt = context.request_edns,
                     .allocator = result_allocator,
                     .request_id = request_id,
-                }, if (mod.has_following_modify) .full else .none)) metrics_observe.noteAction(.modify);
+                }, if (mod.has_following_modify) .header_only else .none)) metrics_observe.noteAction(.modify);
             },
-            .@"continue" => |mark_opt| {
-                if (mark_opt) |mark| {
-                    if (context.marks) |marks| try marks.put(result_allocator, mark, {});
-                }
-                metrics_observe.noteAction(.continue_kind);
-                return .{ .continue_rule = true, .has_mark = mark_opt != null };
-            },
-            .forward => |fwd| {
-                logger.debugWithId(SCOPE, request_id, "执行动作: type=forward upstream={s}", .{fwd.upstream});
-                metrics_observe.noteAction(.forward);
-                metrics_observe.noteForwardAction(fwd.upstream);
-                return .{
-                    .action = .{ .forward = .{ .named = fwd.upstream } },
-                    .modified_packet = edits.takePacket(),
-                    .forward_target_index = fwd.target_index,
-                };
-            },
+            .@"continue" => |*mark| return continueRule(result_allocator, context.marks, mark),
+            .forward => |fwd| return forward(request_id, fwd.upstream, fwd.target_index, edits.takePacket()),
             .reply => |rep_info| {
                 const rep = rep_info.action.*;
                 if (rep.resource) |res_name| {
@@ -66,7 +114,7 @@ pub fn process(
                         return error.NoDnsPacket;
                     };
 
-                    const bound = if (context.predicates) |store| (if (store.manager == resource_manager) rep_info.bound_resource else null) else null;
+                    const bound = if (evaluation.predicates.manager == resource_manager) rep_info.bound_resource else null;
                     return .{ .action = try reply_mod.buildFromResource(resource_manager, bound, rep, res_name, query_domain, qtype, query_packet, context.request_id, result_allocator) };
                 }
 
@@ -87,21 +135,7 @@ pub fn process(
                 metrics_observe.noteAction(.reply);
                 return .{ .action = .{ .reply_response = response } };
             },
-            .reject_drop => {
-                logger.debugWithId(SCOPE, request_id, "执行动作: type=reject_drop", .{});
-                metrics_observe.noteAction(.drop);
-                return .{ .action = .reject_drop };
-            },
-            .reject_rcode => |rej| {
-                const rcode = rej.code orelse action_mod.parseRcode(rej.token) catch |err| {
-                    logger.errWithId(SCOPE, request_id, "RCODE 解析失败: error={any}", .{err});
-                    return err;
-                };
-                logger.debugWithId(SCOPE, request_id, "执行动作: type=reject_rcode value={s} numeric={d}", .{ rej.token, rcode });
-                metrics_observe.noteAction(.reject);
-                metrics_observe.noteRejectAction(rcode);
-                return .{ .action = .{ .reject_rcode = rcode } };
-            },
+            .reject_drop, .reject_rcode => return reject(request_id, compiled),
             .reject_invalid => return error.InvalidRejectAction,
             .accept => {
                 logger.errWithId(SCOPE, request_id, "请求阶段不支持 accept action", .{});

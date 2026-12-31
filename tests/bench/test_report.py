@@ -111,6 +111,12 @@ class Reports(unittest.TestCase):
             for sample in report[2][0]["samples"]:
                 sample.update(values)
         comparable(old, new)
+        for field in ("forwarded", "secondary_queries"):
+            sample = new[2][0]["samples"][0]
+            sample[field] = 1
+            with self.assertRaisesRegex(ValueError, f"sample 0 changed {field}"):
+                comparable(old, new)
+            sample[field] = values[field]
         for sample, delta in zip(new[2][0]["samples"], (1, -1)):
             sample["packet_hits"] += delta
             sample["response_hits"] -= delta

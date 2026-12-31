@@ -5,7 +5,6 @@ const logger = @import("../observability/logger.zig");
 const refresh_queue_mod = @import("refresh_queue.zig");
 const action_mod = @import("../rules/action.zig");
 const rules_engine_mod = @import("../rules/engine.zig");
-const request_variation = @import("../rules/request_variation.zig");
 
 const SCOPE = "query.pipeline";
 
@@ -14,11 +13,15 @@ pub const Dispatcher = struct {
     upstream_map: ?*const std.StringHashMap(Upstream) = null,
     resolved_forward_targets: []const ?Upstream = &.{},
     rules_engine: ?*rules_engine_mod.RuleEngine = null,
-    packet_variation: request_variation.Plan = .{},
+
     packet_cache: ?*@import("../cache/mod.zig").PacketCache = null,
     response_cache: ?*@import("../cache/mod.zig").ResponseCache = null,
     refresh_queue: refresh_queue_mod.RefreshQueue,
     allocator: std.mem.Allocator,
+
+    pub fn variesBySource(self: *const Dispatcher) bool {
+        return if (self.rules_engine) |engine| engine.predicates.vary_by_source else false;
+    }
 
     /// Executes request rules from the requested continuation point.
     pub fn evaluateRequestPhase(

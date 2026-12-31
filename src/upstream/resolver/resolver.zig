@@ -403,6 +403,7 @@ pub const ProtocolResolver = struct {
                 .ok = .{
                     .body = upstream_async.ResponseBody.moveFrom(&owned.body),
                     .effective_rcode = owned.effective_rcode,
+                    .layout = owned.layout,
                 },
             });
         }

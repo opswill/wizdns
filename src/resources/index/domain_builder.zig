@@ -26,6 +26,7 @@ pub fn buildMatcherWithAlloc(
 
     var keys = succinct_builder.Keys{ .allocator = temp_allocator };
     defer keys.deinit();
+    try keys.list.ensureTotalCapacityPrecise(temp_allocator, try std.math.add(usize, domains.len, suffixes.len));
 
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(temp_allocator);

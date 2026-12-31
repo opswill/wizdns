@@ -67,6 +67,7 @@ const NameFormat = enum { text, wire, canonical };
 fn reconstructName(dns_packet: []const u8, pos: *usize, out: []u8, comptime format: NameFormat) ![]const u8 {
     const wire = format != .text;
     var out_len: usize = 0;
+    var wire_len: usize = 1;
     var current = pos.*;
     var jumped = false;
     var jumps: usize = 0;
@@ -96,8 +97,8 @@ fn reconstructName(dns_packet: []const u8, pos: *usize, out: []u8, comptime form
         if ((len & 0xc0) != 0) return error.InvalidLabelType;
 
         const separator_len: usize = if (wire) 1 else @intFromBool(out_len != 0);
-        const max_len = if (wire) dns_name.MAX_WIRE_BYTES - 1 else dns_name.MAX_TEXT_BYTES;
-        if (out_len + separator_len + len > @min(out.len, max_len)) return error.NameTooLong;
+        wire_len += 1 + len;
+        if (wire_len > dns_name.MAX_WIRE_BYTES or out_len + separator_len + len > out.len) return error.NameTooLong;
         if (separator_len != 0) {
             out[out_len] = if (wire) len else '.';
             out_len += 1;
@@ -105,7 +106,23 @@ fn reconstructName(dns_packet: []const u8, pos: *usize, out: []u8, comptime form
 
         current += 1;
         if (current + len > dns_packet.len) return error.PacketTooShort;
-        @memcpy(out[out_len .. out_len + len], dns_packet[current .. current + len]);
+        const label = dns_packet[current .. current + len];
+        if (!wire) {
+            for (label) |ch| {
+                if (ch == '.' or ch == '\\') {
+                    if (out.len - out_len < 4) return error.NameTooLong;
+                    out[out_len..][0..4].* = if (ch == '.') "\\046".* else "\\092".*;
+                    out_len += 4;
+                } else {
+                    if (out_len == out.len) return error.NameTooLong;
+                    out[out_len] = ch;
+                    out_len += 1;
+                }
+            }
+            current += len;
+            continue;
+        }
+        @memcpy(out[out_len .. out_len + len], label);
         if (format == .canonical) for (out[out_len .. out_len + len]) |*ch| {
             ch.* = std.ascii.toLower(ch.*);
         };

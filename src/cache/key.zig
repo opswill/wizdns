@@ -28,43 +28,48 @@ pub const ResponseInput = struct {
 };
 
 pub fn encodePacket(input: PacketInput, out: []u8) ![]const u8 {
-    var writer = std.Io.Writer.fixed(out);
-    try writer.writeByte(1);
-    try writer.writeByte(0);
-    try writeString(&writer, input.qname);
-    try writer.writeInt(u16, input.qtype, .big);
-    try writer.writeInt(u16, input.qclass, .big);
-    try writeString(&writer, input.listener);
+    var key = try startKey(input, out, 0);
     switch (input.source) {
-        .none => try writer.writeByte(0),
-        .ip4 => |bytes| {
-            try writer.writeByte(4);
-            try writer.writeAll(&bytes);
-        },
-        .ip6 => |bytes| {
-            try writer.writeByte(6);
-            try writer.writeAll(&bytes);
-        },
+        .none => try append(&key, &.{0}),
+        .ip4 => |bytes| try append(&key, &([_]u8{4} ++ bytes)),
+        .ip6 => |bytes| try append(&key, &([_]u8{6} ++ bytes)),
     }
-    try writeString(&writer, input.variant);
-    return writer.buffered();
+    try writeString(&key, input.variant);
+    return key.items;
 }
 
 pub fn encodeResponse(input: ResponseInput, out: []u8) ![]const u8 {
-    var writer = std.Io.Writer.fixed(out);
-    try writer.writeByte(1);
-    try writer.writeByte(1);
-    try writeString(&writer, input.qname);
-    try writer.writeInt(u16, input.qtype, .big);
-    try writer.writeInt(u16, input.qclass, .big);
-    try writeString(&writer, input.listener);
-    try writeString(&writer, input.upstream);
-    try writer.writeInt(u32, input.matched_rule_id, .big);
-    try writeString(&writer, input.variant);
-    return writer.buffered();
+    var key = try startKey(input, out, 1);
+    try writeString(&key, input.upstream);
+    try writeInt(&key, u32, input.matched_rule_id);
+    try writeString(&key, input.variant);
+    return key.items;
 }
 
-fn writeString(writer: *std.Io.Writer, value: []const u8) !void {
-    try writer.writeInt(u32, @intCast(value.len), .big);
-    try writer.writeAll(value);
+fn startKey(input: anytype, out: []u8, comptime kind: u8) !std.ArrayList(u8) {
+    var key = std.ArrayList(u8).initBuffer(out);
+    try append(&key, &.{ 1, kind });
+    try writeString(&key, input.qname);
+    const question = key.addManyAsArrayBounded(4) catch return error.WriteFailed;
+    std.mem.writeInt(u16, question[0..2], input.qtype, .big);
+    std.mem.writeInt(u16, question[2..4], input.qclass, .big);
+    try writeString(&key, input.listener);
+    return key;
+}
+
+fn append(key: *std.ArrayList(u8), value: []const u8) !void {
+    key.appendSliceBounded(value) catch return error.WriteFailed;
+}
+
+fn writeInt(key: *std.ArrayList(u8), comptime T: type, value: T) !void {
+    const bytes = key.addManyAsArrayBounded(@sizeOf(T)) catch return error.WriteFailed;
+    std.mem.writeInt(T, bytes, value, .big);
+}
+
+fn writeString(key: *std.ArrayList(u8), value: []const u8) !void {
+    const len = std.math.cast(u32, value.len) orelse return error.WriteFailed;
+    const size = std.math.add(usize, 4, value.len) catch return error.WriteFailed;
+    const field = key.addManyAsSliceBounded(size) catch return error.WriteFailed;
+    std.mem.writeInt(u32, field[0..4], len, .big);
+    @memcpy(field[4..], value);
 }

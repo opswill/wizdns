@@ -14,10 +14,10 @@ pub const Section = enum {
 pub const Cache = struct {
     // Parsed slices borrow this cache. Keep it at a stable address until reset.
     const Record = packet_types.DnsResourceRecord;
-    const max_name = @import("name.zig").MAX_TEXT_BYTES;
+    const max_name = @import("name.zig").MAX_PRESENTATION_BYTES;
     allocator: std.mem.Allocator,
     singletons: [3]Record = undefined,
-    names: [3 * max_name]u8 = undefined,
+    names: [max_name]u8 = undefined,
     names_used: usize = 0,
     inline_names: [3]usize = @splat(0),
     parsed: [3]bool = .{ false, false, false },
@@ -38,6 +38,7 @@ pub const Cache = struct {
 
     pub fn reset(self: *Cache) void {
         for (&self.records, 0..) |*rrs, idx| {
+            if (!self.parsed[idx]) continue;
             freeRecordNames(self.allocator, rrs.*[self.inline_names[idx]..]);
             if (rrs.len > 1) self.allocator.free(rrs.*);
             self.inline_names[idx] = 0;
@@ -88,13 +89,21 @@ pub const Cache = struct {
             if (count > 1) self.allocator.free(parsed_records);
         }
         for (parsed_records) |*record| {
-            if (self.names.len - used >= max_name) {
-                record.* = try packet_reader.parseResourceRecordInto(response_packet, pos, self.names[used..]);
-                used += record.name.len;
-                in_buffer += 1;
-            } else {
-                record.* = try packet_reader.parseResourceRecord(response_packet, pos, self.allocator);
+            // Keep inline records contiguous so cleanup only frees the allocated tail.
+            if (in_buffer == initialized and self.names.len - used >= @import("name.zig").MAX_TEXT_BYTES) {
+                const start = pos.*;
+                if (packet_reader.parseResourceRecordInto(response_packet, pos, self.names[used..])) |rr| {
+                    record.* = rr;
+                    used += rr.name.len;
+                    in_buffer += 1;
+                    initialized += 1;
+                    continue;
+                } else |err| {
+                    if (err != error.NameTooLong) return err;
+                    pos.* = start;
+                }
             }
+            record.* = try packet_reader.parseResourceRecord(response_packet, pos, self.allocator);
             initialized += 1;
         }
         self.names_used = used;

@@ -78,8 +78,6 @@ pub fn matchQueryDomain(
         .normalized = false,
         .request_id = context.request_id,
         .resource_manager = context.resource_manager,
-        .predicates = context.predicates,
-        .scratch = context.scratch,
     }, allocator);
 }
 

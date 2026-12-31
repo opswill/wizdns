@@ -327,6 +327,12 @@ pub const PacketStore = struct {
         self.allocator.destroy(self);
     }
 
+    fn shardForHash(self: *PacketStore, hash: u64) *Shard {
+        // HashMap uses low bits for buckets and high bits for fingerprints.
+        const middle: u32 = @truncate(hash >> 24);
+        return &self.shards[@intCast((@as(u64, middle) * self.shard_count) >> 32)];
+    }
+
     pub fn lookup(
         self: *PacketStore,
         key: []const u8,
@@ -335,7 +341,7 @@ pub const PacketStore = struct {
         allocator: std.mem.Allocator,
     ) std.mem.Allocator.Error!?LookupResult {
         const hash = std.hash.Wyhash.hash(self.hash_seed, key);
-        const shard = &self.shards[@intCast(hash % self.shard_count)];
+        const shard = self.shardForHash(hash);
         const adapter = PrehashedStringAdapter{ .hash_value = hash };
         shard.lock.lockSharedUncancelable(std.Options.debug_io);
         const entry = shard.map.getAdapted(key, adapter) orelse {
@@ -418,7 +424,7 @@ pub const PacketStore = struct {
             return false;
         };
         const hash = std.hash.Wyhash.hash(self.hash_seed, key);
-        const shard = &self.shards[@intCast(hash % self.shard_count)];
+        const shard = self.shardForHash(hash);
         const map_ctx = SeededStringContext{ .seed = self.hash_seed };
         const adapter = PrehashedStringAdapter{ .hash_value = hash };
         const allocation_layout = try Entry.layout(key.len, response.len, analysis.ttl_count);

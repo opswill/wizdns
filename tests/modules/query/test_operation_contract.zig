@@ -567,21 +567,22 @@ test "query.response_commit: response refresh does not promote into packet cache
     defer allocator.free(query);
     const response = try buildAResponse(allocator, query, 60);
     defer allocator.free(response);
-    const dispatcher = .{
-        .packet_cache = @as(?*wizdns.cache.PacketCache, packet_cache),
-        .response_cache = @as(?*wizdns.cache.ResponseCache, response_cache),
+    var server = upstreams.Server{ .name = "primary", .allocator = allocator, .resolver = undefined };
+    var dispatcher = wizdns.query.Dispatcher{
+        .upstream = .{ .server = &server },
+        .packet_cache = packet_cache,
+        .response_cache = response_cache,
+        .refresh_queue = try wizdns.query.RefreshQueue.init(std.testing.io, allocator, 1, 1),
+        .allocator = allocator,
     };
-    wizdns.query.response_commit.cacheOnly(dispatcher, response, .{
+    defer dispatcher.refresh_queue.deinit();
+    wizdns.query.response_commit.cacheOnly(&dispatcher, response, .{
         .listener_name = "udp-main",
-        .actual_query_packet = query,
         .actual_qtype = 1,
-        .actual_qclass = 1,
+        .response_cache_key = try wizdns.internals.query_cache_key.response("refresh.test", 1, 1, "udp-main", "primary", null, query, .datagram),
         .target_upstream_name = "primary",
-        .matched_rule_index = null,
         .packet_cache_key = "packet-key",
-        .transport_profile = .datagram,
         .policy_epoch = wizdns.cache.policy_epoch.current(),
-        .normalized_qname = "refresh.test",
         .request_id = "refresh",
         .original_name = "refresh.test",
         .original_qtype = 1,
@@ -629,6 +630,9 @@ test "query.operation: response lookup preserves pending packet cache key" {
         .pending_upstream => |pending| pending.request.generation,
         else => return error.UnexpectedResult,
     };
+    const keys = wizdns.internals.query_cache_key;
+    _ = try keys.response("unrelated.test", 1, 1, "udp-main", "other", 1, query, .stream);
+    try std.testing.expectEqualSlices(u8, try keys.response("both-caches.test", 1, 1, "udp-main", "primary", null, query, .datagram), first_op.pending_query.?.response_cache_key.?);
     const response = try buildAResponse(allocator, query, 60);
     var completed = first_op.resumeUpstream(generation, .{
         .ok = .{ .body = ResponseBody.allocatorOwned(allocator, response), .effective_rcode = 0 },
@@ -855,4 +859,187 @@ test "query.operation: resumeUpstream releases stale success body" {
     defer result.deinit();
 
     try std.testing.expect(std.meta.activeTag(result) == .drop);
+}
+
+test "query.operation: indexed forwarding rejects truncated completions before response policy" {
+    const allocator = std.testing.allocator;
+    var server = upstreams.Server{ .name = "primary", .allocator = allocator, .resolver = undefined };
+    const upstream = upstreams.Upstream{ .server = &server };
+    const actions = &[_]config_types.Action{.{ .forward = .{ .upstream = "primary" } }};
+    var engine = try wizdns.rules.RuleEngine.init(&.{.{
+        .name = "check-response",
+        .request = &.{
+            .{ .match = .{ .qtype = &.{"AAAA"} }, .actions = actions },
+            .{ .match = .{ .qtype = &.{"A"} }, .actions = actions },
+        },
+        .response = &.{.{ .match = .{ .rcode = &.{"NOERROR"} }, .actions = &.{.{ .reject = .{ .drop = true } }} }},
+    }}, null, allocator);
+    defer engine.deinit();
+    try std.testing.expectEqual(1, engine.predicates.forward_targets.items.len);
+    var dispatcher = wizdns.query.Dispatcher{
+        .upstream = upstream,
+        .rules_engine = &engine,
+        .resolved_forward_targets = &.{upstream},
+        .refresh_queue = try wizdns.query.RefreshQueue.init(std.testing.io, allocator, 1, 1),
+        .allocator = allocator,
+    };
+    defer dispatcher.refresh_queue.deinit();
+    var op = operation.Operation.init();
+    defer op.deinit();
+    var ctx: u8 = 0;
+    const query = try buildDnsQuery(allocator, 0x1234, "example.test", 1);
+    defer allocator.free(query);
+    var step = try op.startForwardOnly(.{
+        .dispatcher = &dispatcher,
+        .target = upstream,
+        .query_packet = query,
+        .request_id = "SHORT001".*,
+        .allocator = allocator,
+        .completion_ctx = &ctx,
+        .completion_fn = ignoreCompletion,
+    });
+    defer step.deinit();
+    var result = op.resumeUpstream(step.pending_upstream.request.generation, .{ .ok = .{
+        .body = ResponseBody.allocatorOwned(allocator, try allocator.dupe(u8, query[0..11])),
+        .effective_rcode = 0,
+    } });
+    defer result.deinit();
+    try std.testing.expect(result == .failed and result.failed == error.PacketTooShort);
+}
+
+test "query.operation: only response continuations count toward the limit of 128" {
+    const a = std.testing.allocator;
+    const next = &[_]config_types.Action{.{ .@"continue" = .{} }};
+    const forward = &[_]config_types.Action{.{ .forward = .{ .upstream = "primary" } }};
+    var names: [258][16]u8 = undefined;
+    var rules: [258]config_types.Rule = undefined;
+    for (&rules, 0..) |*rule, i| {
+        rule.* = .{
+            .name = try std.fmt.bufPrint(&names[i], "step-{d}", .{i}),
+            .request = if (i < 129)
+                &.{.{ .match = .{ .qtype = &.{"A"} }, .actions = next }}
+            else
+                &.{.{ .match = .{ .qtype = &.{"A"} }, .actions = forward }},
+            .response = if (i < 129) null else &.{.{ .match = .{ .rcode = &.{"NOERROR"} }, .actions = next }},
+        };
+    }
+    var engine = try wizdns.rules.RuleEngine.init(&rules, null, a);
+    defer engine.deinit();
+    var server = upstreams.Server{ .name = "primary", .allocator = a, .resolver = undefined };
+    const upstream = upstreams.Upstream{ .server = &server };
+    var dispatcher = wizdns.query.Dispatcher{
+        .upstream = upstream,
+        .rules_engine = &engine,
+        .resolved_forward_targets = &.{upstream},
+        .refresh_queue = try wizdns.query.RefreshQueue.init(std.testing.io, a, 1, 1),
+        .allocator = a,
+    };
+    defer dispatcher.refresh_queue.deinit();
+    const query = try buildDnsQuery(a, 42, "continue.test", 1);
+    defer a.free(query);
+    const response = try buildAResponse(a, query, 60);
+    defer a.free(response);
+    var op = operation.Operation.init();
+    defer op.deinit();
+    var ctx: u8 = 0;
+    var step = try op.startForwardOnly(.{
+        .dispatcher = &dispatcher,
+        .target = upstream,
+        .query_packet = query,
+        .request_id = "CONT0128".*,
+        .allocator = a,
+        .completion_ctx = &ctx,
+        .completion_fn = ignoreCompletion,
+    });
+    defer step.deinit();
+    for (0..129) |i| {
+        try std.testing.expect(step == .pending_upstream);
+        try std.testing.expectEqual(i, op.continue_count);
+        try std.testing.expectEqual(129 + i, op.pending_query.?.matched_rule_index.?);
+        step = op.resumeUpstream(step.pending_upstream.request.generation, .{ .ok = .{
+            .body = ResponseBody.borrowed(response),
+            .effective_rcode = 0,
+        } });
+    }
+    try std.testing.expect(step == .failed and step.failed == error.TooManyContinueIterations);
+}
+
+test "query.operation: full and suffix distinguish literal dots" {
+    const a = std.testing.allocator;
+    const literal = [_]u8{ 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 'a', '.', 'b', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1 };
+    var ordinary = literal;
+    ordinary[12] = 1;
+    ordinary[14] = 1;
+    var variant: [128]u8 = undefined;
+    try std.testing.expectError(error.UncacheableQueryName, dns.query_variant.encode(&literal, .datagram, &variant));
+    _ = try dns.query_variant.encode(&ordinary, .datagram, &variant);
+    var server = upstreams.Server{ .name = "primary", .allocator = a, .resolver = undefined };
+    var dispatcher = wizdns.query.Dispatcher{ .upstream = .{ .server = &server }, .allocator = a, .refresh_queue = try wizdns.query.RefreshQueue.init(std.testing.io, a, 1, 1) };
+    defer dispatcher.refresh_queue.deinit();
+    const packet_cache = try wizdns.cache.PacketCache.init(a, cacheOptions(4, 1024 * 1024));
+    defer packet_cache.deinit();
+    const response_cache = try wizdns.cache.ResponseCache.init(a, cacheOptions(4, 1024 * 1024));
+    defer response_cache.deinit();
+    dispatcher.packet_cache = packet_cache;
+    dispatcher.response_cache = response_cache;
+    for ([_]config_types.DomainMatcher{ .{ .full = &.{"a.b.com"} }, .{ .suffix = &.{"b.com"} } }) |matcher| {
+        var engine = try wizdns.rules.RuleEngine.init(&.{.{ .name = "gate", .request = &.{.{ .match = .{ .qname = matcher }, .actions = &.{.{ .reject = .{ .drop = true } }} }} }}, null, a);
+        defer engine.deinit();
+        dispatcher.rules_engine = &engine;
+        for ([_][]const u8{ &literal, &ordinary }, [_]bool{ false, true }) |q, should_drop| {
+            var op = operation.Operation.init();
+            defer op.deinit();
+            var ctx: u8 = 0;
+            var step = try op.startForwardOnly(.{ .dispatcher = &dispatcher, .target = dispatcher.upstream, .query_packet = q, .request_id = "REVIEW01".*, .allocator = a, .completion_ctx = &ctx, .completion_fn = ignoreCompletion });
+            defer step.deinit();
+            if (should_drop) {
+                try std.testing.expect(step == .drop);
+            } else {
+                try std.testing.expect(step == .pending_upstream);
+                try std.testing.expect(op.pending_query.?.packet_cache_key == null);
+                try std.testing.expect(op.pending_query.?.response_cache_key == null);
+            }
+        }
+    }
+}
+test "query.operation: owner and CNAME preserve label boundaries" {
+    const a = std.testing.allocator;
+    const head = [_]u8{ 0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 1, 'x', 0, 0, 1, 0, 1 };
+    const literal = [_]u8{ 3, 'a', '.', 'b', 3, 'c', 'o', 'm', 0 };
+    const rr = head ++ literal ++ [_]u8{ 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4 };
+    const cname = head ++ [_]u8{ 192, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 9 } ++ literal;
+    for ([_]config_types.ResponseMatch{ .{ .answer = .{ .name = .{ .full = &.{"a.b.com"} } } }, .{ .answer = .{ .rdata = .{ .domain = .{ .suffix = &.{"b.com"} } } } } }, [_][]const u8{ &rr, &cname }) |m, resp| {
+        var engine = try wizdns.rules.RuleEngine.init(&.{.{ .name = "rr", .response = &.{.{ .match = m, .actions = &.{.{ .reject = .{ .drop = true } }} }} }}, null, a);
+        defer engine.deinit();
+        try dns.response_validation.validateResponse(resp);
+        const result = try engine.evaluateResponse(resp, try dns.parseHeader(resp), null, null, 0, a);
+        defer result.deinit(a);
+        try std.testing.expect(result.action == null);
+        const info = try dns.response_validation.inspect(resp, null);
+        const checked = try engine.evaluateResponseWithLayout(resp, try dns.parseHeader(resp), null, null, 0, a, info.layout);
+        defer checked.deinit(a);
+        try std.testing.expect(checked.action == null);
+    }
+}
+
+test "query.operation: EDNS fields and UDP size need no allocation even with unrelated ECS edits" {
+    const a = std.testing.allocator;
+    var server = upstreams.Server{ .name = "primary", .allocator = a, .resolver = undefined };
+    const rules = [_]config_types.Rule{
+        .{ .name = "gate", .request = &.{.{ .match = .{ .exists = .{ .edns = .{ .fields = .{ .padding = true, .cookie = false } } } }, .actions = &.{.{ .reject = .{ .drop = true } }} }} },
+        .{ .name = "edit", .request = &.{.{ .match = .{ .qtype = &.{"A"} }, .actions = &.{ .{ .modify = .{ .set = .{ .edns = .{ .ecs = "192.0.2.0/24" } } } }, .{ .reject = .{ .drop = true } } } }} },
+    };
+    var engine = try wizdns.rules.RuleEngine.init(&rules, null, a);
+    defer engine.deinit();
+    var dispatcher = wizdns.query.Dispatcher{ .upstream = .{ .server = &server }, .allocator = a, .rules_engine = &engine, .refresh_queue = try wizdns.query.RefreshQueue.init(std.testing.io, a, 1, 1) };
+    defer dispatcher.refresh_queue.deinit();
+    const q = [_]u8{ 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 'x', 0, 0, 1, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 5, 0, 12, 0, 1, 0 };
+    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var op = operation.Operation.init();
+    defer op.deinit();
+    var udp_size: u16 = 0;
+    var step = try op.startForwardOnly(.{ .dispatcher = &dispatcher, .target = dispatcher.upstream, .query_packet = &q, .request_id = "EDNSZERO".*, .allocator = fail.allocator(), .completion_ctx = &dispatcher, .completion_fn = ignoreCompletion, .udp_payload_size = &udp_size });
+    defer step.deinit();
+    try std.testing.expect(step == .drop and !fail.has_induced_failure);
+    try std.testing.expectEqual(@as(u16, 1232), udp_size);
 }

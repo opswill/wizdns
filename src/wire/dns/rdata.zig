@@ -21,7 +21,7 @@ pub fn extractDomainFromRdata(
     packet: []const u8,
     allocator: std.mem.Allocator,
 ) !?[]u8 {
-    var buf: [255]u8 = undefined;
+    var buf: [@import("name.zig").MAX_PRESENTATION_BYTES]u8 = undefined;
     const value = try extractDomainInto(rr, packet, &buf) orelse return null;
     return try allocator.dupe(u8, value);
 }

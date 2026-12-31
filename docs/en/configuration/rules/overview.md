@@ -19,10 +19,10 @@ The rule engine processes queries as follows:
 3. **Response phase**: After receiving the upstream response, evaluate **only** the `response` section of the rule matched in the request phase.
 4. **Continue transitions**:
 - Request-phase `continue`: Discard the results of all nonterminal actions already executed in this rule (such as `modify`) and resume request matching at the next rule.
-- Response-phase `continue`: Discard the current response and all modifications in this rule, then return to request matching at the next rule, querying upstream again.
+- Response-phase `continue`: Discard the current response and all modifications in this rule, then resume matching at the next rule with the original request and accumulated marks.
 5. **Default**: If no rule matches, use `default_upstream`. See [Upstreams](/en/configuration/upstreams.md) for omission behavior.
 
-> Loop protection: A request may make at most 128 continue transitions; processing stops if this limit is exceeded.
+> Each client query can return from the response phase to the request phase up to 128 times. The 129th attempt stops processing. A request-phase `continue` only advances to the next rule and does not count toward this limit.
 
 ##### Overall flow
 
@@ -40,10 +40,8 @@ flowchart TD
   I -- rcode --> I1["Return specified RCODE"]
   I -- drop --> I2["Drop silently"]
   F -- continue --> J["Accumulate mark in marks set<br>Discard this rule's modify results"]
-  J --> K{"Transitions &lt; 128?"}
-  K -- Yes --> B2["Resume request matching<br>at next rule"]
+  J --> B2["Resume request matching<br>at next rule"]
   B2 --> C
-  K -- No --> L2["Stop processing"]
 
   G --> M["Receive upstream response"]
   D --> M
@@ -59,7 +57,9 @@ flowchart TD
   Q -- modify --> R["Modify response<br>Continue actions"]
   R --> Q
   Q -- continue --> S["Discard response<br>Accumulate mark"]
-  S --> B2
+  S --> K{"Already resumed the request phase 128 times?"}
+  K -- No --> B2
+  K -- Yes --> L2["Stop processing"]
 ```
 
 ##### continue + mark transitions
@@ -103,7 +103,7 @@ flowchart TD
 **Response phase binding**:
 
 - The response phase evaluates only the `response` section of the rule matched during the request phase, never other rules' response sections.
-- A response-phase `continue` discards the current response and resumes request matching at the next rule, querying upstream again.
+- A response-phase `continue` discards the current response and resumes request matching at the next rule. Later rules can reply, reject, or forward. Another upstream query is needed only when forwarding without a response cache hit.
 
 ---
 

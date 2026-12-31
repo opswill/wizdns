@@ -30,7 +30,26 @@ pub const OptionCode = enum(u16) {
     }
 };
 
+pub const Presence = packed struct(u8) {
+    ecs: bool = false,
+    cookie: bool = false,
+    padding: bool = false,
+    reserved: u5 = 0,
+
+    pub fn note(self: *Presence, code: OptionCode) void {
+        switch (code) {
+            .CLIENT_SUBNET => self.ecs = true,
+            .COOKIE => self.cookie = true,
+            .PADDING => self.padding = true,
+            else => {},
+        }
+    }
+};
+
 pub const EdnsOpt = struct {
+    /// Validated, borrowed option bytes for allocation-free matching and lazy edits.
+    raw_options: []const u8 = &.{},
+    presence: Presence = .{},
     udp_size: u16,
     extended_rcode: u8,
     version: u8,

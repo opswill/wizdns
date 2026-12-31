@@ -293,3 +293,32 @@ test "protocol.edns: parser skips non-OPT additional before OPT" {
     defer parsed.deinitView(allocator);
     try std.testing.expectEqual(@as(u16, 1400), parsed.udp_size);
 }
+
+fn copyEdnsOptions(allocator: std.mem.Allocator) !void {
+    const option: edns.EdnsOption = .{ .code = .NSID, .data = "id" };
+    var options: [16]edns.EdnsOption = @splat(option);
+    for ([_]bool{ true, false }) |raw| {
+        var builder = try edns.fromEdns(&.{
+            .raw_options = if (raw) "\x00\x0c\x00\x01X" else &.{},
+            .options = &options,
+            .udp_size = 1232,
+            .extended_rcode = 0,
+            .version = 0,
+            .dnssec_ok = false,
+            .z = 0,
+        }, allocator);
+        defer builder.deinit();
+        const copy = try builder.build();
+        defer copy.deinitOwned(allocator);
+        try std.testing.expectEqual(options.len + @as(usize, @intFromBool(raw)), copy.options.len);
+        if (raw) try std.testing.expectEqualStrings("X", copy.options[0].data);
+        for (copy.options[@intFromBool(raw)..]) |item| {
+            try std.testing.expectEqualStrings(option.data, item.data);
+            try std.testing.expect(item.data.ptr != option.data.ptr);
+        }
+    }
+}
+
+test "wire.edns: fromEdns releases raw and materialized option copies on every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, copyEdnsOptions, .{});
+}

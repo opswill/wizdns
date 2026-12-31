@@ -266,9 +266,8 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
     defer caches.deinit();
 
     const refresh_capacity = runtime_limits.refreshQueueCapacity(caches.refresh_concurrency);
-    const packet_variation = rules.request_variation.compile(cfg.rules);
     if (caches.packet != null) {
-        logger.info(SCOPE, "Packet Cache key plan: listener=true source={any} query_variant=true", .{packet_variation.vary_by_source});
+        logger.info(SCOPE, "Packet Cache key plan: listener=true source={any} query_variant=true", .{if (rules_engine) |*engine| engine.predicates.vary_by_source else false});
     }
 
     const resolved_forward_targets: []?upstream.Upstream = if (rules_engine) |*engine| blk: {
@@ -285,7 +284,6 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
         .upstream_map = &upstream_map,
         .resolved_forward_targets = resolved_forward_targets,
         .rules_engine = if (rules_engine) |*engine| engine else null,
-        .packet_variation = packet_variation,
         .packet_cache = caches.packet,
         .response_cache = caches.response,
         .refresh_queue = try query_mod.RefreshQueue.init(io, allocator, refresh_capacity, caches.refresh_concurrency),

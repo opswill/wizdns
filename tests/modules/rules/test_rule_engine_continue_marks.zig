@@ -115,7 +115,21 @@ test "rules.RuleEngine: continue(mark) accumulates mark and allows next rule to 
         .marks = &marks,
     };
 
+    const collector = try metrics.MetricsCollector.init(std.testing.io, allocator, &.{}, &rules, &.{});
+    defer collector.deinit();
+    metrics_registry.attachMetricsCollector(collector);
+    defer metrics_registry.clearMetricsCollector(collector);
+
+    ctx.result_allocator = std.testing.failing_allocator;
+    try std.testing.expectError(error.OutOfMemory, engine.evaluateRequest(&ctx));
+    ctx.result_allocator = allocator;
     const result = try engine.evaluateRequest(&ctx);
+    var snapshot = try collector.snapshot(allocator);
+    defer snapshot.deinit(allocator);
+    try std.testing.expectEqual(3, snapshot.rules.matched_request);
+    try std.testing.expectEqual(2, snapshot.rules.hits[0].hits);
+    try std.testing.expectEqual(1, snapshot.rules.hits[1].hits);
+    try std.testing.expectEqual(1, snapshot.actions.continue_count);
     switch (result.action) {
         .reject_rcode => |rcode| try std.testing.expectEqual(@as(u8, 3), rcode),
         else => return error.UnexpectedAction,
@@ -640,7 +654,7 @@ test "rules.RuleEngine: malformed response EDNS fails instead of matching as abs
     );
 }
 
-test "rules.RuleEngine: response EDNS header needs no allocation and option allocation failure propagates" {
+test "rules.RuleEngine: response EDNS predicates allocate nothing and ECS edit propagates allocation failure" {
     const allocator = std.testing.allocator;
     const query = try buildDnsQuery(allocator, 0x3006, "a.test", 1);
     defer allocator.free(query);
@@ -667,7 +681,23 @@ test "rules.RuleEngine: response EDNS header needs no allocation and option allo
         .actions = reject,
     }} }}, null, allocator);
     defer options.deinit();
-    try std.testing.expectError(error.OutOfMemory, options.evaluateResponse(with_edns, header, null, null, 0, failing.allocator()));
+    const inspected = try dns.response_validation.inspect(with_edns, null);
+    for ([_]?dns.response_validation.Layout{ null, inspected.layout }) |layout| {
+        const matched = try options.evaluateResponseWithLayout(with_edns, header, null, null, 0, failing.allocator(), layout);
+        defer matched.deinit(failing.allocator());
+        try std.testing.expect(matched.action.? == .reject_drop);
+        try std.testing.expect(!failing.has_induced_failure);
+    }
+    var editor = try RuleEngine.init(&.{.{ .name = "edit", .response = &.{.{
+        .match = .{ .rcode = &.{"0"} },
+        .actions = &.{ .{ .modify = .{ .set = .{ .edns = .{ .ecs = "192.0.2.0/24" } } } }, .{ .accept = {} } },
+    }} }}, null, allocator);
+    defer editor.deinit();
+    try std.testing.expectError(error.OutOfMemory, editor.evaluateResponse(with_edns, header, null, null, 0, failing.allocator()));
+    const changed = try editor.evaluateResponseWithLayout(with_edns, header, null, null, 0, allocator, inspected.layout);
+    defer changed.deinit(allocator);
+    const opt = (try dns.edns.parser.parseView(changed.modified_packet.?, null)).?;
+    try std.testing.expect(dns.edns.hasEdnsOption(&opt, .PADDING) and dns.edns.hasEdnsOption(&opt, .CLIENT_SUBNET));
 }
 
 test "rules.RuleEngine: response modify + accept keeps modified_packet" {
@@ -1632,4 +1662,38 @@ fn checkMarkChain(allocator: std.mem.Allocator) !void {
 
 test "rules: growing mark chains retain first insertion order and roll back allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkMarkChain, .{});
+}
+
+test "rules: request source and response RDATA share IPv4 and IPv6 resource matching" {
+    const a = std.testing.allocator;
+    var manager = try resources_mod.ResourceManager.init(std.testing.io, a, null);
+    defer manager.deinit();
+    try manager.addResource(.{ .name = "nets", .type = .@"inline", .format = .addr_list, .source = .{ .@"inline" = .{ .data = &.{ "192.0.2.0/24", "2001:db8::/32" } } } });
+    manager.freeze();
+    const addr = config_types.AddrMatcher{ .resource = &.{"nets"} };
+    const drop = &[_]config_types.Action{.{ .reject = .{ .drop = true } }};
+    var engine = try RuleEngine.init(&.{.{
+        .name = "nets",
+        .request = &.{.{ .match = .{ .source_addr = addr }, .actions = drop }},
+        .response = &.{.{ .match = .{ .answer = .{ .rdata = .{ .addr = addr } } }, .actions = drop }},
+    }}, &manager, a);
+    defer engine.deinit();
+    const resolve = @import("wizdns").platform.compat.dns_resolve;
+    for ([_][]const u8{ "192.0.2.1", "2001:db8::1", "198.51.100.1", "2001:db9::1" }, 0..) |name, i| {
+        const source = try resolve.parseIpLiteral(name, 5300);
+        const request = try engine.evaluateRequest(&.{ .source_addr = source, .resource_manager = &manager });
+        defer request.deinit(a);
+        try std.testing.expectEqual(i < 2, request.action == .reject_drop);
+        const answer: resource_types.ZoneRecord = switch (try source.getIpBytes()) {
+            .ip4 => |ip| .{ .name = "ip.test", .rtype = .A, .ttl = 60, .rdata = .{ .A = ip } },
+            .ip6 => |ip| .{ .name = "ip.test", .rtype = .AAAA, .ttl = 60, .rdata = .{ .AAAA = ip } },
+        };
+        const query = try buildDnsQuery(a, 42, "ip.test", @backingInt(answer.rtype));
+        defer a.free(query);
+        const packet = try dns.buildReplyResponse(query, 0, .{}, &.{answer}, &.{}, &.{}, a);
+        defer a.free(packet);
+        const response = try engine.evaluateResponse(packet, try dns.parseHeader(packet), query, null, 0, a);
+        defer response.deinit(a);
+        try std.testing.expectEqual(i < 2, response.action != null and response.action.? == .reject_drop);
+    }
 }

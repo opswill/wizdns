@@ -20,23 +20,33 @@ pub const Keys = struct {
 
     pub fn build(self: *Keys, output_allocator: std.mem.Allocator) !srs_matcher.SuccinctSet {
         const keys = self.list.items;
-        std.sort.pdq([]u8, keys, {}, struct {
-            fn lessThan(_: void, a: []u8, b: []u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
+        if (keys.len == 0) return error.EmptyKeySet;
+        // Reversed domains often share a suffix such as ".example" in the original input.
+        var prefix: []const u8 = keys[0];
+        for (keys[1..]) |key| {
+            if (prefix.len == 0) break;
+            if (std.mem.findDiff(u8, prefix, key)) |i| prefix = prefix[0..i];
+        }
+        std.sort.pdq([]u8, keys, prefix.len, struct {
+            fn lessThan(skip: usize, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a[skip..], b[skip..]) == .lt;
             }
         }.lessThan);
 
         var unique: usize = 0;
+        var edges: usize = 0;
         for (keys) |key| {
-            if (unique > 0 and std.mem.eql(u8, key, keys[unique - 1])) {
+            // In sorted order only the suffix beyond the previous common prefix adds edges.
+            const shared = if (unique == 0) 0 else std.mem.findDiff(u8, keys[unique - 1], key) orelse {
                 self.allocator.free(key);
                 continue;
-            }
+            };
+            edges += key.len - shared;
             keys[unique] = key;
             unique += 1;
         }
         self.list.items.len = unique;
-        return buildFromSortedKeys(self.allocator, output_allocator, self.list.items);
+        return buildFromSortedKeys(self.allocator, output_allocator, self.list.items, edges);
     }
 };
 
@@ -46,84 +56,57 @@ const QueueEntry = struct {
     col: usize,
 };
 
-fn setBit(list: *std.ArrayList(u64), index: usize, value: bool, allocator: std.mem.Allocator) !void {
-    while ((index >> 6) >= list.items.len) {
-        try list.append(allocator, 0);
-    }
-    if (value) {
-        list.items[index >> 6] |= (@as(u64, 1) << @intCast(index & 63));
-    }
+fn setBit(words: []u64, index: usize) void {
+    words[index >> 6] |= @as(u64, 1) << @intCast(index & 63);
 }
 
 fn buildFromSortedKeys(
     temp_allocator: std.mem.Allocator,
     output_allocator: std.mem.Allocator,
     keys: []const []const u8,
+    edges: usize,
 ) !srs_matcher.SuccinctSet {
-    if (keys.len == 0) return error.EmptyKeySet;
+    const leaves = try output_allocator.alloc(u64, @divCeil(edges + 1, 64));
+    errdefer output_allocator.free(leaves);
+    @memset(leaves, 0);
+    // LOUDS stores one zero per edge and one terminator per node, including the root.
+    const bits = try std.math.add(usize, edges, edges + 1);
+    const label_bitmap = try output_allocator.alloc(u64, @divCeil(bits, 64));
+    errdefer output_allocator.free(label_bitmap);
+    @memset(label_bitmap, 0);
+    const labels = try output_allocator.alloc(u8, edges);
+    errdefer output_allocator.free(labels);
 
-    var leaves = std.ArrayList(u64).empty;
-    errdefer leaves.deinit(output_allocator);
-    var label_bitmap = std.ArrayList(u64).empty;
-    errdefer label_bitmap.deinit(output_allocator);
-    var labels = std.ArrayList(u8).empty;
-    errdefer labels.deinit(output_allocator);
-
-    var queue = std.ArrayList(QueueEntry).empty;
+    // Queued ranges are nonempty and disjoint, so their count cannot exceed the key count.
+    var queue = try std.Deque(QueueEntry).initCapacity(temp_allocator, keys.len);
     defer queue.deinit(temp_allocator);
-    try queue.append(temp_allocator, .{ .s = 0, .e = keys.len, .col = 0 });
+    queue.pushBackAssumeCapacity(.{ .s = 0, .e = keys.len, .col = 0 });
 
-    var label_idx: usize = 0;
-    var i: usize = 0;
-    while (i < queue.items.len) : (i += 1) {
-        const entry = queue.items[i];
+    var node: usize = 0;
+    var edge: usize = 0;
+    while (queue.popFront()) |entry| : (node += 1) {
         var s = entry.s;
-        const e = entry.e;
-
-        if (s >= e) continue;
-
         if (entry.col == keys[s].len) {
             s += 1;
-            try setBit(&leaves, i, true, output_allocator);
+            setBit(leaves, node);
         }
-
-        var j = s;
-        while (j < e) {
-            const frm = j;
-            const key = keys[frm];
-            if (entry.col >= key.len) {
-                j += 1;
-                continue;
-            }
-            while (j < e and keys[j].len > entry.col and keys[j][entry.col] == key[entry.col]) : (j += 1) {}
-
-            try queue.append(temp_allocator, .{ .s = frm, .e = j, .col = entry.col + 1 });
-            try labels.append(output_allocator, key[entry.col]);
-            try setBit(&label_bitmap, label_idx, false, output_allocator);
-            label_idx += 1;
+        while (s < entry.e) {
+            const first = s;
+            const label = keys[s][entry.col];
+            s += 1;
+            while (s < entry.e and keys[s][entry.col] == label) : (s += 1) {}
+            queue.pushBackAssumeCapacity(.{ .s = first, .e = s, .col = entry.col + 1 });
+            labels[edge] = label;
+            edge += 1;
         }
-
-        try setBit(&label_bitmap, label_idx, true, output_allocator);
-        label_idx += 1;
+        setBit(label_bitmap, node + edge);
     }
-
-    // Ensure leaves bitmap has exact word count for all nodes (even if no leaf bit was set in final word).
-    const leaf_words = @divCeil(labels.items.len + 1, 64);
-    while (leaves.items.len < leaf_words) {
-        try leaves.append(output_allocator, 0);
-    }
-
-    const owned_leaves = try leaves.toOwnedSlice(output_allocator);
-    errdefer output_allocator.free(owned_leaves);
-    const owned_label_bitmap = try label_bitmap.toOwnedSlice(output_allocator);
-    errdefer output_allocator.free(owned_label_bitmap);
-    const owned_labels = try labels.toOwnedSlice(output_allocator);
-    errdefer output_allocator.free(owned_labels);
+    std.debug.assert(edge == edges and node == edges + 1);
 
     var set = srs_matcher.SuccinctSet{
-        .leaves = owned_leaves,
-        .label_bitmap = owned_label_bitmap,
-        .labels = owned_labels,
+        .leaves = leaves,
+        .label_bitmap = label_bitmap,
+        .labels = labels,
         .ranks = &[_]i32{},
         .selects = &[_]i32{},
     };

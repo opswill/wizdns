@@ -38,7 +38,7 @@ const RegexScratch = struct {
 
 pub fn match(data: *const types.ResourceData, query_domain: []const u8) !bool {
     if (data.* != .sing_box) return false;
-    var domain_lower_buf: [dns_name.MAX_TEXT_BYTES]u8 = undefined;
+    var domain_lower_buf: [dns_name.MAX_PRESENTATION_BYTES]u8 = undefined;
     const lower = try dns_name.normalizeLowerWithoutTrailingDotInto(query_domain, &domain_lower_buf);
     return matchNormalized(data, lower);
 }
@@ -85,6 +85,11 @@ pub fn matchNormalized(data: *const types.ResourceData, query_lower: []const u8)
 }
 
 pub fn matchAddr(data: *const types.ResourceData, query_addr: dns_resolve.Address) bool {
+    return matchIp(data, query_addr.getIpBytes() catch null);
+}
+
+// An unsupported address misses each range before the rule applies inversion.
+pub fn matchIp(data: *const types.ResourceData, query_addr: ?dns_resolve.IpBytes) bool {
     const srs_data = switch (data.*) {
         .sing_box => |s| s,
         else => return false,
@@ -130,7 +135,7 @@ fn evalRuleAddr(
     rules: []const types.SrsRuleNode,
     children: []const u32,
     idx: u32,
-    query_addr: dns_resolve.Address,
+    query_addr: ?dns_resolve.IpBytes,
 ) ?bool {
     const node = rules[@intCast(idx)];
     if (node.has_unsupported_items) return null;
@@ -203,7 +208,7 @@ fn evalDefaultRuleDomain(node: types.SrsRuleNode, query_lower: []const u8, regex
     return !node.invert;
 }
 
-fn evalDefaultRuleAddr(node: types.SrsRuleNode, query_addr: dns_resolve.Address) ?bool {
+fn evalDefaultRuleAddr(node: types.SrsRuleNode, query_addr: ?dns_resolve.IpBytes) ?bool {
     const has_domain_group = node.domain_matchers.len > 0 or
         node.adguard_matchers.len > 0 or
         node.keyword_entries.len > 0 or
@@ -253,8 +258,8 @@ fn hasAdguardBucketMatch(
 fn matchAddrInSplitRanges(
     ranges_v4: []const types.AddrRangeV4,
     ranges_v6: []const types.AddrRangeV6,
-    query_addr: dns_resolve.Address,
+    query_addr: ?dns_resolve.IpBytes,
 ) bool {
-    const ip = query_addr.getIpBytes() catch return false;
+    const ip = query_addr orelse return false;
     return @import("../index/ipset_builder.zig").contains(ranges_v4, ranges_v6, ip);
 }

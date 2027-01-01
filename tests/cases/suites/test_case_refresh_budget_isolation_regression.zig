@@ -74,7 +74,7 @@ fn run(comptime force_poll: bool) !void {
         defer a.free(joined);
         // Keep refresh pending until explicit teardown instead of racing its 100 ms default.
         const cfg = try a.print(
-            \\{{"global":{{"log":{{"level":"info","output":"dns.log"}},"metrics":{{"address":"127.0.0.1","port":{d}}},"cache":{{"refresh_concurrency":{d},"response":{{"max_entries":128,"prefetch_threshold":1.0,"refresh_timeout_ms":60000}}}}}},
+            \\{{"global":{{"log":{{"level":"info","output":"dns.log"}},"metrics":{{"address":"127.0.0.1","port":{d}}},"cache":{{"refresh_concurrency":{d},"max_entries":128,"prefetch_threshold":1.0,"refresh_timeout_ms":60000}}}},
             \\"listeners":[{{"name":"main","protocol":"doh","address":"127.0.0.1","port":0,"worker_count":{d},"query_concurrency":1,"tls":{{"cert_file":"server.crt","key_file":"server.key","alpn_protocols":["h2"]}}}},
             \\{{"name":"doq","protocol":"doq","address":"127.0.0.1","port":0,"worker_count":{d},"query_concurrency":4,"tls":{{"cert_file":"server.crt","key_file":"server.key"}}}},
             \\{{"name":"h3","protocol":"doh","address":"127.0.0.1","port":0,"worker_count":{d},"query_concurrency":4,"tls":{{"cert_file":"server.crt","key_file":"server.key","alpn_protocols":["h3"]}}}},
@@ -206,7 +206,7 @@ fn run(comptime force_poll: bool) !void {
         try std.testing.expectEqual(@as(i64, if (refresh_limit == 1) 0 else 1), server.get("budget_rejected_total").?.integer);
         try std.testing.expectEqualStrings("closed", server.get("circuit").?.string);
         try std.testing.expectEqual(0, server.get("penalty_ms").?.integer);
-        try std.testing.expectEqual(2, parsed.value.object.get("cache").?.object.get("response").?.object.get("hits").?.integer);
+        try std.testing.expectEqual(2, parsed.value.object.get("cache").?.object.get("hits").?.integer);
         for ([_][]const u8{ "doq", "h3" }) |name| {
             const retained = parsed.value.object.get("listeners").?.object.get(name).?.object;
             try std.testing.expectEqual(1, retained.get("requests").?.integer);
@@ -263,7 +263,7 @@ fn run(comptime force_poll: bool) !void {
         const handshake = released.value.object.get("listeners").?.object.get("handshake").?.object;
         try std.testing.expectEqual(1, handshake.get("connections").?.object.get("runtime").?.object.get("active_units").?.integer);
         try std.testing.expectEqual(0, handshake.get("requests").?.integer);
-        const retained_cache = released.value.object.get("cache").?.object.get("response").?.object;
+        const retained_cache = released.value.object.get("cache").?.object;
         try std.testing.expect(retained_cache.get("entries").?.integer >= 2);
         try std.testing.expect(retained_cache.get("bytes").?.integer > 0);
         const resource = released.value.object.get("resources").?.object.get("regex").?.object;

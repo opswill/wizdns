@@ -1,46 +1,36 @@
-// query/response_commit.zig - final response cache writes and completion metrics
+// Commits the final answer for the selected route and records client metrics.
 
+const std = @import("std");
+const Layout = @import("../wire/dns/response_validation.zig").Layout;
 const Dispatcher = @import("pipeline.zig").Dispatcher;
-const cache_write = @import("cache_write.zig");
+const OwnedQuery = @import("operation_state.zig").OwnedQuery;
+const RefreshRequest = @import("refresh_queue.zig").RefreshRequest;
+const epoch = @import("../cache/policy_epoch.zig");
+const logger = @import("../observability/logger.zig");
 const query_metrics = @import("metrics.zig");
 
-pub const WriteMode = enum {
-    automatic,
-    response_only,
-};
+const SCOPE = "query.response_commit";
 
-pub const Context = struct {
-    listener_name: ?[]const u8,
-    actual_qtype: u16,
-    response_cache_key: ?[]const u8,
-    target_upstream_name: []const u8,
-    packet_cache_key: ?[]const u8,
-    policy_epoch: u64,
-    request_id: []const u8,
-    original_name: []const u8,
-    original_qtype: u16,
-    write_mode: WriteMode,
-};
-
-pub fn accept(dispatcher: *const Dispatcher, response_body: []const u8, effective_rcode: u16, ctx: Context, record_client_metrics: bool) void {
-    cacheOnly(dispatcher, response_body, ctx);
-    if (record_client_metrics) query_metrics.noteFinalResponse(ctx.listener_name, response_body.len, effective_rcode);
-    query_metrics.logCompletion(ctx.request_id, ctx.original_name, ctx.original_qtype, "ok", ctx.target_upstream_name, response_body.len);
+pub fn accept(dispatcher: *const Dispatcher, body: []const u8, layout: ?Layout, rcode: u16, query: *const OwnedQuery, refresh: ?*RefreshRequest, request_id: []const u8, record_client_metrics: bool) void {
+    storeFinal(dispatcher, query, body, layout, refresh, request_id);
+    if (record_client_metrics) query_metrics.noteFinalResponse(query.listener_name, body.len, rcode);
+    query_metrics.logCompletion(request_id, query.name, query.qtype, "ok", query.target_name, body.len);
 }
 
-pub fn cacheOnly(dispatcher: *const Dispatcher, response_body: []const u8, ctx: Context) void {
-    if (ctx.write_mode == .automatic) {
-        if (dispatcher.packet_cache) |packet_cache| {
-            if (ctx.packet_cache_key) |key| {
-                const stored = cache_write.packet(packet_cache, key, ctx.original_qtype, response_body, ctx.policy_epoch, ctx.request_id);
-                // When Packet Cache varies by client source IP, still populate Response Cache
-                // so requests from other source IPs can reuse the upstream answer.
-                if (stored and !dispatcher.variesBySource()) return;
-            }
-        }
-    }
-
-    if (dispatcher.response_cache) |cache| {
-        if (ctx.response_cache_key) |key| _ = cache_write.responseWithKey(cache, key, ctx.actual_qtype, response_body, ctx.policy_epoch, ctx.request_id);
-    }
+pub fn storeFinal(dispatcher: *const Dispatcher, query: *const OwnedQuery, body: []const u8, layout: ?Layout, refresh: ?*RefreshRequest, request_id: []const u8) void {
+    const context = query.cache_context orelse return;
+    if (epoch.current() != query.policy_epoch) return;
+    const store = dispatcher.cache orelse return;
+    const key = if (refresh) |request| request.cache_key else context.encode(query.packet, query.qtype, query.listener_name, query.target_name, query.matched_rule_index) catch unreachable;
+    const stored = store.store(key, body, query.qtype, .{
+        .policy_epoch = query.policy_epoch,
+        .expected_generation = if (refresh) |req| req.generation else null,
+        .layout = layout,
+    }) catch |err| {
+        if (err == error.Superseded) return;
+        if (refresh) |req| req.outcome = .failed;
+        logger.warnWithId(SCOPE, request_id, "缓存写入失败: error={s}", .{@errorName(err)});
+        return;
+    };
+    if (refresh) |req| req.outcome = if (stored) .stored else .uncacheable;
 }

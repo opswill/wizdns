@@ -158,28 +158,12 @@ pub fn parseRdataModify(obj: std.json.ObjectMap, allocator: std.mem.Allocator, p
     }
 
     if (obj.get("ttl")) |ttl_val| {
-        switch (ttl_val) {
-            .number_string => |ns| {
-                rdata_modify.ttl = std.fmt.parseInt(u32, ns, 10) catch {
-                    var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-                    common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "ttl", .{}), "必须是有效的 u32 数字", .{});
-                    return error.InvalidTTL;
-                };
-            },
-            .integer => |i| {
-                if (i < 0 or i > std.math.maxInt(u32)) {
-                    var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-                    common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "ttl", .{}), "TTL 必须在 u32 范围内", .{});
-                    return error.InvalidTTL;
-                }
-                rdata_modify.ttl = @intCast(i);
-            },
-            else => {
-                var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-                common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "ttl", .{}), "必须是数字", .{});
-                return error.InvalidTTL;
-            },
+        if (ttl_val != .integer or ttl_val.integer < 0 or ttl_val.integer > @import("../wire/dns/response_record.zig").MAX_TTL) {
+            var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
+            common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "ttl", .{}), "TTL 必须为 0 到 2147483647 的整数", .{});
+            return error.InvalidTTL;
         }
+        rdata_modify.ttl = @intCast(ttl_val.integer);
     }
 
     if (obj.count() == 0) {

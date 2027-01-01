@@ -39,6 +39,7 @@ Forward the DNS query to a specified upstream (request phase only):
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `upstream` | `string` | Yes | Existing upstream server or group name |
+| `cache` | `boolean` | No | Omit or set to `true` to follow global settings. Use `false` to skip lookup, storage and refresh for this step. |
 
 ---
 
@@ -96,7 +97,7 @@ Build a DNS response directly, without querying upstream:
 | `answer` | `RR[]` | No | RRs in the Answer section |
 | `authority` | `RR[]` | No | RRs in the Authority section |
 | `additional` | `RR[]` | No | RRs in the Additional section |
-| `ttl` | `integer` | No | Default TTL for RRs without their own ttl; system default `300` |
+| `ttl` | `integer` | No | Default TTL for RRs without their own ttl; system default `300` (0–2147483647 seconds) |
 | `flags` | `object` | No | Response flags |
 
 `reply.flags`:
@@ -222,7 +223,7 @@ Response-phase modification can rewrite A/AAAA RDATA by address family:
 | Field | Type | Description |
 |---|---|---|
 | `addr` | `string[]` | Response phase only; at most one IPv4 and one IPv6 address |
-| `ttl` | `integer` | Override the modified records' TTL |
+| `ttl` | `integer` | Override the modified records' TTL (0–2147483647 seconds) |
 
 `modify.remove`:
 

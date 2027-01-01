@@ -10,14 +10,14 @@
 
 | 命令 | 每轮测量 | 适用场景 |
 | --- | --- | --- |
-| `zig build bench` | 默认 `quick`（102 项） | 14 组代理、21 组入站、9 组上游传输、58 项模块操作 |
+| `zig build bench` | 默认 `quick`（101 项） | 14 组代理、21 组入站、9 组上游传输、57 项模块操作 |
 | `zig build bench -- proxy` | 14 组 | 对比直连 UDP、规则拦截、本地回复、缓存命中、转发与跨协议路径 |
 | `zig build bench -- listener` | 135 组 | 七协议 × 三种负载 × W=1/2/4 × 1/4 客户端，含混合 HTTP、重连与会话恢复 |
 | `zig build bench -- upstream` | 16 组 | 七协议、自动协商 H1/H2 与七种双服务器组策略 |
-| `zig build bench -- cache` | 14 组 | 命中率、工作集、淘汰、负缓存、过期、陈旧应答与并发竞争 |
-| `zig build bench -- core` | 58 项 | 14 个源码模块的代表性操作 |
-| `zig build bench -- rules` | 51 项 | 十万域名索引、资源与内联 CIDR、单步万值与多步域名规则、混合后缀与正则、重复和多资源引用、长短标记链、指标开销、万值构建、跳过前序规则、重叠后缀、交替时区和响应分区、规范化入口命中与未命中、continue 恢复、EDNS 字段、普通与转义名称双层缓存未命中、SRS 后缀命中与转义点未命中、十万值长名称未命中、长后缀命中、Zone/hosts/AdGuard 转义名称命中、已校验响应匹配 |
-| `zig build bench -- all` | 288 项 | 依次运行上述六个常规专项 |
+| `zig build bench -- cache` | 17 组 | 命中率、工作集、淘汰、负缓存、过期、陈旧应答与并发竞争 |
+| `zig build bench -- core` | 57 项 | 14 个源码模块的代表性操作 |
+| `zig build bench -- rules` | 51 项 | 十万域名索引、资源与内联 CIDR、单步万值与多步域名规则、混合后缀与正则、重复和多资源引用、长短标记链、指标开销、万值构建、跳过前序规则、重叠后缀、交替时区和响应分区、规范化入口命中与未命中、continue 恢复、EDNS 字段、普通与转义名称缓存未命中、SRS 后缀命中与转义点未命中、十万值长名称未命中、长后缀命中、Zone/hosts/AdGuard 转义名称命中、已校验响应匹配 |
+| `zig build bench -- all` | 290 项 | 依次运行上述六个常规专项 |
 | `zig build bench -- pressure` | 129 组 | 单独测量过载与恢复（发生连接关闭等样本失败时返回非零） |
 
 `rules` 的 `resume_10k` 和 `normalized_resume` 都从 10,000 条 A 类型规则中的最后一条恢复，分别调用通用入口和已规范化入口。转义名称的 Zone、hosts 和 AdGuard 用例使用独立的资源管理器，和长名称用例一起放在常规用例之后。对比源码性能时，两版应使用相同的基准代码和执行顺序。
@@ -50,7 +50,9 @@ zig build bench -Doptimize=fast -- proxy --samples 5 --queries 1000 --output .zi
 python3 -B tests/bench/report.py compare .zig-cache/before.jsonl .zig-cache/after.jsonl
 ```
 
-对比工具会校验报告版本、运行环境、计划、参数、事件后端以及成功/拒绝/缓存/规则计数；条件不一致或存在失败样本时拒绝比较。比较时按样本编号分别核对两层缓存命中及请求、响应规则评估数。CSV 的 `packet_hits` 和 `response_hits` 为各层命中数的中位数，`cache_hits` 为各轮总命中数的中位数。网络场景重点关注成功 QPS、p50/p99/p99.9 延迟和单请求 CPU（μs），模块场景重点关注单次操作耗时。
+比较多 worker UDP 热命中时，先用同一二进制重复测量。启用 `SO_REUSEPORT` 后，多个客户端流可能落到同一个 socket。记录每个 worker 的 CPU 用量或请求量，按负载分布比较 QPS、P99 和单查询 CPU。客户端数等于 worker 数并不保证均匀分流。
+
+比较器逐样本核对环境、计划、参数、事件后端、成功与拒绝、`cache_hits`、请求与响应规则次数及实际回源数。报告使用版本 3。缓存场景包括默认路由、禁用路径、时间规则和响应继续。分别观察成功 QPS、P99/P99.9 和每请求 CPU。
 
 ### 报告文件说明
 

@@ -34,43 +34,13 @@ pub fn isValidTlsMinVersion(s: []const u8) bool {
         std.mem.eql(u8, s, "1.3");
 }
 
-pub fn containsTimeRange(match: RequestMatch) bool {
-    return switch (match) {
-        .time_range => true,
-        .@"and", .@"or" => |children| {
-            for (children) |child| {
-                if (containsTimeRange(child)) return true;
-            }
-            return false;
-        },
-        .not => |child| containsTimeRange(child.*),
-        else => false,
-    };
-}
-
-pub fn cacheSizeToBytes(max_size: u64) !u64 {
-    return std.math.mul(u64, max_size, CACHE_SIZE_UNIT_BYTES) catch error.InvalidCacheSize;
-}
-
 pub fn cacheSizeLimitBytes(max_size: ?u64) !?u64 {
     const size = max_size orelse return null;
-    return try cacheSizeToBytes(size);
+    if (size == 0) return error.InvalidCacheSize;
+    return std.math.mul(u64, size, CACHE_SIZE_UNIT_BYTES) catch error.InvalidCacheSize;
 }
 
-pub const PacketCacheConfig = struct {
-    max_entries: ?usize = null,
-    max_size: ?u64 = null,
-    max_entry_size: usize = 4096,
-    min_ttl: u32 = 0,
-    max_ttl: u32 = 86400,
-    negative_max_ttl: u32 = 300,
-    stale_ttl: ?u32 = null,
-    prefetch_threshold: ?f32 = null,
-    stale_reply_ttl: u32 = 30,
-    refresh_timeout_ms: u32 = 100,
-};
-
-pub const ResponseCacheConfig = struct {
+pub const GlobalCacheConfig = struct {
     max_entries: ?usize = null,
     max_size: ?u64 = null,
     max_entry_size: usize = dns_framing.MAX_PAYLOAD_BYTES,
@@ -78,15 +48,10 @@ pub const ResponseCacheConfig = struct {
     max_ttl: u32 = 86400,
     negative_max_ttl: u32 = 300,
     stale_ttl: ?u32 = null,
-    prefetch_threshold: ?f32 = null,
+    prefetch_threshold: ?f64 = null,
     stale_reply_ttl: u32 = 30,
     refresh_timeout_ms: u32 = 100,
-};
-
-pub const GlobalCacheConfig = struct {
     refresh_concurrency: ?usize = null,
-    packet: ?PacketCacheConfig = null,
-    response: ?ResponseCacheConfig = null,
 };
 
 pub const GlobalMetrics = struct {
@@ -394,7 +359,7 @@ pub const ContinueAction = struct {
 };
 
 pub const Action = union(enum) {
-    forward: struct { upstream: []const u8 },
+    forward: struct { upstream: []const u8, cache: bool = true },
     reply: ReplyAction,
     reject: struct {
         rcode: ?[]const u8 = null,

@@ -5,7 +5,7 @@
 | Section | Purpose | Behavior when omitted |
 |---|---|---|
 | `global.log` | Log level, output destination and rotation | Logging disabled |
-| `global.cache` | Packet / response DNS message caches | Both disabled; configure a cache with `max_entries` or `max_size` to enable it |
+| `global.cache` | Shared DNS answer cache | Disabled by default. Set `max_entries` or `max_size` to enable |
 | `global.metrics` | Expose `/metrics`, `/stats` and `/health` management endpoints | Management endpoints disabled |
 
 ---
@@ -63,31 +63,17 @@
       "port": 9153
     },
     "cache": {
+      "max_size": 128,
+      "max_entries": 100000,
+      "max_entry_size": 65535,
+      "min_ttl": 0,
+      "max_ttl": 86400,
+      "negative_max_ttl": 300,
+      "stale_ttl": 300,
+      "stale_reply_ttl": 30,
+      "prefetch_threshold": 0.1,
       "refresh_concurrency": 2,
-      "packet": {
-        "max_entries": 40960,
-        "max_size": 64,
-        "max_entry_size": 4096,
-        "min_ttl": 120,
-        "max_ttl": 86400,
-        "negative_max_ttl": 600,
-        "stale_ttl": 300,
-        "prefetch_threshold": 0.1,
-        "stale_reply_ttl": 30,
-        "refresh_timeout_ms": 100
-      },
-      "response": {
-        "max_entries": 40960,
-        "max_size": 64,
-        "max_entry_size": 65535,
-        "min_ttl": 120,
-        "max_ttl": 86400,
-        "negative_max_ttl": 600,
-        "stale_ttl": 300,
-        "prefetch_threshold": 0.1,
-        "stale_reply_ttl": 30,
-        "refresh_timeout_ms": 100
-      }
+      "refresh_timeout_ms": 100
     }
   }
 }
@@ -107,5 +93,5 @@
 ### Related documentation
 
 - [Logging (global.log)](/en/configuration/log.md) — log levels, file output and rotation
-- [Caching (global.cache)](/en/configuration/cache.md) — two message caches and tuning
+- [Caching (global.cache)](/en/configuration/cache.md) — cache settings and tuning
 - [Monitoring (global.metrics)](/en/configuration/metrics.md) — Prometheus, `/stats` and health checks

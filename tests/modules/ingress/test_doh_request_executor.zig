@@ -71,7 +71,7 @@ test "ingress.doh.request.execute: direct submit failure releases initialized co
     defer server.deinit();
     var dispatcher = query.Dispatcher{
         .upstream = .{ .server = &server },
-        .refresh_queue = try query.RefreshQueue.init(std.testing.io, allocator, 1, 1),
+        .refresh_queue = try query.RefreshQueue.init(std.testing.io, allocator, .{}),
         .allocator = allocator,
     };
     defer dispatcher.refresh_queue.deinit();

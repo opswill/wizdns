@@ -10,14 +10,14 @@ Run `zig build bench` from the repository root. Zig builds the target binary and
 
 | Command | Workloads per Sample | Purpose |
 | --- | --- | --- |
-| `zig build bench` | Default `quick` (102 items) | 14 proxy, 21 listener, 9 upstream, and 58 core module workloads |
+| `zig build bench` | Default `quick` (101 items) | 14 proxy, 21 listener, 9 upstream, and 57 core module workloads |
 | `zig build bench -- proxy` | 14 groups | Compares direct UDP, rule blocking, local reply, cache hits, forwarding, and cross-protocol paths |
 | `zig build bench -- listener` | 135 groups | 7 protocols × 3 workloads × W=1/2/4 × 1/4 clients, plus mixed HTTP, reconnect, and session resumption |
 | `zig build bench -- upstream` | 16 groups | 7 protocols, auto H1/H2 negotiation, and 7 dual-server group strategies |
-| `zig build bench -- cache` | 14 groups | Hit ratios, working sets, eviction, negative caching, expiry, serve-stale, and contention |
-| `zig build bench -- core` | 58 items | Representative operations across 14 source modules |
-| `zig build bench -- rules` | 51 items | 100k-domain index, resource and inline CIDRs, 10k-value and multi-step domain rules, mixed suffixes and regex, repeated and distinct resources, mark chains with metrics controls, 10k-key builds, continuation, overlapping suffixes, alternating time zones and response sections, normalized hits, misses and continuation, EDNS predicates, dual cache misses for ordinary and escaped names, SRS suffix hits and escaped-dot misses, long-name misses against 100k values, long suffix hits, escaped names in Zone/hosts/AdGuard, and validated response matching |
-| `zig build bench -- all` | 288 items | Runs all six regular suites above |
+| `zig build bench -- cache` | 17 groups | Hit ratios, working sets, eviction, negative caching, expiry, serve-stale, and contention |
+| `zig build bench -- core` | 57 items | Representative operations across 14 source modules |
+| `zig build bench -- rules` | 51 items | 100k-domain index, resource and inline CIDRs, 10k-value and multi-step domain rules, mixed suffixes and regex, repeated and distinct resources, mark chains with metrics controls, 10k-key builds, continuation, overlapping suffixes, alternating time zones and response sections, normalized hits, misses and continuation, EDNS predicates, cache misses for ordinary and escaped names, SRS suffix hits and escaped-dot misses, long-name misses against 100k values, long suffix hits, escaped names in Zone/hosts/AdGuard, and validated response matching |
+| `zig build bench -- all` | 290 items | Runs all six regular suites above |
 | `zig build bench -- pressure` | 129 groups | Overload and recovery tests (exits non-zero if samples fail) |
 
 In `rules`, `resume_10k` and `normalized_resume` resume at the last of 10,000 A-type rules through the general and normalized entry points respectively. The escaped-name Zone, hosts and AdGuard cases use a separate resource manager. These cases and the long-name cases run after the regular workloads. Use the same benchmark code and workload order when comparing source revisions.
@@ -50,7 +50,9 @@ zig build bench -Doptimize=fast -- proxy --samples 5 --queries 1000 --output .zi
 python3 -B tests/bench/report.py compare .zig-cache/before.jsonl .zig-cache/after.jsonl
 ```
 
-The comparator verifies report version, environment metadata, plan, parameters, event backend, and success/reject/cache/rule counts, refusing mismatched or failed runs. Each sample must match its counterpart in Packet and Response Cache hits and request and response rule evaluations. The CSV reports per-layer medians in `packet_hits` and `response_hits`, and the median of per-sample totals in `cache_hits`. Focus on successful QPS, p50/p99/p99.9 latency, and per-query CPU (μs) for network suites, and per-operation time for module suites.
+Repeat UDP hot-hit measurements with the same binary first. With `SO_REUSEPORT`, several client flows can land on one socket even when client and worker counts match. Record CPU time or requests per worker and compare QPS, P99 and CPU per query across runs with similar load distribution.
+
+The version 3 comparator checks environment, plan, parameters, backend, successes, rejections, `cache_hits`, request and response rule counts, and actual upstream traffic per sample. Cache workloads cover default routing, bypass, time rules and response continuation. Compare successful QPS, P99/P99.9 and CPU per query.
 
 ### Output Format
 

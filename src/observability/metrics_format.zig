@@ -38,11 +38,8 @@ pub fn formatPrometheus(snapshot: metrics.MetricsSnapshot, writer: anytype) !voi
     try writeUpstreamMetrics(writer, snapshot.upstreams);
     try writeRuleAndActionMetrics(writer, snapshot.rules, snapshot.actions);
 
-    if (snapshot.cache_packet) |cache| {
-        try writeCacheMetrics(writer, "wizdns_cache_packet_", cache);
-    }
-    if (snapshot.cache_response) |cache| {
-        try writeCacheMetrics(writer, "wizdns_cache_response_", cache);
+    if (snapshot.cache) |cache| {
+        try writeCacheMetrics(writer, cache);
     }
 
     try writeUpstreamGroupMetrics(writer, snapshot.upstream_groups);
@@ -548,7 +545,8 @@ fn writeRuleAndActionMetrics(writer: anytype, rules: anytype, actions: anytype) 
     try writer.print("wizdns_action_continue_total {d}\n", .{actions.continue_count});
 }
 
-fn writeCacheMetrics(writer: anytype, comptime prefix: []const u8, cache: anytype) !void {
+fn writeCacheMetrics(writer: anytype, cache: anytype) !void {
+    const prefix = "wizdns_cache_";
     try writePromHeader(writer, prefix ++ "hits_total", "Cache hits", "counter");
     try writer.print(prefix ++ "hits_total {d}\n", .{cache.hits});
     try writePromHeader(writer, prefix ++ "misses_total", "Cache misses", "counter");
@@ -563,6 +561,10 @@ fn writeCacheMetrics(writer: anytype, comptime prefix: []const u8, cache: anytyp
     try writer.print(prefix ++ "prefetch_hits_total {d}\n", .{cache.prefetch_hits});
     try writePromHeader(writer, prefix ++ "uncacheable_total", "Uncacheable responses observed", "counter");
     try writer.print(prefix ++ "uncacheable_total {d}\n", .{cache.uncacheable});
+    try writePromHeader(writer, prefix ++ "bypasses_total", "Forward paths bypassing cache", "counter");
+    try writer.print(prefix ++ "bypasses_total {d}\n", .{cache.bypasses});
+    try writePromHeader(writer, prefix ++ "allocation_failures_total", "Cache allocation failures", "counter");
+    try writer.print(prefix ++ "allocation_failures_total {d}\n", .{cache.allocation_failures});
     try writePromHeader(writer, prefix ++ "evictions_total", "Cache entry evictions", "counter");
     try writer.print(prefix ++ "evictions_total {d}\n", .{cache.evictions});
     try writePromHeader(writer, prefix ++ "entries", "Current cache entries", "gauge");
@@ -705,6 +707,16 @@ fn writeRefreshMetrics(writer: anytype, refresh: anytype) !void {
     try writer.print("wizdns_refresh_rejected_total {d}\n", .{refresh.rejected_total});
     try writePromHeader(writer, "wizdns_refresh_coalesced_total", "Total coalesced duplicate background cache refresh tasks", "counter");
     try writer.print("wizdns_refresh_coalesced_total {d}\n", .{refresh.coalesced_total});
+    try writePromHeader(writer, "wizdns_refresh_payload_rejected_total", "Refresh tasks rejected by the payload budget", "counter");
+    try writer.print("wizdns_refresh_payload_rejected_total {d}\n", .{refresh.payload_rejected_total});
+    inline for (.{ "payload_bytes", "peak_payload_bytes", "payload_limit_bytes" }) |field| {
+        try writePromHeader(writer, "wizdns_refresh_" ++ field, "Queued and active refresh payload bytes", "gauge");
+        try writer.print("wizdns_refresh_" ++ field ++ " {d}\n", .{@field(refresh, field)});
+    }
+    inline for (.{ "stored", "superseded", "uncacheable", "timeout", "canceled", "failed" }) |outcome| {
+        try writePromHeader(writer, "wizdns_refresh_" ++ outcome ++ "_total", "Refresh outcome " ++ outcome, "counter");
+        try writer.print("wizdns_refresh_" ++ outcome ++ "_total {d}\n", .{@field(refresh, outcome ++ "_total")});
+    }
 }
 
 fn writeSingleWaitMetrics(writer: anytype, comptime prefix: []const u8, snapshot: wait_metrics.Snapshot, base_labels: anytype) !void {

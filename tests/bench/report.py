@@ -44,9 +44,9 @@ def header(suite, repeated):
 def label(row):
     if row["suite"] in CORE:
         return f"{row.get('module', '-'):<16}{row['workload'].replace('_', ' '):<26}{row.get('unit', '-'):<12}"
-    local = row["workload"] in ("packet", "cache", "rule", "resource", "reply", "negative", "nodata", "working_set")
+    local = row["workload"] in ("cache_default", "cache_time", "cache", "rule", "resource", "reply", "negative", "nodata", "working_set")
     route = row["protocol"] + " -> " + ("local" if local else row["upstream"])
-    workload = {"packet": "packet cache", "cache": "response cache", "rule": "block", "resource": "resource block",
+    workload = {"cache_default": "default cache", "cache": "routed cache", "rule": "block", "resource": "resource block",
                 "retry_mark": "second pass"}.get(row["workload"], row["workload"].replace("_", " "))
     if row["profile"] == "mixed_http":
         route = "H1+H2+H3 -> udp"

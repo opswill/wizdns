@@ -51,6 +51,9 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !std.jso
                 common.reportLoadError(SCOPE, "global", "配置解析失败: {any}", .{err});
                 return err;
             };
+            if (g.object.get("cache")) |cache| {
+                if (cache == .object and cache.object.count() == 0) config.global.?.cache = null;
+            }
         }
     }
 
@@ -400,7 +403,7 @@ fn cloneActions(allocator: std.mem.Allocator, actions: []const types.Action) ![]
     const out = try allocator.alloc(types.Action, actions.len);
     for (actions, 0..) |act, i| {
         out[i] = switch (act) {
-            .forward => |f| .{ .forward = .{ .upstream = try allocator.dupe(u8, f.upstream) } },
+            .forward => |f| .{ .forward = .{ .upstream = try allocator.dupe(u8, f.upstream), .cache = f.cache } },
             .reply => |r| .{ .reply = .{
                 .rcode = try allocator.dupe(u8, r.rcode),
                 .resource = if (r.resource) |res| try allocator.dupe(u8, res) else null,

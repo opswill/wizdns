@@ -44,10 +44,9 @@ pub const Task = enum {
     truncate_udp,
     analyze_32_ttls,
 
-    packet_key_ecs,
-    packet_key_source,
-    packet_key,
-    response_key,
+    cache_key_ecs,
+    cache_key,
+    stream_key,
 
     packet_hit,
     packet_miss,
@@ -149,22 +148,16 @@ pub fn operation(comptime task: Task, ctx: anytype, i: usize) !void {
             if ((try dns.parseHeader(truncated)).tc != 1) return error.NotTruncated;
         },
         .analyze_32_ttls => {
-            const analysis = try dns.cache_packet.analyze(ctx, 1, 300);
-            if (analysis.ttl_count != 32 or analysis.lifetime != 600) return error.WrongAnalysis;
+            var offsets: dns.cache_packet.TtlOffsets = undefined;
+            const analysis = try dns.cache_packet.analyze(ctx, 1, 300, null, &offsets);
+            if (analysis.ttl_offsets.len != 32 or analysis.lifetime != 600) return error.WrongAnalysis;
         },
-        .packet_key_ecs, .packet_key_source => {
-            const key = try ti.query_cache_key.packet(1, 1, "bench", ctx.source, true, ctx.packet, .datagram);
-            std.mem.doNotOptimizeAway(key.ptr);
-        },
-        .packet_key, .response_key => {
-            const key = if (task == .packet_key)
-                try ti.query_cache_key.packet(1, 1, "bench", null, false, ctx, .datagram)
-            else
-                try ti.query_cache_key.response(1, 1, "bench", "local", 0, ctx, .stream);
+        .cache_key_ecs, .cache_key, .stream_key => {
+            const key = try @import("../support/cache_options.zig").key("bench", "local", 0, ctx, if (task == .stream_key) .stream else .datagram);
             std.mem.doNotOptimizeAway(key.ptr);
         },
         .packet_hit, .packet_miss => {
-            const hit = try ctx.cache.lookup(if (task == .packet_hit) "present" else "missing", ctx.packet, 1, a);
+            const hit = try ctx.cache.lookup(if (task == .packet_hit) "present" else "missing", ctx.packet, wiz.cache.policy_epoch.current(), a);
             if (hit) |value| {
                 defer a.free(value.packet);
                 if (task == .packet_miss or value.packet.len != ctx.answer.len) return error.UnexpectedHit;
@@ -172,7 +165,7 @@ pub fn operation(comptime task: Task, ctx: anytype, i: usize) !void {
             } else if (task == .packet_hit) return error.UnexpectedMiss;
         },
         .policy_miss => {
-            if (try ctx.cache.lookup("present", ctx.packet, 2, a)) |hit| {
+            if (try ctx.cache.lookup("present", ctx.packet, 0, a)) |hit| {
                 defer a.free(hit.packet);
                 return error.UnexpectedHit;
             }
@@ -180,7 +173,7 @@ pub fn operation(comptime task: Task, ctx: anytype, i: usize) !void {
         .packet_eviction => {
             const key = ctx.names[ctx.cursor.* % ctx.names.len];
             ctx.cursor.* +%= 1;
-            if (!try ctx.cache.store(key, ctx.answer, 1, 1)) return error.CacheStoreFailed;
+            if (!try ctx.cache.store(key, ctx.answer, 1, .{ .policy_epoch = wiz.cache.policy_epoch.current() })) return error.CacheStoreFailed;
         },
         .build_domain_index => {
             var manager = try wiz.resources.ResourceManager.init(std.testing.io, a, null);
@@ -200,7 +193,7 @@ pub fn operation(comptime task: Task, ctx: anytype, i: usize) !void {
             defer result.deinit(a);
             if (result.matched_rule_index != ctx.expected) return error.InvalidRuleMatch;
         },
-        .packet_replace => if (!try ctx.cache.store("present", ctx.answer, 1, 1)) return error.CacheStoreFailed,
+        .packet_replace => if (!try ctx.cache.store("present", ctx.answer, 1, .{ .policy_epoch = wiz.cache.policy_epoch.current() })) return error.CacheStoreFailed,
         .domain_hit, .domain_miss => {
             const hit = try ctx.manager.isDomainInResource("list", if (task == .domain_hit) ctx.names[i % ctx.names.len] else "absent.example");
             if (hit != (task == .domain_hit)) return error.InvalidDomainMatch;
@@ -300,7 +293,7 @@ fn unit(comptime task: Task) []const u8 {
         .build_domain_index, .build_rule_index => "index",
         .packet_hit, .packet_miss, .policy_miss, .rule_hit, .rule_miss, .domain_hit, .domain_miss, .indexed_first, .indexed_last, .indexed_miss, .cidr_ipv4, .cidr_ipv6, .cidr_miss => "lookup",
         .stats_json, .prometheus, .metrics_snapshot => "snapshot",
-        .packet_key, .packet_key_ecs, .packet_key_source, .response_key, .parse_question, .parse_ecs, .doh_get, .doh_post => "query",
+        .cache_key, .cache_key_ecs, .stream_key, .parse_question, .parse_ecs, .doh_get, .doh_post => "query",
         else => "op",
     };
 }
@@ -366,19 +359,17 @@ fn packets(report: *bench.Report, names: []const []const u8) !void {
     try measure(report, "wire", .validate_32_answers, .{ .packet = packet, .answer = large });
     try measure(report, "wire", .truncate_udp, large);
     try measure(report, "wire", .analyze_32_ttls, large);
-    const parse = wiz.platform.compat.dns_resolve.parseIpLiteral;
-    try measure(report, "query", .packet_key_source, .{ .source = try parse("192.0.2.1", 53), .packet = packet });
-    try measure(report, "query", .packet_key_ecs, .{ .source = try parse("192.0.2.1", 53), .packet = ecs });
-    try measure(report, "query", .packet_key, packet);
-    try measure(report, "query", .response_key, packet);
+    try measure(report, "query", .cache_key_ecs, ecs);
+    try measure(report, "query", .cache_key, packet);
+    try measure(report, "query", .stream_key, packet);
     var encoded: [512]u8 = undefined;
     const path = try a.print("/dns-query?dns={s}", .{std.base64.url_safe_no_pad.Encoder.encode(&encoded, packet)});
     defer a.free(path);
     inline for (.{ Task.doh_get, Task.doh_post }) |task|
         try measure(report, "ingress", task, .{ .packet = packet, .path = path });
-    const cache = try wiz.cache.PacketCache.init(a, @import("../support/cache_options.zig").make(128, 1024 * 1024));
+    const cache = try wiz.cache.packet_store.PacketStore.init(a, @import("../support/cache_options.zig").make(128, 1024 * 1024));
     defer cache.deinit();
-    if (!try cache.store("present", answer, 1, 1)) return error.CacheStoreFailed;
+    if (!try cache.store("present", answer, 1, .{ .policy_epoch = wiz.cache.policy_epoch.current() })) return error.CacheStoreFailed;
     inline for (.{ Task.packet_hit, Task.packet_miss, Task.policy_miss, Task.packet_replace }) |task|
         try measure(report, "cache", task, .{ .cache = cache, .packet = packet, .answer = answer });
 

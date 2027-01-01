@@ -41,10 +41,15 @@ test "query.refresh_worker: drain barrier covers request cleanup and context all
     inline for (.{ false, true }) |fail_context| {
         var dispatcher = query.Dispatcher{
             .upstream = .{ .server = undefined },
-            .refresh_queue = try query.RefreshQueue.init(std.testing.io, std.testing.allocator, 1, 1),
+            .refresh_queue = try query.RefreshQueue.init(std.testing.io, std.testing.allocator, .{ .waiting = 1, .active = 1, .payload_bytes = 4096 }),
             .allocator = undefined,
         };
         defer dispatcher.refresh_queue.deinit();
+        const store = try wizdns.cache.packet_store.PacketStore.init(std.testing.allocator, @import("../../support/cache_options.zig").make(1, 1024 * 1024));
+        defer store.deinit();
+        dispatcher.cache = store;
+        const answer = [_]u8{ 0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 1, 'x', 0, 0, 1, 0, 1, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4 };
+        try std.testing.expect(try store.store("cleanup", &answer, 1, .{ .policy_epoch = wizdns.cache.policy_epoch.current() }));
         var cleanup = CleanupAllocator{ .queue = &dispatcher.refresh_queue };
         var failing = std.testing.FailingAllocator.init(cleanup.allocator(), .{
             .fail_index = if (fail_context) 0 else std.math.maxInt(usize),
@@ -52,10 +57,16 @@ test "query.refresh_worker: drain barrier covers request cleanup and context all
         dispatcher.allocator = failing.allocator();
         dispatcher.refresh_queue.allocator = cleanup.allocator();
         defer dispatcher.refresh_queue.allocator = std.testing.allocator;
+        try dispatcher.refresh_queue.put(request("evicted"));
+        query.processRefreshQueue(&dispatcher);
+        try std.testing.expectEqual(1, dispatcher.refresh_queue.snapshotStats().superseded_total);
+        try std.testing.expectEqual(0, failing.alloc_index);
+        try std.testing.expectEqual(0, store.stats().misses);
+        cleanup.frees = 0;
         // Inline failure and allocation failure both hold the drain barrier through payload cleanup.
         try dispatcher.refresh_queue.put(request("cleanup"));
         query.processRefreshQueue(&dispatcher);
-        try std.testing.expect(cleanup.frees >= if (fail_context) @as(usize, 3) else 4);
+        try std.testing.expect(cleanup.frees >= if (fail_context) @as(usize, 1) else 2);
         try std.testing.expect(!cleanup.freed_after_drain);
         try std.testing.expectEqual(@as(usize, 0), dispatcher.refresh_queue.activeCount());
         try std.testing.expectEqual(@as(usize, 0), dispatcher.refresh_queue.active_ops.items.len);
@@ -67,22 +78,22 @@ fn request(key: []const u8) query.RefreshInput {
     return .{
         .cache_key = key,
         .query_packet = "query",
-        .target_upstream = .{ .server = undefined },
+        .policy_epoch = wizdns.cache.policy_epoch.current(),
+        .generation = 1,
         .listener_name = "udp-main",
         .source_addr = null,
         .transport_profile = .datagram,
         .refresh_timeout_ms = 100,
-        .write_mode = .automatic,
     };
 }
 
 test "query.refresh_queue: rejects zero capacity" {
-    try std.testing.expectError(error.InvalidQueueCapacity, query.RefreshQueue.init(std.testing.io, std.testing.allocator, 0, 1));
+    try std.testing.expectError(error.InvalidQueueCapacity, query.RefreshQueue.init(std.testing.io, std.testing.allocator, .{ .waiting = 0, .active = 1, .payload_bytes = 4096 }));
 }
 
 test "query.refresh_queue: coalesces a key until completion" {
     const allocator = std.testing.allocator;
-    var queue = try query.RefreshQueue.init(std.testing.io, allocator, 2, 1);
+    var queue = try query.RefreshQueue.init(std.testing.io, allocator, .{ .waiting = 2, .active = 1, .payload_bytes = 4096 });
     defer queue.deinit();
 
     try queue.put(request("same-key"));
@@ -106,7 +117,7 @@ test "query.refresh_queue: coalesces a key until completion" {
 
 test "query.refresh_queue: rejects beyond configured capacity" {
     const allocator = std.testing.allocator;
-    var queue = try query.RefreshQueue.init(std.testing.io, allocator, 1, 1);
+    var queue = try query.RefreshQueue.init(std.testing.io, allocator, .{ .waiting = 1, .active = 1, .payload_bytes = 4096 });
     defer queue.deinit();
 
     try queue.put(request("first"));
@@ -122,10 +133,10 @@ test "query.refresh_queue: rejects beyond configured capacity" {
 }
 
 test "query.refresh_queue: reports an invalid wakeup fd" {
-    var queue = try query.RefreshQueue.init(std.testing.io, std.testing.allocator, 1, 1);
-    compat_socket.close(queue.wakeup.recv_sock);
+    var queue = try query.RefreshQueue.init(std.testing.io, std.testing.allocator, .{ .waiting = 1, .active = 1, .payload_bytes = 4096 });
+    compat_socket.close(queue.wakeup.?.recv_sock);
     defer {
-        queue.wakeup.recv_sock = compat_poll.INVALID_FD;
+        queue.wakeup.?.recv_sock = compat_poll.INVALID_FD;
         queue.deinit();
     }
 
@@ -134,7 +145,7 @@ test "query.refresh_queue: reports an invalid wakeup fd" {
 
 test "query.refresh_queue: tracks active and queued keys beyond queue capacity" {
     const allocator = std.testing.allocator;
-    var queue = try query.RefreshQueue.init(std.testing.io, allocator, 1, 1);
+    var queue = try query.RefreshQueue.init(std.testing.io, allocator, .{ .waiting = 1, .active = 1, .payload_bytes = 4096 });
     defer queue.deinit();
 
     try queue.put(request("active"));
@@ -155,7 +166,7 @@ test "query.refresh_queue: cancellation before install is delivered once" {
         }
     };
 
-    var queue = try query.RefreshQueue.init(std.testing.io, std.testing.allocator, 1, 1);
+    var queue = try query.RefreshQueue.init(std.testing.io, std.testing.allocator, .{ .waiting = 1, .active = 1, .payload_bytes = 4096 });
     defer queue.deinit();
 
     const token = queue.registerActiveOperation();
@@ -185,7 +196,7 @@ test "query.refresh_queue: cancellation reaches each replacement operation" {
         }
     };
 
-    var queue = try query.RefreshQueue.init(std.testing.io, std.testing.allocator, 1, 1);
+    var queue = try query.RefreshQueue.init(std.testing.io, std.testing.allocator, .{ .waiting = 1, .active = 1, .payload_bytes = 4096 });
     defer queue.deinit();
 
     const token = queue.registerActiveOperation();
@@ -217,7 +228,7 @@ test "query.refresh_queue: cancellation reaches each replacement operation" {
 
 test "refresh rejection allocates nothing and allocation failure leaves no pending key" {
     const allocator = std.testing.allocator;
-    var queue = try query.RefreshQueue.init(std.testing.io, allocator, 1, 1);
+    var queue = try query.RefreshQueue.init(std.testing.io, allocator, .{ .waiting = 1, .active = 1, .payload_bytes = 4096 });
     defer queue.deinit();
     try queue.put(request("active"));
     var active = queue.get().?;
@@ -240,7 +251,7 @@ test "refresh rejection allocates nothing and allocation failure leaves no pendi
 test "query.refresh_queue: prepared indices cover queued work and terminal callbacks without growing" {
     const limit = 17;
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var queue = try query.RefreshQueue.init(std.testing.io, failing.allocator(), 1, limit);
+    var queue = try query.RefreshQueue.init(std.testing.io, failing.allocator(), .{ .waiting = 1, .active = limit, .payload_bytes = 4096 });
     defer queue.deinit();
     const baseline = failing.allocated_bytes - failing.freed_bytes;
     var active: [limit]?query.RefreshRequest = @splat(null);
@@ -256,7 +267,7 @@ test "query.refresh_queue: prepared indices cover queued work and terminal callb
         const key = try std.mem.print(&key_buf, "active-{d}", .{i});
         const before = failing.alloc_index;
         try queue.put(request(key));
-        try std.testing.expectEqual(before + 3, failing.alloc_index);
+        try std.testing.expectEqual(before + 1, failing.alloc_index);
         entry.* = queue.get().?;
         const registered = failing.alloc_index;
         token.* = queue.registerActiveOperation();
@@ -264,7 +275,7 @@ test "query.refresh_queue: prepared indices cover queued work and terminal callb
     }
     const before = failing.alloc_index;
     try queue.put(request("queued"));
-    try std.testing.expectEqual(before + 3, failing.alloc_index);
+    try std.testing.expectEqual(before + 1, failing.alloc_index);
     try std.testing.expectEqual(limit + 1, queue.pending_keys.count());
     try std.testing.expect(!queue.hasRunnable());
     try std.testing.expect(queue.get() == null);
@@ -298,16 +309,47 @@ test "query.refresh_queue: prepared indices cover queued work and terminal callb
 }
 
 fn prepareQueue(allocator: std.mem.Allocator) !void {
-    var queue = try query.RefreshQueue.init(std.testing.io, allocator, 3, 2);
+    var queue = try query.RefreshQueue.init(std.testing.io, allocator, .{ .waiting = 3, .active = 2, .payload_bytes = 4096 });
     defer queue.deinit();
 }
 
 test "query.refresh_queue: preparation rolls back all allocations and disabled refresh stays idle" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, prepareQueue, .{});
-    var queue = try query.RefreshQueue.init(std.testing.io, std.testing.allocator, 1, 0);
+    var queue = try query.RefreshQueue.init(std.testing.io, std.testing.allocator, .{});
     defer queue.deinit();
-    try queue.put(request("disabled"));
+    try std.testing.expectError(error.QueueFull, queue.put(request("disabled")));
+    try std.testing.expect(queue.wakeup == null);
     try std.testing.expect(!queue.hasRunnable());
     try std.testing.expect(queue.get() == null);
     try std.testing.expectEqual(0, queue.activeCount());
+}
+
+test "refresh deduplication includes policy version and accounts active payload" {
+    var queue = try query.RefreshQueue.init(std.testing.io, std.testing.allocator, .{ .waiting = 2, .active = 1, .payload_bytes = 4096 });
+    defer queue.deinit();
+    var input = request("same");
+    try queue.put(input);
+    var first = queue.get().?;
+    defer queue.complete(&first);
+    input.policy_epoch += 1;
+    try queue.put(input);
+    const bytes = input.cache_key.len + input.query_packet.len + input.listener_name.?.len;
+    const stats = queue.snapshotStats();
+    try std.testing.expectEqual(2 * bytes, stats.payload_bytes);
+    try std.testing.expectEqual(stats.payload_bytes, stats.peak_payload_bytes);
+}
+
+test "refresh payload budget includes active copies and releases on completion" {
+    var queue = try query.RefreshQueue.init(std.testing.io, std.testing.allocator, .{ .waiting = 2, .active = 1, .payload_bytes = 16 });
+    defer queue.deinit();
+    try queue.put(request("123"));
+    var active = queue.get().?;
+    try std.testing.expectError(error.QueueFull, queue.put(request("4")));
+    const stats = queue.snapshotStats();
+    try std.testing.expectEqual(16, stats.payload_bytes);
+    try std.testing.expectEqual(1, stats.payload_rejected_total);
+    try std.testing.expectEqual(1, stats.rejected_total);
+    queue.complete(&active);
+    try std.testing.expectEqual(0, queue.snapshotStats().payload_bytes);
+    try queue.put(request("4"));
 }

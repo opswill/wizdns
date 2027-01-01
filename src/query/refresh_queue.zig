@@ -1,46 +1,61 @@
 // Bounded background refresh queue.
 
 const std = @import("std");
-const compat_atomic = @import("../platform/mod.zig").compat.atomic;
 const platform = @import("../platform/mod.zig");
 const compat_poll = platform.compat.poll;
 const compat_signal = platform.compat.signal;
 const compat_wakeup = platform.compat.wakeup;
 const upstream_async = @import("../upstream/async_operation.zig");
-const Upstream = @import("../upstream/mod.zig").Upstream;
 const cache_key_mod = @import("cache_key.zig");
-const response_commit = @import("response_commit.zig");
 const logger = @import("../observability/logger.zig");
 
 const SCOPE = "query.refresh_queue";
 
+const Key = struct { bytes: []const u8, epoch: u64 };
+
+const KeyContext = struct {
+    pub fn hash(_: KeyContext, key: Key) u64 {
+        return std.hash.Wyhash.hash(key.epoch, key.bytes);
+    }
+
+    pub fn eql(_: KeyContext, a: Key, b: Key) bool {
+        return a.epoch == b.epoch and std.mem.eql(u8, a.bytes, b.bytes);
+    }
+};
+
+const Pending = std.HashMap(Key, void, KeyContext, std.hash_map.default_max_load_percentage);
+pub const Outcome = enum { stored, superseded, uncacheable, timeout, canceled, failed };
+
 pub const RefreshRequest = struct {
+    outcome: Outcome = .superseded,
     cache_key: []u8,
     query_packet: []u8,
-    target_upstream: Upstream,
+    policy_epoch: u64,
+    generation: u64,
     listener_name: []u8,
     source_addr: ?platform.compat.dns_resolve.Address,
     transport_profile: cache_key_mod.TransportProfile,
     refresh_timeout_ms: u32,
-    write_mode: response_commit.WriteMode,
     allocator: std.mem.Allocator,
 
-    pub fn deinit(self: *RefreshRequest) void {
-        self.allocator.free(self.cache_key);
-        self.allocator.free(self.query_packet);
-        self.allocator.free(self.listener_name);
+    fn payloadBytes(self: *const RefreshRequest) usize {
+        return self.cache_key.len + self.query_packet.len + self.listener_name.len;
+    }
+
+    fn deinit(self: *RefreshRequest) void {
+        self.allocator.free(self.cache_key.ptr[0..self.payloadBytes()]);
     }
 };
 
 pub const RefreshInput = struct {
     cache_key: []const u8,
     query_packet: []const u8,
-    target_upstream: Upstream,
+    policy_epoch: u64,
+    generation: u64,
     listener_name: ?[]const u8,
     source_addr: ?platform.compat.dns_resolve.Address,
     transport_profile: cache_key_mod.TransportProfile,
     refresh_timeout_ms: u32,
-    write_mode: response_commit.WriteMode,
 };
 
 pub const RefreshQueue = struct {
@@ -54,14 +69,12 @@ pub const RefreshQueue = struct {
     idle: std.Io.Condition,
     io: std.Io,
     allocator: std.mem.Allocator,
-    wakeup: compat_wakeup.WakeupSocket,
-    pending_keys: std.StringHashMap(void),
+    wakeup: ?compat_wakeup.WakeupSocket,
+    pending_keys: Pending,
     active_ops: std.ArrayList(ActiveOperationSlot),
     next_active_op_id: u64,
-    enqueued_total: compat_atomic.Value(u64),
-    processed_total: compat_atomic.Value(u64),
-    rejected_total: compat_atomic.Value(u64),
-    coalesced_total: compat_atomic.Value(u64),
+    stats: Stats = .{},
+    stopping: bool = false,
 
     pub const WaitResult = enum {
         queue_ready,
@@ -70,14 +83,7 @@ pub const RefreshQueue = struct {
         poll_failed,
     };
 
-    pub const Stats = struct {
-        depth: usize,
-        active: usize,
-        queue_total: u64,
-        processed_total: u64,
-        rejected_total: u64,
-        coalesced_total: u64,
-    };
+    pub const Stats = @import("../observability/metrics_snapshots.zig").RefreshSnapshot;
 
     pub const ActiveOperationToken = struct {
         id: u64,
@@ -90,18 +96,21 @@ pub const RefreshQueue = struct {
         cancel_sent: bool = false,
     };
 
-    pub fn init(io: std.Io, allocator: std.mem.Allocator, capacity: usize, active_limit: usize) !RefreshQueue {
-        if (capacity == 0) return error.InvalidQueueCapacity;
+    pub fn init(io: std.Io, allocator: std.mem.Allocator, budget: @import("../runtime/limits.zig").RefreshBudget) !RefreshQueue {
+        const capacity = budget.waiting;
+        const active_limit = budget.active;
+        if ((active_limit == 0) != (capacity == 0) or (active_limit == 0) != (budget.payload_bytes == 0)) return error.InvalidQueueCapacity;
         const key_capacity = std.math.add(usize, capacity, active_limit) catch return error.InvalidQueueCapacity;
         const key_count = std.math.cast(u32, key_capacity) orelse return error.InvalidQueueCapacity;
         const buf = try allocator.alloc(RefreshRequest, capacity);
         errdefer allocator.free(buf);
-        var pending_keys = std.StringHashMap(void).init(allocator);
+        var pending_keys = Pending.init(allocator);
         errdefer pending_keys.deinit();
-        try pending_keys.ensureTotalCapacity(key_count);
+        if (key_count != 0) try pending_keys.ensureTotalCapacity(key_count);
         var active_ops = try std.ArrayList(ActiveOperationSlot).initCapacity(allocator, active_limit);
         errdefer active_ops.deinit(allocator);
         return .{
+            .stats = .{ .payload_limit_bytes = budget.payload_bytes },
             .buffer = buf,
             .read_idx = 0,
             .write_idx = 0,
@@ -112,65 +121,53 @@ pub const RefreshQueue = struct {
             .idle = .init,
             .io = io,
             .allocator = allocator,
-            .wakeup = try compat_wakeup.WakeupSocket.init(),
+            .wakeup = if (active_limit != 0) try compat_wakeup.WakeupSocket.init() else null,
             .pending_keys = pending_keys,
             .active_ops = active_ops,
             .next_active_op_id = 1,
-            .enqueued_total = compat_atomic.Value(u64).init(0),
-            .processed_total = compat_atomic.Value(u64).init(0),
-            .rejected_total = compat_atomic.Value(u64).init(0),
-            .coalesced_total = compat_atomic.Value(u64).init(0),
         };
     }
 
     pub fn put(self: *RefreshQueue, input: RefreshInput) !void {
         self.mutex.lockUncancelable(self.io);
-        if (self.pending_keys.contains(input.cache_key)) {
-            self.mutex.unlock(self.io);
-            _ = self.coalesced_total.fetchAdd(1, .monotonic);
+        defer self.mutex.unlock(self.io);
+        if (self.pending_keys.contains(.{ .bytes = input.cache_key, .epoch = input.policy_epoch })) {
+            self.stats.coalesced_total += 1;
             return error.DuplicateRefresh;
         }
-        if (self.length >= self.buffer.len) {
-            self.mutex.unlock(self.io);
-            _ = self.rejected_total.fetchAdd(1, .monotonic);
+        errdefer self.stats.rejected_total += 1;
+        if (self.stopping or self.length >= self.buffer.len) return error.QueueFull;
+
+        const listener = input.listener_name orelse "";
+        const size = input.cache_key.len + input.query_packet.len + listener.len;
+        if (size > self.stats.payload_limit_bytes - self.stats.payload_bytes) {
+            self.stats.payload_rejected_total += 1;
             return error.QueueFull;
         }
-
-        const request = blk: {
-            errdefer self.mutex.unlock(self.io);
-            const key = try self.allocator.dupe(u8, input.cache_key);
-            errdefer self.allocator.free(key);
-            const packet = try self.allocator.dupe(u8, input.query_packet);
-            errdefer self.allocator.free(packet);
-            const listener = try self.allocator.dupe(u8, input.listener_name orelse "");
-            break :blk RefreshRequest{
-                .cache_key = key,
-                .query_packet = packet,
-                .target_upstream = input.target_upstream,
-                .listener_name = listener,
-                .source_addr = input.source_addr,
-                .transport_profile = input.transport_profile,
-                .refresh_timeout_ms = input.refresh_timeout_ms,
-                .write_mode = input.write_mode,
-                .allocator = self.allocator,
-            };
+        const data = try std.mem.concat(self.allocator, u8, &.{ input.cache_key, input.query_packet, listener });
+        const key = data[0..input.cache_key.len];
+        self.pending_keys.putAssumeCapacity(.{ .bytes = key, .epoch = input.policy_epoch }, {});
+        self.buffer[self.write_idx] = .{
+            .cache_key = key,
+            .query_packet = data[key.len..][0..input.query_packet.len],
+            .listener_name = data[key.len + input.query_packet.len ..],
+            .source_addr = input.source_addr,
+            .transport_profile = input.transport_profile,
+            .refresh_timeout_ms = input.refresh_timeout_ms,
+            .policy_epoch = input.policy_epoch,
+            .generation = input.generation,
+            .allocator = self.allocator,
         };
-        const should_wake = self.length == 0;
-        self.pending_keys.putAssumeCapacity(request.cache_key, {});
-        self.buffer[self.write_idx] = request;
         self.write_idx = (self.write_idx + 1) % self.buffer.len;
         self.length += 1;
-        self.mutex.unlock(self.io);
-        _ = self.enqueued_total.fetchAdd(1, .monotonic);
-
-        // Wake only on the empty-to-nonempty transition.
-        if (should_wake) {
-            self.wakeup.trigger();
-        }
+        self.stats.queue_total += 1;
+        self.stats.payload_bytes += data.len;
+        self.stats.peak_payload_bytes = @max(self.stats.peak_payload_bytes, self.stats.payload_bytes);
+        if (self.length == 1) self.wakeup.?.trigger();
     }
 
     fn hasRunnableLocked(self: *const RefreshQueue) bool {
-        return self.length != 0 and self.active < self.active_limit and self.active_ops.items.len < self.active_limit;
+        return !self.stopping and self.length != 0 and self.active < self.active_limit and self.active_ops.items.len < self.active_limit;
     }
 
     pub fn hasRunnable(self: *RefreshQueue) bool {
@@ -188,23 +185,28 @@ pub const RefreshQueue = struct {
         self.read_idx = (self.read_idx + 1) % self.buffer.len;
         self.length -= 1;
         self.active += 1;
-        _ = self.processed_total.fetchAdd(1, .monotonic);
+        self.stats.processed_total += 1;
         return request;
     }
 
     fn notifyProgressLocked(self: *RefreshQueue) void {
         // Shutdown may destroy the wakeup after the drain barrier is released.
-        if (self.hasRunnableLocked()) self.wakeup.trigger();
+        if (self.hasRunnableLocked()) self.wakeup.?.trigger();
         if (self.active == 0 and self.active_ops.items.len == 0) self.idle.signal(self.io);
     }
 
     /// Consumes the request before releasing its active slot or waking shutdown.
     pub fn complete(self: *RefreshQueue, request: *RefreshRequest) void {
         self.mutex.lockUncancelable(self.io);
-        _ = self.pending_keys.remove(request.cache_key);
+        _ = self.pending_keys.remove(.{ .bytes = request.cache_key, .epoch = request.policy_epoch });
+        const bytes = request.payloadBytes();
         self.mutex.unlock(self.io);
         request.deinit();
         self.mutex.lockUncancelable(self.io);
+        self.stats.payload_bytes -= bytes;
+        switch (request.outcome) {
+            inline else => |outcome| @field(self.stats, @tagName(outcome) ++ "_total") += 1,
+        }
         self.active -= 1;
         self.notifyProgressLocked();
         self.mutex.unlock(self.io);
@@ -217,7 +219,7 @@ pub const RefreshQueue = struct {
         self.next_active_op_id +%= 1;
         if (self.next_active_op_id == 0) self.next_active_op_id = 1;
         std.debug.assert(self.active_ops.items.len < self.active_limit);
-        self.active_ops.appendAssumeCapacity(.{ .id = token.id });
+        self.active_ops.appendAssumeCapacity(.{ .id = token.id, .cancel_requested = self.stopping });
         return token;
     }
 
@@ -289,23 +291,20 @@ pub const RefreshQueue = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        return .{
-            .depth = self.length,
-            .active = self.active,
-            .queue_total = self.enqueued_total.load(.monotonic),
-            .processed_total = self.processed_total.load(.monotonic),
-            .rejected_total = self.rejected_total.load(.monotonic),
-            .coalesced_total = self.coalesced_total.load(.monotonic),
-        };
+        var snapshot = self.stats;
+        snapshot.queue_depth = self.length;
+        snapshot.active = self.active;
+        return snapshot;
     }
 
     pub fn wait(self: *RefreshQueue, timeout_ms: i32) WaitResult {
         const stop_fd = compat_signal.stopWakeupFd();
         var fds = [_]compat_poll.pollfd{
-            .{ .fd = self.wakeup.recv_sock, .events = @intCast(compat_poll.POLL.IN), .revents = 0 },
+            .{ .fd = if (self.wakeup) |wake| wake.recv_sock else compat_poll.INVALID_FD, .events = @intCast(compat_poll.POLL.IN), .revents = 0 },
             .{ .fd = stop_fd orelse compat_poll.INVALID_FD, .events = @intCast(compat_poll.POLL.IN), .revents = 0 },
         };
-        const active_fds = if (stop_fd != null) fds[0..2] else fds[0..1];
+        if (self.wakeup == null and stop_fd == null) return .poll_failed;
+        const active_fds = if (self.wakeup == null) fds[1..2] else if (stop_fd != null) fds[0..2] else fds[0..1];
 
         const ready = compat_poll.poll(active_fds, timeout_ms) catch |err| {
             if (err == error.Interrupted) return .timeout;
@@ -325,7 +324,7 @@ pub const RefreshQueue = struct {
         }
 
         if ((fds[0].revents & input_mask) != 0) {
-            self.wakeup.drain() catch |err| {
+            self.wakeup.?.drain() catch |err| {
                 logger.warn(SCOPE, "刷新队列 wakeup 消费失败: error={s}", .{@errorName(err)});
                 return .poll_failed;
             };
@@ -336,6 +335,9 @@ pub const RefreshQueue = struct {
     }
 
     pub fn deinit(self: *RefreshQueue) void {
+        self.mutex.lockUncancelable(self.io);
+        self.stopping = true;
+        self.mutex.unlock(self.io);
         self.cancelActiveOperations();
 
         self.mutex.lockUncancelable(self.io);
@@ -354,6 +356,6 @@ pub const RefreshQueue = struct {
         self.active_ops.deinit(self.allocator);
         self.allocator.free(self.buffer);
         self.length = 0;
-        self.wakeup.deinit();
+        if (self.wakeup) |*wake| wake.deinit();
     }
 };

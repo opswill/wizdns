@@ -1,26 +1,12 @@
-// Formats Packet Cache and Response Cache JSON metrics.
+// Formats DNS cache metrics.
 
 const metrics = @import("metrics.zig");
 const json_writer = @import("metrics_json_writer.zig");
 
 pub fn writeCacheJson(snapshot: metrics.MetricsSnapshot, writer: anytype) !void {
-    try writer.writeAll(",\"cache\":{");
-    var wrote = false;
-    if (snapshot.cache_packet) |cache| {
-        try writeOne(writer, "packet", cache);
-        wrote = true;
-    }
-    if (snapshot.cache_response) |cache| {
-        if (wrote) try writer.writeAll(",");
-        try writeOne(writer, "response", cache);
-    }
-    try writer.writeAll("}");
-}
-
-fn writeOne(writer: anytype, name: []const u8, cache: anytype) !void {
+    const cache = snapshot.cache orelse return;
     var hit_rate_buf: [16]u8 = undefined;
-    try writer.print("\"{s}\":{{\"hits\":{d},\"misses\":{d},\"policy_invalid_misses\":{d},\"expired_misses\":{d},\"stale_hits\":{d},\"prefetch_hits\":{d},\"uncacheable\":{d},\"evictions\":{d},\"entries\":{d},\"bytes\":{d},\"memory_mb\":{d:.3},\"hit_rate\":", .{
-        name,
+    try writer.print(",\"cache\":{{\"hits\":{d},\"misses\":{d},\"policy_invalid_misses\":{d},\"expired_misses\":{d},\"stale_hits\":{d},\"prefetch_hits\":{d},\"uncacheable\":{d},\"evictions\":{d},\"entries\":{d},\"bytes\":{d},\"bypasses\":{d},\"allocation_failures\":{d},\"memory_mb\":{d:.3},\"hit_rate\":", .{
         cache.hits,
         cache.misses,
         cache.policy_invalid_misses,
@@ -31,6 +17,8 @@ fn writeOne(writer: anytype, name: []const u8, cache: anytype) !void {
         cache.evictions,
         cache.entries,
         cache.total_bytes,
+        cache.bypasses,
+        cache.allocation_failures,
         json_writer.bytesToMiB(cache.total_bytes),
     });
     try json_writer.writeJsonString(writer, try json_writer.formatPercentCompact(&hit_rate_buf, cache.hitRate()));

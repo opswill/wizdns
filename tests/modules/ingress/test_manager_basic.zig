@@ -37,7 +37,7 @@ fn makeDummyDispatcher(allocator: std.mem.Allocator) !query_mod.Dispatcher {
 
     return .{
         .upstream = .{ .server = server },
-        .refresh_queue = try query_mod.RefreshQueue.init(std.testing.io, allocator, 8, 1),
+        .refresh_queue = try query_mod.RefreshQueue.init(std.testing.io, allocator, .{}),
         .allocator = allocator,
     };
 }

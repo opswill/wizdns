@@ -2,6 +2,10 @@
 
 const std = @import("std");
 
+// RFC 2181 section 8 reserves the high bit of an ordinary RR TTL.
+pub const Ttl = u31;
+pub const MAX_TTL = std.math.maxInt(Ttl);
+
 pub const Ipv4Address = [4]u8;
 pub const Ipv6Address = [16]u8;
 

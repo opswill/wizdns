@@ -8,14 +8,14 @@ DIMENSIONS = ("suite", "module", "workload", "unit", "profile", "protocol", "ups
               "clients", "listener_q", "server_u", "inflight_per_client", "backends_before", "backends_after")
 METRICS = ("ns_per_op", "ops_per_second", "success_qps", "cpu_us_per_query", "driver_cpu_us_per_query",
            "rss_mib", "peak_rss_mib", "p50_ns", "p95_ns", "p99_ns", "p999_ns", "max_ns", "rejection_p99_ns", "rejection_p999_ns",
-           "active_lanes", "connection_reuses", "forwarded", "secondary_queries", "cache_hits", "packet_hits", "response_hits",
+           "active_lanes", "connection_reuses", "forwarded", "secondary_queries", "cache_hits",
            "request_rules", "response_rules", "median_rejections", "connection_probe_ns")
 COUNTS = ("submitted", "completed", "unfinished", "servfail", "http_errors", "admission_rejections",
           "ingress_drops", "result_drops", "result_rejections", "budget_rejections", "connection_rejections", "stream_rejections", "native_rejections",
           "id_range_rejections", "failed_forwarded", "recovery_pass", "recovery_fail", "drain_fail")
 GAUGES = ("listener_inflight", "upstream_inflight", "streams_at_completion", "streams_after_ack", "streams_after_close",
           "native_bytes_at_completion", "native_bytes_after_close")
-SCHEMA = 2
+SCHEMA = 3
 
 
 def runtime(stats):
@@ -92,11 +92,8 @@ def measurements(row, tick):
                   active_lanes=sum(s["transport_connection_budget_target"] for s in new.values()),
                   connection_reuses=sum(s["connection_reuse_total"] - old[k]["connection_reuse_total"]
                                         for k, s in new.items()))
-    for layer in ("packet", "response"):
-        if layer in after.get("cache", {}):
-            hits = after["cache"][layer]["hits"] - before["cache"][layer]["hits"]
-            values[layer + "_hits"] = hits
-            values["cache_hits"] = values.get("cache_hits", 0) + hits
+    if "cache" in after:
+        values["cache_hits"] = after["cache"]["hits"] - before["cache"]["hits"]
     return values
 
 
@@ -194,6 +191,6 @@ def comparable(old, new):
             if left.get(field) != right.get(field):
                 raise ValueError(f"{left['workload']} changed {field}")
         for a, b in zip(left["samples"], right["samples"]):
-            for field in ("packet_hits", "response_hits", "request_rules", "response_rules", "forwarded", "secondary_queries"):
+            for field in ("cache_hits", "request_rules", "response_rules", "forwarded", "secondary_queries"):
                 if a.get(field) != b.get(field):
                     raise ValueError(f"{left['workload']} sample {a['sample']} changed {field}")

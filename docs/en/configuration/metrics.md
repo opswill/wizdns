@@ -81,7 +81,7 @@ The metrics port currently covers:
 - Upstream Group: requests and member selections
 - Rule / Action: rule hits, request/response phase statistics, forward/reject/drop/reply/modify/continue
 - Logger: queue capacity, occupancy, dropped logs, slow sinks and file write errors
-- Cache / Resource / Refresh: Packet Cache, Response Cache, resource updates and refresh queues
+- Cache / Resource / Refresh: DNS cache, resource updates and refresh queues
 - Top Domains: Available only in `/stats`, avoiding high-cardinality domain labels in Prometheus. Query counts are sampling estimates for ranking and trend investigation, not exact billing data
 
 `wizdns_process_threads` and `/stats` `server.threads` report the current process thread count obtained from the OS on Linux, macOS and Windows. They are not derived from listener worker settings. A failed thread query leaves the exported value at zero; it does not mean the process has no threads.
@@ -158,6 +158,12 @@ These metrics relate as follows:
 - Corresponding `*_exhausted_total`, `rejected_*` and log output error counters help locate backpressure and output failures.
 
 ---
+
+#### Cache and refresh metrics
+
+When enabled, `/stats` exposes one `cache` object. Prometheus uses the `wizdns_cache_` prefix and the `_total` suffix for counters. Actual lookups increment `hits` or `misses`. Skipped paths increment `bypasses`. JSON reports `hit_rate` as a percentage string and Prometheus as a 0–1 ratio. Hits deliver the final answer, though an earlier step may already have queried an upstream before `continue`. Storage refusals count towards `uncacheable` and cache allocation errors towards `allocation_failures`.
+
+With serve-stale or prefetch, `refresh` (Prometheus prefix `wizdns_refresh_`) tracks queue depth, active work, `payload_bytes` and `peak_payload_bytes`. Dequeued work increments `processed_total`. Outcomes are `stored_total`, `superseded_total` (route, epoch or generation change or policy termination), `uncacheable_total`, `timeout_total`, `canceled_total` and `failed_total`. `payload_limit_bytes` caps payload memory. `payload_rejected_total` counts refusals due to that limit and is included in `rejected_total`.
 
 #### 6. Prometheus versus /stats
 

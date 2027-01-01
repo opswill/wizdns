@@ -457,3 +457,8 @@ test "zone: a dangling escape cannot absorb the origin separator" {
     try std.testing.expectEqualStrings(records[0].rdata.CNAME, records[1].name);
     try std.testing.expect(try zone_file.match(&zone, "end\\..test."));
 }
+
+test "zone defaults and individual records reject high-bit TTLs" {
+    try std.testing.expectError(error.InvalidDirective, zone_file.parse(std.testing.allocator, "$TTL 2147483648\n"));
+    try std.testing.expectError(error.InvalidRecord, zone_file.parse(std.testing.allocator, "example. 2147483648 IN A 192.0.2.1\n"));
+}

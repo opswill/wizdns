@@ -6,6 +6,8 @@ const cache_packet = @import("../wire/dns/cache_packet.zig");
 const shard_limits = @import("shard_limits.zig");
 const platform = @import("../platform/mod.zig");
 
+const ResponseLayout = @import("../wire/dns/response_validation.zig").Layout;
+const epoch = @import("policy_epoch.zig");
 const MAX_SHARDS: usize = 16;
 
 pub const Options = struct {
@@ -17,11 +19,12 @@ pub const Options = struct {
     negative_max_ttl: u32,
     stale_ttl: ?u32,
     stale_reply_ttl: u32,
-    prefetch_threshold: ?f32,
+    prefetch_threshold: ?f64,
     refresh_timeout_ms: u32,
 };
 
 pub const LookupResult = struct {
+    generation: u64,
     packet: []u8,
     is_stale: bool,
     needs_prefetch: bool,
@@ -29,16 +32,18 @@ pub const LookupResult = struct {
 };
 
 pub const Stats = struct {
-    hits: u64,
-    misses: u64,
-    policy_invalid_misses: u64,
-    expired_misses: u64,
-    stale_hits: u64,
-    prefetch_hits: u64,
-    uncacheable: u64,
-    evictions: u64,
-    entries: usize,
-    total_bytes: usize,
+    bypasses: u64 = 0,
+    allocation_failures: u64 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    policy_invalid_misses: u64 = 0,
+    expired_misses: u64 = 0,
+    stale_hits: u64 = 0,
+    prefetch_hits: u64 = 0,
+    uncacheable: u64 = 0,
+    evictions: u64 = 0,
+    entries: usize = 0,
+    total_bytes: usize = 0,
 
     pub fn hitRate(self: Stats) f64 {
         const total = self.hits + self.misses;
@@ -48,13 +53,13 @@ pub const Stats = struct {
 };
 
 const AtomicStats = struct {
+    allocation_failures: compat_atomic.Value(u64) = .init(0),
     hits: compat_atomic.Value(u64) = .init(0),
     misses: compat_atomic.Value(u64) = .init(0),
     policy_invalid_misses: compat_atomic.Value(u64) = .init(0),
     expired_misses: compat_atomic.Value(u64) = .init(0),
     stale_hits: compat_atomic.Value(u64) = .init(0),
     prefetch_hits: compat_atomic.Value(u64) = .init(0),
-    uncacheable: compat_atomic.Value(u64) = .init(0),
     evictions: compat_atomic.Value(u64) = .init(0),
     entries: compat_atomic.Value(u64) = .init(0),
     total_bytes: compat_atomic.Value(u64) = .init(0),
@@ -76,6 +81,7 @@ const Entry = struct {
     expires_at_ns: u64,
     original_lifetime: u32,
     policy_epoch: u64,
+    generation: u64 = 0,
 
     const Layout = struct {
         key_offset: usize,
@@ -129,7 +135,7 @@ const Entry = struct {
             .packet_offset = allocation_layout.packet_offset,
             .packet_len = packet.len,
             .ttl_offset = allocation_layout.ttl_offset,
-            .ttl_len = analysis.ttl_count,
+            .ttl_len = analysis.ttl_offsets.len,
             .question_patch = analysis.question_patch,
             .stored_at_ns = now,
             .expires_at_ns = now +| @as(u64, lifetime) * std.time.ns_per_s,
@@ -140,16 +146,7 @@ const Entry = struct {
         @memcpy(entry.packetMut(), packet);
         // Negative replies must not advertise a TTL beyond their cache lifetime.
         const effective_max_ttl = if (analysis.classification == .positive) options.max_ttl else lifetime;
-        if (analysis.inline_ttls_complete) {
-            cache_packet.clampTtlFields(
-                analysis.inline_ttls[0..analysis.ttl_count],
-                effective_min_ttl,
-                effective_max_ttl,
-                entry.ttlFieldsMut(),
-            );
-        } else {
-            try cache_packet.fillTtlFields(packet, effective_min_ttl, effective_max_ttl, entry.ttlFieldsMut());
-        }
+        analysis.fillTtls(packet, effective_min_ttl, effective_max_ttl, entry.ttlFieldsMut());
         return entry;
     }
 
@@ -216,7 +213,9 @@ const ShardMap = std.HashMapUnmanaged([]const u8, *Entry, SeededStringContext, s
 const Shard = struct {
     lock: std.Io.RwLock = .init,
     map: ShardMap = .empty,
+    counters: AtomicStats = .{},
     clock_hand: ?*Entry = null,
+    generation: u64 = 0,
     allocator: std.mem.Allocator,
     max_entries: usize,
     max_bytes: usize,
@@ -264,13 +263,12 @@ const Shard = struct {
         entry.clock_next = null;
     }
 
-    fn remove(self: *Shard, entry: *Entry, adapter: anytype) usize {
+    fn remove(self: *Shard, entry: *Entry, adapter: anytype) void {
         const owned_len = entry.allocation.len;
         _ = self.map.removeAdapted(entry.keyBytes(), adapter);
         self.unlink(entry);
         self.bytes -= owned_len;
         entry.destroy(self.allocator);
-        return owned_len;
     }
 
     fn isDead(entry: *const Entry, policy_epoch: u64, now: u64, stale_ttl_ns: u64) bool {
@@ -279,9 +277,12 @@ const Shard = struct {
         return stale_ttl_ns == 0 or now >= entry.expires_at_ns +| stale_ttl_ns;
     }
 
-    fn evictOne(self: *Shard, map_ctx: SeededStringContext, policy_epoch: u64, now: u64, stale_ttl_ns: u64) ?usize {
-        var hand = self.clock_hand orelse return null;
-        while (!isDead(hand, policy_epoch, now, stale_ttl_ns) and hand.referenced.swap(0, .acq_rel) != 0) {
+    fn evictOne(self: *Shard, map_ctx: SeededStringContext, policy_epoch: u64, now: u64, stale_ttl_ns: u64) void {
+        var hand = self.clock_hand.?;
+        // Bound second chances per victim even if a whole hot shard was referenced.
+        var remaining: usize = 32;
+        while (remaining != 0 and !isDead(hand, policy_epoch, now, stale_ttl_ns) and hand.referenced.swap(0, .acq_rel) != 0) {
+            remaining -= 1;
             hand = hand.clock_next.?;
             self.clock_hand = hand;
         }
@@ -295,10 +296,13 @@ pub const PacketStore = struct {
     allocator: std.mem.Allocator,
     options: Options,
     hash_seed: u64,
-    stats_atomic: AtomicStats = .{},
+    bypasses: compat_atomic.Value(u64),
+    uncacheable: compat_atomic.Value(u64),
 
     pub fn init(allocator: std.mem.Allocator, options: Options) !*PacketStore {
-        if (options.max_entries == 0 or options.max_bytes == 0) return error.InvalidCacheSize;
+        const max_ttl = @import("../wire/dns/response_record.zig").MAX_TTL;
+        if (options.min_ttl > max_ttl or options.max_ttl > max_ttl or options.negative_max_ttl > max_ttl or options.stale_reply_ttl > max_ttl) return error.InvalidCacheTtlRange;
+        if (options.max_entries == 0 or options.max_bytes == 0 or (options.max_entries == null and options.max_bytes == null)) return error.InvalidCacheSize;
         const self = try allocator.create(PacketStore);
         errdefer allocator.destroy(self);
         const minimum_max_entry = try Entry.layout(0, options.max_entry_size, 0);
@@ -318,7 +322,8 @@ pub const PacketStore = struct {
         self.allocator = allocator;
         self.options = options;
         self.hash_seed = platform.compat.random.fastSeed();
-        self.stats_atomic = .{};
+        self.bypasses = .init(0);
+        self.uncacheable = .init(0);
         return self;
     }
 
@@ -331,6 +336,16 @@ pub const PacketStore = struct {
         // HashMap uses low bits for buckets and high bits for fingerprints.
         const middle: u32 = @truncate(hash >> 24);
         return &self.shards[@intCast((@as(u64, middle) * self.shard_count) >> 32)];
+    }
+
+    /// A queued refresh may outlive its entry. This probe does not count as a client read.
+    pub fn refreshCurrent(self: *PacketStore, key: []const u8, policy_epoch: u64, generation: u64) bool {
+        const hash = std.hash.Wyhash.hash(self.hash_seed, key);
+        const shard = self.shardForHash(hash);
+        shard.lock.lockSharedUncancelable(std.Options.debug_io);
+        defer shard.lock.unlockShared(std.Options.debug_io);
+        const entry = shard.map.getAdapted(key, PrehashedStringAdapter{ .hash_value = hash }) orelse return false;
+        return entry.generation == generation and entry.policy_epoch == policy_epoch and epoch.current() == policy_epoch;
     }
 
     pub fn lookup(
@@ -346,14 +361,14 @@ pub const PacketStore = struct {
         shard.lock.lockSharedUncancelable(std.Options.debug_io);
         const entry = shard.map.getAdapted(key, adapter) orelse {
             shard.lock.unlockShared(std.Options.debug_io);
-            _ = self.stats_atomic.misses.fetchAdd(1, .monotonic);
+            _ = shard.counters.misses.fetchAdd(1, .monotonic);
             return null;
         };
 
-        if (entry.policy_epoch != policy_epoch) {
+        if (entry.policy_epoch != policy_epoch or policy_epoch != epoch.current()) {
             shard.lock.unlockShared(std.Options.debug_io);
-            _ = self.stats_atomic.misses.fetchAdd(1, .monotonic);
-            _ = self.stats_atomic.policy_invalid_misses.fetchAdd(1, .monotonic);
+            _ = shard.counters.misses.fetchAdd(1, .monotonic);
+            _ = shard.counters.policy_invalid_misses.fetchAdd(1, .monotonic);
             return null;
         }
 
@@ -363,21 +378,23 @@ pub const PacketStore = struct {
         const is_expired = now >= entry.expires_at_ns;
         if (is_expired and (stale_ttl_s == 0 or now >= stale_deadline)) {
             shard.lock.unlockShared(std.Options.debug_io);
-            _ = self.stats_atomic.misses.fetchAdd(1, .monotonic);
-            _ = self.stats_atomic.expired_misses.fetchAdd(1, .monotonic);
+            _ = shard.counters.misses.fetchAdd(1, .monotonic);
+            _ = shard.counters.expired_misses.fetchAdd(1, .monotonic);
             return null;
         }
         if (!cache_packet.questionCanPatch(request, entry.packetBytes(), entry.question_patch)) {
             shard.lock.unlockShared(std.Options.debug_io);
-            _ = self.stats_atomic.misses.fetchAdd(1, .monotonic);
+            _ = shard.counters.misses.fetchAdd(1, .monotonic);
             return null;
         }
 
         // The copy must stay under the lock because eviction frees the entry.
         const copy = allocator.dupe(u8, entry.packetBytes()) catch |err| {
             shard.lock.unlockShared(std.Options.debug_io);
+            _ = shard.counters.allocation_failures.fetchAdd(1, .monotonic);
             return err;
         };
+        const generation = entry.generation;
         const question_patch = entry.question_patch;
         cache_packet.patchTtls(
             copy,
@@ -397,10 +414,11 @@ pub const PacketStore = struct {
         const start = question_patch.offset;
         const end = start + question_patch.len;
         @memcpy(copy[start..end], request[start..end]);
-        _ = self.stats_atomic.hits.fetchAdd(1, .monotonic);
-        if (is_expired) _ = self.stats_atomic.stale_hits.fetchAdd(1, .monotonic);
-        if (needs_prefetch) _ = self.stats_atomic.prefetch_hits.fetchAdd(1, .monotonic);
+        _ = shard.counters.hits.fetchAdd(1, .monotonic);
+        if (is_expired) _ = shard.counters.stale_hits.fetchAdd(1, .monotonic);
+        if (needs_prefetch) _ = shard.counters.prefetch_hits.fetchAdd(1, .monotonic);
         return .{
+            .generation = generation,
             .packet = copy,
             .is_stale = is_expired,
             .needs_prefetch = needs_prefetch,
@@ -408,73 +426,93 @@ pub const PacketStore = struct {
         };
     }
 
+    pub const Write = struct {
+        policy_epoch: u64,
+        expected_generation: ?u64 = null,
+        layout: ?ResponseLayout = null,
+    };
+
     pub fn store(
         self: *PacketStore,
         key: []const u8,
         response: []const u8,
         requested_type: u16,
-        policy_epoch: u64,
+        write: Write,
     ) !bool {
+        const policy_epoch = write.policy_epoch;
         if (response.len > self.options.max_entry_size) {
-            _ = self.stats_atomic.uncacheable.fetchAdd(1, .monotonic);
+            _ = self.uncacheable.fetchAdd(1, .monotonic);
             return false;
         }
-        const analysis = cache_packet.analyze(response, requested_type, self.options.negative_max_ttl) catch {
-            _ = self.stats_atomic.uncacheable.fetchAdd(1, .monotonic);
+        var offsets: cache_packet.TtlOffsets = undefined;
+        const analysis = cache_packet.analyze(response, requested_type, self.options.negative_max_ttl, write.layout, &offsets) catch {
+            _ = self.uncacheable.fetchAdd(1, .monotonic);
             return false;
         };
         const hash = std.hash.Wyhash.hash(self.hash_seed, key);
         const shard = self.shardForHash(hash);
         const map_ctx = SeededStringContext{ .seed = self.hash_seed };
         const adapter = PrehashedStringAdapter{ .hash_value = hash };
-        const allocation_layout = try Entry.layout(key.len, response.len, analysis.ttl_count);
+        const allocation_layout = try Entry.layout(key.len, response.len, analysis.ttl_offsets.len);
         if (allocation_layout.owned_len > shard.max_bytes) {
-            _ = self.stats_atomic.uncacheable.fetchAdd(1, .monotonic);
+            _ = self.uncacheable.fetchAdd(1, .monotonic);
             return false;
         }
-        const entry = try Entry.create(self.allocator, key, response, analysis, self.options, policy_epoch, allocation_layout);
+        const entry = Entry.create(self.allocator, key, response, analysis, self.options, policy_epoch, allocation_layout) catch |err| {
+            if (err == error.OutOfMemory) _ = shard.counters.allocation_failures.fetchAdd(1, .monotonic);
+            return err;
+        };
         var owned = true;
         defer if (owned) entry.destroy(self.allocator);
         const stale_ttl_ns = @as(u64, self.options.stale_ttl orelse 0) * std.time.ns_per_s;
 
         shard.lock.lockUncancelable(std.Options.debug_io);
         defer shard.lock.unlock(std.Options.debug_io);
-        if (shard.map.getAdapted(key, adapter)) |old| {
-            const removed_bytes = shard.remove(old, adapter);
-            _ = self.stats_atomic.entries.fetchSub(1, .monotonic);
-            _ = self.stats_atomic.total_bytes.fetchSub(removed_bytes, .monotonic);
+        // Never unlink a newer answer for an obsolete policy or refresh.
+        if (policy_epoch != epoch.current()) return error.Superseded;
+        const existing = shard.map.getAdapted(key, adapter);
+        if (write.expected_generation) |expected| {
+            if (existing == null or existing.?.generation != expected) return error.Superseded;
+        }
+        if (existing) |old| {
+            shard.remove(old, adapter);
         } else if (shard.map.count() < shard.max_entries and entry.allocation.len <= shard.max_bytes - shard.bytes) {
-            try shard.map.ensureUnusedCapacityContext(shard.allocator, 1, map_ctx);
+            shard.map.ensureUnusedCapacityContext(shard.allocator, 1, map_ctx) catch |err| {
+                _ = shard.counters.allocation_failures.fetchAdd(1, .monotonic);
+                return err;
+            };
         }
         while (shard.map.count() >= shard.max_entries or entry.allocation.len > shard.max_bytes - shard.bytes) {
-            const removed_bytes = shard.evictOne(map_ctx, policy_epoch, entry.stored_at_ns, stale_ttl_ns) orelse return false;
-            _ = self.stats_atomic.evictions.fetchAdd(1, .monotonic);
-            _ = self.stats_atomic.entries.fetchSub(1, .monotonic);
-            _ = self.stats_atomic.total_bytes.fetchSub(removed_bytes, .monotonic);
+            shard.evictOne(map_ctx, policy_epoch, entry.stored_at_ns, stale_ttl_ns);
+            _ = shard.counters.evictions.fetchAdd(1, .monotonic);
         }
+        shard.generation +%= 1;
+        entry.generation = shard.generation;
         shard.link(entry);
         const gop = shard.map.getOrPutAssumeCapacityAdapted(entry.keyBytes(), adapter);
         gop.key_ptr.* = entry.keyBytes();
         gop.value_ptr.* = entry;
         shard.bytes += entry.allocation.len;
-        _ = self.stats_atomic.entries.fetchAdd(1, .monotonic);
-        _ = self.stats_atomic.total_bytes.fetchAdd(entry.allocation.len, .monotonic);
+        shard.counters.entries.store(shard.map.count(), .monotonic);
+        shard.counters.total_bytes.store(shard.bytes, .monotonic);
         owned = false;
         return true;
     }
 
+    pub fn noteBypass(self: *PacketStore) void {
+        _ = self.bypasses.fetchAdd(1, .monotonic);
+    }
+
     pub fn stats(self: *const PacketStore) Stats {
-        return .{
-            .hits = self.stats_atomic.hits.load(.monotonic),
-            .misses = self.stats_atomic.misses.load(.monotonic),
-            .policy_invalid_misses = self.stats_atomic.policy_invalid_misses.load(.monotonic),
-            .expired_misses = self.stats_atomic.expired_misses.load(.monotonic),
-            .stale_hits = self.stats_atomic.stale_hits.load(.monotonic),
-            .prefetch_hits = self.stats_atomic.prefetch_hits.load(.monotonic),
-            .uncacheable = self.stats_atomic.uncacheable.load(.monotonic),
-            .evictions = self.stats_atomic.evictions.load(.monotonic),
-            .entries = @intCast(self.stats_atomic.entries.load(.monotonic)),
-            .total_bytes = @intCast(self.stats_atomic.total_bytes.load(.monotonic)),
+        var result = Stats{
+            .bypasses = self.bypasses.load(.monotonic),
+            .uncacheable = self.uncacheable.load(.monotonic),
         };
+        for (self.shards[0..self.shard_count]) |*shard| {
+            inline for (@typeInfo(AtomicStats).@"struct".field_names) |field| {
+                @field(result, field) += @intCast(@field(shard.counters, field).load(.monotonic));
+            }
+        }
+        return result;
     }
 };

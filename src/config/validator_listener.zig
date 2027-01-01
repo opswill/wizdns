@@ -20,35 +20,6 @@ fn reportError(path: []const u8, comptime fmt: []const u8, args: anytype) void {
     common.reportLoadError(SCOPE, path, fmt, args);
 }
 
-fn validateCacheCapacity(path: []const u8, max_entries: ?usize, max_size: ?u64) !void {
-    if (max_entries == null and max_size == null) {
-        reportError(path, "启用 cache 时必须配置 max_entries 或 max_size 至少一个容量限制", .{});
-        return error.InvalidCacheSize;
-    }
-    if (max_entries) |entries| {
-        if (entries == 0) {
-            var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-            const p = common.formatPath(&pbuf, path, "max_entries", .{});
-            reportError(p, "max_entries 必须大于 0", .{});
-            return error.InvalidCacheSize;
-        }
-    }
-    if (max_size) |size| {
-        if (size == 0) {
-            var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-            const p = common.formatPath(&pbuf, path, "max_size", .{});
-            reportError(p, "max_size 必须大于 0（单位 MB）", .{});
-            return error.InvalidCacheSize;
-        }
-        _ = types.cacheSizeToBytes(size) catch {
-            var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-            const p = common.formatPath(&pbuf, path, "max_size", .{});
-            reportError(p, "max_size 过大", .{});
-            return error.InvalidCacheSize;
-        };
-    }
-}
-
 pub fn classifyTransportUsage(protocol: []const u8, tls: ?types.ListenerTLSConfig) TransportUsage {
     return switch (dns_transport.Protocol.fromConfigString(protocol) orelse return .{}) {
         .udp, .doq => .{ .uses_udp = true },
@@ -143,20 +114,7 @@ fn validateNonDohAlpn(lpath: []const u8, protocol: dns_transport.Protocol, alpn_
 pub fn validateGlobalConfig(cfg: *const types.Config) !void {
     const g = cfg.global orelse return;
 
-    if (g.cache) |cache| {
-        if (cache.refresh_concurrency) |refresh_concurrency| {
-            if (refresh_concurrency == 0 or refresh_concurrency > runtime_limits.MAX_REFRESH_CONCURRENCY) {
-                reportError("global.cache.refresh_concurrency", "refresh_concurrency 必须在 1 到 {d} 之间", .{runtime_limits.MAX_REFRESH_CONCURRENCY});
-                return error.InvalidRuntimeLimit;
-            }
-        }
-        if (cache.packet) |packet| {
-            try validateDnsPacketCache("global.cache.packet", packet);
-        }
-        if (cache.response) |response| {
-            try validateDnsPacketCache("global.cache.response", response);
-        }
-    }
+    if (g.cache) |cache| try validateCache(cache);
 
     if (g.log) |l| {
         if (!types.isValidLogLevel(l.level)) {
@@ -214,23 +172,50 @@ pub fn validateGlobalConfig(cfg: *const types.Config) !void {
     }
 }
 
-fn validateDnsPacketCache(path: []const u8, cache: anytype) !void {
-    try validateCacheCapacity(path, cache.max_entries, cache.max_size);
+fn validateCache(cache: types.GlobalCacheConfig) !void {
+    if (cache.max_entries == null and cache.max_size == null) {
+        reportError("global.cache", "启用 cache 时必须配置 max_entries 或 max_size 至少一个容量限制", .{});
+        return error.InvalidCacheSize;
+    }
+    if (cache.max_entries == 0) {
+        reportError("global.cache.max_entries", "max_entries 必须大于 0", .{});
+        return error.InvalidCacheSize;
+    }
+    _ = types.cacheSizeLimitBytes(cache.max_size) catch |err| {
+        reportError("global.cache.max_size", "max_size 必须为可转换为字节的正整数（MiB）", .{});
+        return err;
+    };
+    if (cache.refresh_concurrency) |limit| {
+        if (limit == 0 or limit > runtime_limits.MAX_REFRESH_CONCURRENCY) {
+            reportError("global.cache.refresh_concurrency", "refresh_concurrency 必须在 1 到 {d} 之间", .{runtime_limits.MAX_REFRESH_CONCURRENCY});
+            return error.InvalidRuntimeLimit;
+        }
+    }
+    inline for (.{ "min_ttl", "max_ttl", "negative_max_ttl", "stale_reply_ttl" }) |field| {
+        if (@field(cache, field) > wire.dns.response_record.MAX_TTL) {
+            reportError("global.cache." ++ field, "TTL 不能超过 {d}", .{wire.dns.response_record.MAX_TTL});
+            return error.InvalidCacheTtlRange;
+        }
+    }
     if (cache.max_ttl != 0 and cache.min_ttl > cache.max_ttl) {
-        reportError(path, "min_ttl 不能大于 max_ttl（max_ttl=0 表示不限制）", .{});
+        reportError("global.cache.min_ttl", "min_ttl 不能大于 max_ttl（max_ttl=0 表示不限制）", .{});
         return error.InvalidCacheTtlRange;
     }
     if (cache.max_entry_size < wire.dns.framing.HEADER_BYTES or cache.max_entry_size > wire.dns.framing.MAX_PAYLOAD_BYTES) {
-        reportError(path, "max_entry_size 必须在 {d} 到 {d} 之间", .{ wire.dns.framing.HEADER_BYTES, wire.dns.framing.MAX_PAYLOAD_BYTES });
+        reportError("global.cache.max_entry_size", "max_entry_size 必须在 {d} 到 {d} 之间", .{ wire.dns.framing.HEADER_BYTES, wire.dns.framing.MAX_PAYLOAD_BYTES });
         return error.InvalidCacheEntrySize;
     }
     if (cache.refresh_timeout_ms == 0) {
-        reportError(path, "refresh_timeout_ms 必须大于 0", .{});
+        reportError("global.cache.refresh_timeout_ms", "refresh_timeout_ms 必须大于 0", .{});
         return error.InvalidRuntimeLimit;
     }
+    if (cache.stale_ttl == 0) {
+        reportError("global.cache.stale_ttl", "stale_ttl 必须大于 0", .{});
+        return error.InvalidCacheTtlRange;
+    }
     if (cache.prefetch_threshold) |threshold| {
-        if (!(threshold >= 0.0 and threshold <= 1.0)) {
-            reportError(path, "prefetch_threshold 必须在 0.0 到 1.0 之间", .{});
+        if (!(threshold > 0.0 and threshold <= 1.0)) {
+            reportError("global.cache.prefetch_threshold", "prefetch_threshold 必须大于 0 且不超过 1", .{});
             return error.InvalidPrefetchThreshold;
         }
     }

@@ -16,7 +16,7 @@ const RefreshContext = struct {
     request: refresh_queue.RefreshRequest,
     request_id: [8]u8,
     operation: operation_mod.Operation = operation_mod.Operation.init(),
-    active_token: ?refresh_queue.RefreshQueue.ActiveOperationToken = null,
+    active_token: refresh_queue.RefreshQueue.ActiveOperationToken,
     state_mutex: std.Io.Mutex = .init,
     callback_depth: usize = 0,
     submit_returned: bool = false,
@@ -29,7 +29,7 @@ const RefreshContext = struct {
         queue.complete(&self.request);
         self.allocator.destroy(self);
         // Keep shutdown blocked until all callback-owned memory has been released.
-        if (token) |active_token| queue.unregisterActiveOperation(active_token);
+        queue.unregisterActiveOperation(token);
     }
 
     fn enterCallback(self: *RefreshContext) void {
@@ -59,9 +59,14 @@ pub fn processRefreshQueue(dispatcher: *pipeline.Dispatcher) void {
     var processed: usize = 0;
     while (processed < dispatcher.refresh_queue.active_limit) : (processed += 1) {
         var request = dispatcher.refresh_queue.get() orelse break;
+        if (dispatcher.cache == null or !dispatcher.cache.?.refreshCurrent(request.cache_key, request.policy_epoch, request.generation)) {
+            dispatcher.refresh_queue.complete(&request);
+            continue;
+        }
         var request_id: [8]u8 = undefined;
         logger.generateRequestId(&request_id);
         submit(dispatcher, &request, request_id) catch |err| {
+            request.outcome = failureOutcome(err);
             logger.warnWithId(SCOPE, &request_id, "缓存刷新提交失败: error={s}", .{@errorName(err)});
             dispatcher.refresh_queue.complete(&request);
         };
@@ -70,23 +75,18 @@ pub fn processRefreshQueue(dispatcher: *pipeline.Dispatcher) void {
 
 fn submit(dispatcher: *pipeline.Dispatcher, request: *refresh_queue.RefreshRequest, request_id: [8]u8) !void {
     const ctx = try dispatcher.allocator.create(RefreshContext);
-    errdefer dispatcher.allocator.destroy(ctx);
     ctx.* = .{
         .allocator = dispatcher.allocator,
         .dispatcher = dispatcher,
         .request = request.*,
         .request_id = request_id,
+        .active_token = dispatcher.refresh_queue.registerActiveOperation(),
     };
-    errdefer ctx.operation.deinit();
-
-    const token = dispatcher.refresh_queue.registerActiveOperation();
-    ctx.active_token = token;
-    errdefer dispatcher.refresh_queue.unregisterActiveOperation(token);
     ctx.operation.setUpstreamCancelSink(.{ .ctx = ctx, .publish = publishCancel });
 
-    var result = try ctx.operation.startAndSubmitForwardOnly(.{
+    var result = ctx.operation.startAndSubmitForwardOnly(.{
         .dispatcher = dispatcher,
-        .target = request.target_upstream,
+        .target = dispatcher.upstream,
         .query_packet = request.query_packet,
         .request_id = request_id,
         .listener_name = if (request.listener_name.len == 0) null else request.listener_name,
@@ -96,15 +96,19 @@ fn submit(dispatcher: *pipeline.Dispatcher, request: *refresh_queue.RefreshReque
         .completion_ctx = ctx,
         .completion_fn = onCompletion,
         .deadline_ns = platform.compat.time.monotonicNs() +| @as(u64, request.refresh_timeout_ms) * std.time.ns_per_ms,
-        .bypass_cache = true,
-        .cache_write_mode = request.write_mode,
+        .refresh = &ctx.request,
         .record_client_metrics = false,
-    });
+    }) catch |err| {
+        ctx.request.outcome = failureOutcome(err);
+        logger.warnWithId(SCOPE, &request_id, "缓存刷新提交失败: error={s}", .{@errorName(err)});
+        ctx.destroy();
+        return;
+    };
 
     const completed = switch (result) {
         .submitted => false,
         .ready => |*step| blk: {
-            step.deinit();
+            finish(ctx, step);
             break :blk true;
         },
     };
@@ -119,17 +123,30 @@ fn onCompletion(ctx_ptr: *anyopaque, generation: u64, completion: upstream_async
 
     const step = ctx.operation.resumeUpstream(generation, completion);
     var result = ctx.operation.submitStep(step) catch |err| {
+        ctx.request.outcome = failureOutcome(err);
         logger.warnWithId(SCOPE, &ctx.request_id, "缓存刷新 continuation 提交失败: error={s}", .{@errorName(err)});
         return;
     };
     switch (result) {
         .submitted => completed = false,
-        .ready => |*ready| ready.deinit(),
+        .ready => |*ready| finish(ctx, ready),
     }
+}
+
+fn failureOutcome(err: anyerror) refresh_queue.Outcome {
+    return switch (err) {
+        error.Timeout => .timeout,
+        error.Canceled, error.Stopping, error.Interrupted => .canceled,
+        else => .failed,
+    };
+}
+
+fn finish(ctx: *RefreshContext, step: *operation_mod.StepResult) void {
+    if (step.* == .failed) ctx.request.outcome = failureOutcome(step.failed);
+    step.deinit();
 }
 
 fn publishCancel(ctx_ptr: *anyopaque, cancel_data: upstream_async.CancelData) bool {
     const ctx: *RefreshContext = @ptrCast(@alignCast(ctx_ptr));
-    const token = ctx.active_token orelse return true;
-    return ctx.dispatcher.refresh_queue.publishActiveOperation(token, cancel_data);
+    return ctx.dispatcher.refresh_queue.publishActiveOperation(ctx.active_token, cancel_data);
 }

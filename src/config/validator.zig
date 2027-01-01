@@ -40,26 +40,10 @@ pub fn validate(cfg: *const types.Config, allocator: std.mem.Allocator) !void {
     defer continue_mark_set.deinit();
 
     try validator_listener.validateGlobalConfig(cfg);
-    try validatePacketCacheRules(cfg);
     try validator_listener.validateListeners(cfg, allocator, &listener_name_set);
     try validator_resources.validateResources(cfg, &resource_format_map);
     try validator_upstreams.validateUpstreams(cfg, &upstream_index);
     try validateRules(cfg, &rule_name_set, &resource_format_map, &listener_name_set, &upstream_index, &continue_mark_set);
-}
-
-fn validatePacketCacheRules(cfg: *const types.Config) !void {
-    const cache = if (cfg.global) |global| global.cache else null;
-    if (cache == null or cache.?.packet == null) return;
-    for (cfg.rules, 0..) |rule, rule_idx| {
-        const requests = rule.request orelse continue;
-        for (requests, 0..) |request, request_idx| {
-            if (!types.containsTimeRange(request.match)) continue;
-            var path_buf: [common.MAX_PATH_BUF]u8 = undefined;
-            const path = std.mem.print(&path_buf, "rules[{d}].request[{d}].match.time_range", .{ rule_idx, request_idx }) catch "rules";
-            reportError(path, "global.cache.packet 不能与 request time_range 同时配置", .{});
-            return error.PacketCacheTimeRangeConflict;
-        }
-    }
 }
 
 fn validateRules(

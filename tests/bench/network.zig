@@ -194,19 +194,20 @@ fn validate(case: Scenario, before: std.json.Value, after: std.json.Value, succe
     const prior = before.object.get("rules").?.object.get("evaluations").?.object;
     const current = after.object.get("rules").?.object.get("evaluations").?.object;
     const requests_run = switch (workload) {
-        .packet => 0,
-        .retry_mark => successes * 2,
+        .cache_default => 0,
+        .retry_mark, .cache_continue => successes * 2,
         else => accepted,
     };
-    const responses_run = if (workload == .retry_mark or workload == .rewrite_ttl) successes else 0;
+    const responses_run = if (workload == .retry_mark or workload == .cache_continue or workload == .rewrite_ttl) successes else 0;
     if (!workload.refresh()) try std.testing.expectEqual(@as(i64, @intCast(requests_run)), current.get("request").?.integer - prior.get("request").?.integer);
     try std.testing.expectEqual(@as(i64, @intCast(responses_run)), current.get("response").?.integer - prior.get("response").?.integer);
-    if (workload.cacheName()) |name| {
-        const new = after.object.get("cache").?.object.get(name).?.object;
-        const old = before.object.get("cache").?.object.get(name).?.object;
-        const expected_hits = if (workload.refresh()) successes else successes - first_count;
+    if (workload.usesCache()) {
+        const new = after.object.get("cache").?.object;
+        const old = before.object.get("cache").?.object;
+        const expected_hits = if (workload.refresh() or workload == .cache_continue) successes else successes - first_count;
         try std.testing.expectEqual(@as(i64, @intCast(expected_hits)), new.get("hits").?.integer - old.get("hits").?.integer);
         const key: ?[]const u8 = switch (workload) {
+            .cache_bypass => "bypasses",
             .expired => "expired_misses",
             .stale => "stale_hits",
             .prefetch => "prefetch_hits",
@@ -265,7 +266,7 @@ fn measure(report: *bench.Report, case: Scenario, id: usize, sample: usize, stag
     const backend_port = if (backend) |p| p.port else upstream.port;
 
     var second: fixtures.CountingUdpServer = .{ .allocator = std.heap.c_allocator };
-    if (workload.twoServers()) try second.init(0, .{ .fixed_a = .{ .ip = .{ 192, 0, 2, if (workload == .retry_mark) 3 else 1 }, .ttl = 600 } });
+    if (workload.twoServers()) try second.init(0, .{ .fixed_a = .{ .ip = .{ 192, 0, 2, if (workload == .retry_mark or workload == .cache_continue) 3 else 1 }, .ttl = 600 } });
     defer if (workload.twoServers()) second.deinit();
     const extra = try workload.extraUpstreams(a, second.port);
     defer a.free(extra);
@@ -275,9 +276,9 @@ fn measure(report: *bench.Report, case: Scenario, id: usize, sample: usize, stag
     defer a.free(tls_json);
     var cache_buf: [256]u8 = undefined;
     const cache_limit: usize = if (workload == .eviction) 16 else if (workload.unique()) @max(1024, queries * 2) else 1024;
-    const cache = if (workload.cacheName()) |name| try std.fmt.bufPrint(&cache_buf,
-        \\,"cache":{{"{s}":{{"max_entries":{d},"min_ttl":0,"max_ttl":600,"negative_max_ttl":30{s}}}}}
-    , .{ name, cache_limit, switch (workload) {
+    const cache = if (workload.usesCache()) try std.fmt.bufPrint(&cache_buf,
+        \\,"cache":{{"max_entries":{d},"min_ttl":0,"max_ttl":600,"negative_max_ttl":30{s}}}
+    , .{ cache_limit, switch (workload) {
         .stale => ",\"stale_ttl\":30",
         .prefetch => ",\"prefetch_threshold\":1.0",
         else => "",

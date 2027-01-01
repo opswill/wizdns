@@ -258,7 +258,7 @@ pub const ResourceManager = struct {
 
         resource.mutex.lockUncancelable(self.io);
 
-        // The epoch is the publication linearization point: packet lookups miss
+        // The epoch is the publication linearization point: cache lookups miss
         // before the new snapshot becomes visible, while rule evaluation waits
         // on this resource lock and then observes the replacement.
         const new_epoch = if (self.on_snapshot_published) |bump| bump() else 0;

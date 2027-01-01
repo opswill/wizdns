@@ -7,7 +7,10 @@ pub const Workload = enum {
     rule,
     resource,
     reply,
-    packet,
+    cache_default,
+    cache_bypass,
+    cache_time,
+    cache_continue,
     cache,
     forward,
     rewrite_ttl,
@@ -61,16 +64,15 @@ pub const Workload = enum {
         return self == .stale or self == .prefetch;
     }
 
-    pub fn cacheName(self: Workload) ?[]const u8 {
+    pub fn usesCache(self: Workload) bool {
         return switch (self) {
-            .packet => "packet",
-            .cache, .cold, .hit50, .hit90, .hit99, .working_set, .negative, .nodata, .eviction, .expired, .stale, .prefetch => "response",
-            else => null,
+            .cache_default, .cache_bypass, .cache_time, .cache_continue, .cache, .cold, .hit50, .hit90, .hit99, .working_set, .negative, .nodata, .eviction, .expired, .stale, .prefetch => true,
+            else => false,
         };
     }
 
     pub fn twoServers(self: Workload) bool {
-        return self.group() or self == .retry_mark;
+        return self.group() or self == .retry_mark or self == .cache_continue;
     }
 
     pub fn extraUpstreams(self: Workload, a: std.mem.Allocator, port: u16) ![]u8 {
@@ -114,11 +116,18 @@ pub const Workload = enum {
             .rewrite_ttl => prefix ++ route ++
                 \\],"response":[{"match":{"answer":{"type":["A"]}},"actions":[{"modify":{"set":{"rdata":{"ttl":7}}}},{"accept":{}}]}]}]
             ,
-            .retry_mark => prefix ++ route ++
+            .retry_mark, .cache_continue => prefix ++ route ++
                 \\],"response":[{"match":{"rcode":["0"]},"actions":[{"continue":{"mark":"retry"}}]}]},
                 \\{"name":"retry","request":[{"match":{"mark":"retry"},"actions":[{"forward":{"upstream":"second"}}]}]}]
             ,
-            .packet, .cache, .forward, .aaaa, .negative, .nodata, .expired, .stale, .prefetch => prefix ++ route ++ end,
+            .cache_default => "\"rules\":[]",
+            .cache_bypass => prefix ++
+                \\{"match":{"listener":["bench"]},"actions":[{"forward":{"upstream":"local","cache":false}}]}]}]
+            ,
+            .cache_time => prefix ++
+                \\{"match":{"time_range":[{"start_time":"00:00","end_time":"12:00"},{"start_time":"11:59","end_time":"00:01"}]},"actions":[{"forward":{"upstream":"local"}}]}]}]
+            ,
+            .cache, .forward, .aaaa, .negative, .nodata, .expired, .stale, .prefetch => prefix ++ route ++ end,
             .cold, .hit50, .hit90, .hit99, .working_set, .eviction => prefix ++
                 \\{"match":{"listener":["bench"]},"actions":[{"forward":{"upstream":"local"}}]}]}]
             ,
@@ -136,7 +145,7 @@ pub const Workload = enum {
         }
         if (self.refresh()) return;
         const expected = switch (self) {
-            .rule, .resource, .reply, .packet, .cache, .negative, .nodata, .working_set => 0,
+            .rule, .resource, .reply, .cache_default, .cache_time, .cache, .negative, .nodata, .working_set => 0,
             .hit50, .hit90, .hit99 => successful / self.period(),
             .expired => 1,
             .mixed => successful / 4 * 2 + @min(successful % 4, 2),
@@ -144,6 +153,7 @@ pub const Workload = enum {
             else => successful,
         };
         try std.testing.expectEqual(expected, first + second);
+        if (self == .cache_continue) try std.testing.expectEqual(0, second);
         if (self == .retry_mark) try std.testing.expectEqual(successful, second);
         if (self == .round_robin) try std.testing.expect(@max(first, second) - @min(first, second) <= 1);
     }
@@ -178,7 +188,7 @@ pub const Request = struct {
                 .nodata => .nodata,
                 .reply => .local,
                 .rewrite_ttl => .rewritten,
-                .retry_mark => .second,
+                .retry_mark, .cache_continue => .second,
                 else => .forwarded,
             },
         };

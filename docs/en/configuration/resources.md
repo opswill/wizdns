@@ -15,7 +15,7 @@ Supported formats:
 - `addr_list`: IP/CIDR lists (IPv4, IPv6, CIDR).
 - `sing_box`: sing-box SRS binary rule sets, preserving nested AND/OR and negation semantics. Explicitly empty IP sets do not become unconditional matches. Loading rejects varints exceeding 64 bits or 10 bytes, incomplete compact index trees, decompressed content after the declared rules, and invalid zlib Adler-32 checksums.
 - `adguard`: AdGuard DNS rule format.
-- `zone_file`: Zone files; `$ORIGIN` and `$TTL` each accept one argument and reject extras. TXT preserves quoted whitespace, supports backslash escapes and three-digit decimal byte escapes, and concatenates text segments in order.
+- `zone_file`: Zone files; `$ORIGIN` and `$TTL` each accept one argument and reject extras. TXT preserves quoted whitespace, supports backslash escapes and three-digit decimal byte escapes, and concatenates text segments in order. Both `$TTL` and record TTLs accept 0–2147483647 seconds.
 
 Names are parsed after file tokenization. In `hosts`, `zone_file` and `domain_list`, `a\.b.test` and `a\046b.test` are equivalent. Escape delimiters numerically, for example `\032` for a space. Relative zone names must have complete escapes before `$ORIGIN` is appended.
 

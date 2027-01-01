@@ -53,14 +53,14 @@ pub fn create(a: std.mem.Allocator, suite: Suite, queries: usize, window: usize)
     var list: std.ArrayList(Scenario) = .empty;
     errdefer list.deinit(a);
     if (suite == .quick or suite == .all or suite == .proxy) {
-        for ([_]Workload{ .rule, .resource, .reply, .packet, .cache, .forward, .rewrite_ttl, .mixed, .round_robin, .retry_mark, .aaaa }) |workload|
+        for ([_]Workload{ .rule, .resource, .reply, .cache_default, .cache, .forward, .rewrite_ttl, .mixed, .round_robin, .retry_mark, .aaaa }) |workload|
             try list.append(a, .{ .suite = .proxy, .workload = workload });
         try list.append(a, .{ .suite = .proxy, .protocol = .doh2, .upstream = .dot });
         try list.append(a, .{ .suite = .proxy, .protocol = .doq, .upstream = .doh3 });
         try list.append(a, .{ .suite = .proxy, .profile = .direct });
     }
     if (suite == .cache or suite == .all) {
-        for ([_]Workload{ .packet, .cache, .negative, .nodata, .cold, .hit50, .hit90, .hit99, .working_set, .eviction, .expired, .stale, .prefetch }) |workload|
+        for ([_]Workload{ .cache_default, .cache_bypass, .cache_time, .cache_continue, .cache, .negative, .nodata, .cold, .hit50, .hit90, .hit99, .working_set, .eviction, .expired, .stale, .prefetch }) |workload|
             try list.append(a, .{ .suite = .cache, .workload = workload });
         try list.append(a, .{ .suite = .cache, .workload = .cache, .workers = 4, .clients = 4 });
     }

@@ -149,7 +149,7 @@ pub const CompiledResponseMatch = union(enum) {
 
 pub const CompiledAction = union(enum) {
     @"continue": ?CompiledMark,
-    forward: struct { upstream: []const u8, target_index: u32 },
+    forward: struct { upstream: []const u8, target_index: u32, cache: bool },
     reject_drop: void,
     reject_rcode: struct { token: []const u8, code: ?u8 },
     reject_invalid: void,
@@ -264,7 +264,6 @@ pub const Predicates = struct {
     owned_types: std.ArrayList([]u16) = .empty,
     owned_bindings: std.ArrayList([]?*Resource) = .empty,
     owned_ecs: std.ArrayList([]const u8) = .empty,
-    vary_by_source: bool = false,
     domain: PatternSet = .{},
     text: PatternSet = .{},
 
@@ -369,7 +368,7 @@ pub const Predicates = struct {
                         entry.value_ptr.* = @intCast(self.forward_targets.items.len);
                         try self.forward_targets.append(self.allocator, fwd.upstream);
                     }
-                    break :blk .{ .forward = .{ .upstream = fwd.upstream, .target_index = entry.value_ptr.* } };
+                    break :blk .{ .forward = .{ .upstream = fwd.upstream, .target_index = entry.value_ptr.*, .cache = fwd.cache } };
                 },
                 .accept => .accept,
                 .reject => |rej| if (rej.drop orelse false)
@@ -588,7 +587,6 @@ pub const Predicates = struct {
             },
             .qtype => |names| .{ .qtype = try self.compileTypes(names) },
             .source_addr => |addr| blk: {
-                self.vary_by_source = true;
                 const m = try self.compileAddrMatcher(addr);
                 const m_idx: u32 = @intCast(self.addr_matchers.items.len);
                 try self.addr_matchers.append(self.allocator, m);

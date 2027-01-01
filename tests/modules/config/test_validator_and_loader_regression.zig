@@ -55,7 +55,7 @@ test "config.validator: rejects NaN prefetch_threshold, empty log output, and IP
     const allocator = std.testing.allocator;
 
     const nan_prefetch = config.types.Config{
-        .global = .{ .cache = .{ .response = .{ .max_entries = 128, .prefetch_threshold = std.math.nan(f64) } } },
+        .global = .{ .cache = .{ .max_entries = 128, .prefetch_threshold = std.math.nan(f64) } },
         .listeners = &.{baseListener("udp", "127.0.0.1", 5353)},
         .upstreams = &.{baseUpstream()},
     };

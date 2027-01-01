@@ -36,10 +36,9 @@ test "wire.dns: cache keys preserve wire labels" {
     ordinary[14] = 1;
     var variant: [256]u8 = undefined;
     for ([_]dns.query_variant.TransportProfile{ .datagram, .stream }) |transport| {
-        const keys = @import("wizdns").internals.query_cache_key;
-        const first = try keys.packet(1, 1, null, null, false, &query, transport);
+        const first = try @import("../../../support/cache_options.zig").key(null, "local", null, &query, transport);
         @memcpy(variant[0..first.len], first);
-        const second = try keys.packet(1, 1, null, null, false, &ordinary, transport);
+        const second = try @import("../../../support/cache_options.zig").key(null, "local", null, &ordinary, transport);
         try std.testing.expect(!std.mem.eql(u8, variant[0..first.len], second));
     }
 }

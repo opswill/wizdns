@@ -20,15 +20,23 @@ pub const QuestionPatch = struct {
     len: u16,
 };
 
-pub const INLINE_TTL_CAPACITY: usize = 64;
+// A root owner plus the fixed RR header consumes at least eleven bytes.
+pub const TtlOffsets = [dns.framing.MAX_PAYLOAD_BYTES / 11]u16;
 
 pub const Analysis = struct {
     classification: dns.response_classify.Classification,
-    ttl_count: usize,
+    ttl_offsets: []const u16,
     lifetime: u32,
     question_patch: QuestionPatch,
-    inline_ttls: [INLINE_TTL_CAPACITY]TtlField = undefined,
-    inline_ttls_complete: bool = false,
+
+    pub fn fillTtls(self: Analysis, packet: []const u8, min_ttl: u32, max_ttl: u32, out: []TtlField) void {
+        for (self.ttl_offsets, out) |offset, *dst| {
+            var ttl = std.mem.readInt(u32, packet[offset..][0..4], .big);
+            if (min_ttl != 0) ttl = @max(ttl, min_ttl);
+            if (max_ttl != 0) ttl = @min(ttl, max_ttl);
+            dst.* = .{ .offset = offset, .effective_ttl = ttl };
+        }
+    }
 };
 
 const ScanFacts = struct {
@@ -44,21 +52,19 @@ const ScanFacts = struct {
     has_cookie: bool = false,
 };
 
-pub fn analyze(response: []const u8, requested_type: u16, negative_max_ttl: u32) !Analysis {
+/// Layout is only valid for the unchanged upstream body. The result borrows offsets.
+pub fn analyze(response: []const u8, requested_type: u16, negative_max_ttl: u32, layout: ?dns.response_validation.Layout, offsets: *TtlOffsets) !Analysis {
+    if (response.len > dns.framing.MAX_PAYLOAD_BYTES) return error.UncacheableResponse;
     const header = try dns.parseHeader(response);
     if (header.qr == 0 or header.tc != 0 or header.opcode != 0 or header.qdcount != 1) return error.UncacheableResponse;
     if (dns.response_classify.isNeverCacheQtype(requested_type)) return error.UncacheableResponse;
 
     const question = (try firstQuestionPatch(response)) orelse return error.UncacheableResponse;
-    var inline_ttls: [INLINE_TTL_CAPACITY]TtlField = undefined;
-    var inline_written: usize = 0;
-    const facts = try scan(response, header, requested_type, .{
-        .fields = &inline_ttls,
-        .written = &inline_written,
-        .min_ttl = 0,
-        .max_ttl = 0,
-        .allow_overflow = true,
-    });
+    const answer_start = @as(usize, question.offset) + question.len + 4;
+    if (layout) |validated| {
+        if (validated.offsets[0] != answer_start or validated.opt.presence.cookie) return error.UncacheableResponse;
+    }
+    const facts = try scan(response, header, requested_type, answer_start, layout, offsets);
     if (facts.authenticated or facts.has_cookie) return error.UncacheableResponse;
 
     const effective_rcode = (@as(u16, facts.extended_rcode) << 4) | header.rcode;
@@ -82,41 +88,10 @@ pub fn analyze(response: []const u8, requested_type: u16, negative_max_ttl: u32)
 
     return .{
         .classification = classification,
-        .ttl_count = facts.ttl_count,
+        .ttl_offsets = offsets[0..facts.ttl_count],
         .lifetime = lifetime,
         .question_patch = question,
-        .inline_ttls = inline_ttls,
-        .inline_ttls_complete = facts.ttl_count == inline_written,
     };
-}
-
-/// Populates `out` from pre-collected raw TTL fields without rescanning `response`.
-pub fn clampTtlFields(raw: []const TtlField, min_ttl: u32, max_ttl: u32, out: []TtlField) void {
-    std.debug.assert(raw.len == out.len);
-    for (raw, out) |src, *dst| {
-        var ttl = src.effective_ttl;
-        if (min_ttl != 0) ttl = @max(ttl, min_ttl);
-        if (max_ttl != 0) ttl = @min(ttl, max_ttl);
-        dst.* = .{ .offset = src.offset, .effective_ttl = ttl };
-    }
-}
-
-pub fn fillTtlFields(
-    response: []const u8,
-    min_ttl: u32,
-    max_ttl: u32,
-    out: []TtlField,
-) !void {
-    const header = try dns.parseHeader(response);
-    var written: usize = 0;
-    _ = try scan(response, header, null, .{
-        .fields = out,
-        .written = &written,
-        .min_ttl = min_ttl,
-        .max_ttl = max_ttl,
-        .allow_overflow = false,
-    });
-    if (written != out.len) return error.InvalidTtlFieldCount;
 }
 
 pub fn patchTtls(packet: []u8, fields: []const TtlField, age_seconds: u64, stale_ttl: ?u32) void {
@@ -154,28 +129,22 @@ fn firstQuestionPatch(packet: []const u8) !?QuestionPatch {
     return .{ .offset = offset, .len = len };
 }
 
-const Fill = struct {
-    fields: []TtlField,
-    written: *usize,
-    min_ttl: u32,
-    max_ttl: u32,
-    allow_overflow: bool = false,
-};
-
 fn scan(
     response: []const u8,
     header: dns.DnsHeader,
-    requested_type: ?u16,
-    fill: ?Fill,
+    requested_type: u16,
+    answer_start: usize,
+    layout: ?dns.response_validation.Layout,
+    offsets: *TtlOffsets,
 ) !ScanFacts {
     var facts: ScanFacts = .{};
-    var pos = try dns.wire_scan.questionSectionEnd(response, header.qdcount);
+    var pos = answer_start;
 
     for (0..header.ancount) |_| {
         const rr = try dns.wire_scan.scanResourceRecord(response, &pos);
         if (rr.rtype == TYPE_OPT) return error.UncacheableResponse;
-        if (requested_type != null and rr.rtype == requested_type.?) facts.has_requested_answer = true;
-        try noteTtl(rr, &facts, fill);
+        if (rr.rtype == requested_type) facts.has_requested_answer = true;
+        try noteTtl(rr, &facts, offsets);
     }
     for (0..header.nscount) |_| {
         const rr = try dns.wire_scan.scanResourceRecord(response, &pos);
@@ -188,7 +157,7 @@ fn scan(
         } else if (rr.rtype == TYPE_NS) {
             facts.has_authority_ns = true;
         }
-        try noteTtl(rr, &facts, fill);
+        try noteTtl(rr, &facts, offsets);
     }
     for (0..header.arcount) |_| {
         const owner_is_root = pos < response.len and response[pos] == 0;
@@ -198,41 +167,32 @@ fn scan(
             facts.has_opt = true;
             const ttl = rr.ttl;
             facts.extended_rcode = @intCast(ttl >> 24);
+            if (layout) |validated| {
+                if (validated.opt.rdata_start != rr.rdata_start) return error.UncacheableResponse;
+                continue;
+            }
             var options = dns.edns.parser.OptionIterator.init(response[rr.rdata_start..rr.rdata_end]);
             while (try options.next()) |option| {
                 if (option.code == .COOKIE) facts.has_cookie = true;
             }
             continue;
         }
-        try noteTtl(rr, &facts, fill);
+        try noteTtl(rr, &facts, offsets);
     }
     if (pos != response.len) return error.TrailingPacketData;
     return facts;
 }
 
-fn noteTtl(rr: dns.wire_scan.ResourceRecordInfo, facts: *ScanFacts, fill: ?Fill) !void {
+fn noteTtl(rr: dns.wire_scan.ResourceRecordInfo, facts: *ScanFacts, offsets: *TtlOffsets) !void {
     // RFC 2181 treats high-bit TTLs as zero, so the full packet cannot be cached.
-    if (rr.ttl > std.math.maxInt(i32)) return error.UncacheableResponse;
+    if (rr.ttl > dns.response_record.MAX_TTL) return error.UncacheableResponse;
     const ttl_offset = std.math.cast(u16, rr.ttl_offset) orelse return error.UncacheableResponse;
     if (rr.rtype == TYPE_TSIG or rr.rtype == TYPE_SIG) {
         facts.authenticated = true;
     }
+    offsets[facts.ttl_count] = ttl_offset;
     facts.ttl_count += 1;
     facts.min_ttl = @min(facts.min_ttl, rr.ttl);
-    if (fill) |target| {
-        if (target.written.* >= target.fields.len) {
-            if (target.allow_overflow) return;
-            return error.InvalidTtlFieldCount;
-        }
-        var ttl = rr.ttl;
-        if (target.min_ttl != 0) ttl = @max(ttl, target.min_ttl);
-        if (target.max_ttl != 0) ttl = @min(ttl, target.max_ttl);
-        target.fields[target.written.*] = .{
-            .offset = ttl_offset,
-            .effective_ttl = ttl,
-        };
-        target.written.* += 1;
-    }
 }
 
 fn soaMinimum(packet: []const u8, start: usize, end: usize) !u32 {

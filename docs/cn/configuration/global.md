@@ -5,7 +5,7 @@
 | 子模块 | 作用 | 不配置时的行为 |
 |---|---|---|
 | `global.log` | 日志级别、输出目标与轮转策略 | 日志关闭 |
-| `global.cache` | packet / response DNS 报文缓存配置 | 两类缓存默认关闭；配置具体子字段并提供 `max_entries` 或 `max_size` 才启用 |
+| `global.cache` | 全局 DNS 报文缓存 | 默认关闭。设置 `max_entries` 或 `max_size` 启用 |
 | `global.metrics` | 暴露 `/metrics`、`/stats`、`/health` 管理接口 | 管理接口关闭 |
 
 ---
@@ -63,31 +63,17 @@
       "port": 9153
     },
     "cache": {
+      "max_size": 128,
+      "max_entries": 100000,
+      "max_entry_size": 65535,
+      "min_ttl": 0,
+      "max_ttl": 86400,
+      "negative_max_ttl": 300,
+      "stale_ttl": 300,
+      "stale_reply_ttl": 30,
+      "prefetch_threshold": 0.1,
       "refresh_concurrency": 2,
-      "packet": {
-        "max_entries": 40960,
-        "max_size": 64,
-        "max_entry_size": 4096,
-        "min_ttl": 120,
-        "max_ttl": 86400,
-        "negative_max_ttl": 600,
-        "stale_ttl": 300,
-        "prefetch_threshold": 0.1,
-        "stale_reply_ttl": 30,
-        "refresh_timeout_ms": 100
-      },
-      "response": {
-        "max_entries": 40960,
-        "max_size": 64,
-        "max_entry_size": 65535,
-        "min_ttl": 120,
-        "max_ttl": 86400,
-        "negative_max_ttl": 600,
-        "stale_ttl": 300,
-        "prefetch_threshold": 0.1,
-        "stale_reply_ttl": 30,
-        "refresh_timeout_ms": 100
-      }
+      "refresh_timeout_ms": 100
     }
   }
 }
@@ -107,5 +93,5 @@
 ### 相关文档
 
 - [日志配置（global.log）](/cn/configuration/log.md) — 日志级别、文件输出与轮转
-- [缓存配置（global.cache）](/cn/configuration/cache.md) — 两级报文缓存与调优
+- [缓存配置（global.cache）](/cn/configuration/cache.md) — 缓存与调优
 - [监控配置（global.metrics）](/cn/configuration/metrics.md) — Prometheus、`/stats` 与健康检查接口

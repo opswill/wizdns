@@ -176,14 +176,12 @@ pub fn formatJson(snapshot: metrics.MetricsSnapshot, writer: anytype) !void {
     try json_cache.writeCacheJson(snapshot, writer);
 
     if (snapshot.refresh) |refresh| {
-        try writer.print(",\"refresh\":{{\"queue_depth\":{d},\"active\":{d},\"queue_total\":{d},\"processed_total\":{d},\"rejected_total\":{d},\"coalesced_total\":{d}}}", .{
-            refresh.queue_depth,
-            refresh.active,
-            refresh.queue_total,
-            refresh.processed_total,
-            refresh.rejected_total,
-            refresh.coalesced_total,
-        });
+        try writer.writeAll(",\"refresh\":{");
+        inline for (@typeInfo(metrics.RefreshSnapshot).@"struct".field_names, 0..) |field, i| {
+            if (i != 0) try writer.writeAll(",");
+            try writer.print("\"" ++ field ++ "\":{d}", .{@field(refresh, field)});
+        }
+        try writer.writeAll("}");
     }
 
     try writer.writeAll(",\"rules\":{");

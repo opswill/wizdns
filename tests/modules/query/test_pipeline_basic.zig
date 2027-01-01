@@ -291,7 +291,7 @@ fn makeServer(name: []const u8, allocator: std.mem.Allocator, drivers: []async_d
 fn makeDispatcher(allocator: std.mem.Allocator, server: *upstreams.Server) !query_mod.Dispatcher {
     return .{
         .upstream = .{ .server = server },
-        .refresh_queue = try query_mod.RefreshQueue.init(std.testing.io, allocator, 8, 1),
+        .refresh_queue = try query_mod.RefreshQueue.init(std.testing.io, allocator, .{}),
         .allocator = allocator,
     };
 }
@@ -1105,10 +1105,8 @@ fn checkSecondPending(mode: enum { plain, cached, modified }) !void {
     defer dispatcher.refresh_queue.deinit();
 
     const options = @import("../../support/cache_options.zig").make(4, 1024 * 1024);
-    if (mode == .cached) dispatcher.packet_cache = try wizdns.cache.PacketCache.init(allocator, options);
-    defer if (dispatcher.packet_cache) |cache| cache.deinit();
-    if (mode == .cached) dispatcher.response_cache = try wizdns.cache.ResponseCache.init(allocator, options);
-    defer if (dispatcher.response_cache) |cache| cache.deinit();
+    if (mode == .cached) dispatcher.cache = try wizdns.cache.packet_store.PacketStore.init(allocator, options);
+    defer if (dispatcher.cache) |cache| cache.deinit();
 
     var upstream_map = std.StringHashMap(upstreams.Upstream).init(allocator);
     defer upstream_map.deinit();
@@ -1182,13 +1180,9 @@ fn checkSecondPending(mode: enum { plain, cached, modified }) !void {
         .pending_upstream => |pending| blk: {
             try std.testing.expectEqualStrings("u-operation-response-continue-next", pending.target.getName());
             const owned = op.pending_query.?;
-            if (mode == .cached) {
-                try std.testing.expectEqual(op.original_request.?.packet_cache_key.?.ptr, owned.packet_cache_key.?.ptr);
-                try std.testing.expectEqualSlices(u8, owned.storage, owned.response_cache_key.?);
-                const keys = wizdns.internals.query_cache_key;
-                _ = try keys.response(1, 1, "udp", "other", 1, query, .stream);
-                try std.testing.expectEqualSlices(u8, try keys.response(1, 1, "udp", pending.target.getName(), 1, query, .datagram), owned.response_cache_key.?);
-            } else if (mode == .plain) try std.testing.expectEqual(0, owned.storage.len);
+            if (mode != .modified) try std.testing.expectEqual(0, owned.storage.len);
+            try std.testing.expectEqual(mode == .cached, owned.cache_context != null);
+            if (mode == .cached) try std.testing.expectEqual(0, dispatcher.cache.?.stats().entries);
             if (mode == .modified) {
                 try std.testing.expectEqualSlices(u8, query, op.original_request.?.packet);
                 try std.testing.expectEqual(1, (try dns.parseHeader(pending.request.query_packet)).arcount);
@@ -1222,11 +1216,18 @@ fn checkSecondPending(mode: enum { plain, cached, modified }) !void {
         },
         else => return error.UnexpectedResult,
     }
+    if (dispatcher.cache) |store| {
+        try std.testing.expectEqual(1, store.stats().entries);
+        const key = try @import("../../support/cache_options.zig").key("udp", next_server.name, 1, query, .datagram);
+        const hit = (try store.lookup(key, query, wizdns.cache.policy_epoch.current(), allocator)).?;
+        defer allocator.free(hit.packet);
+        try std.testing.expectEqualSlices(u8, final.final_response.body.slice(), hit.packet);
+    }
     try std.testing.expectEqual(@as(usize, 0), first_driver.submit_count);
     try std.testing.expectEqual(@as(usize, 0), next_driver.submit_count);
 }
 
-test "query.pipeline: forwards request directly when no rules or caches are configured" {
+test "query.pipeline: forwards request directly when neither rules nor cache are configured" {
     const allocator = std.testing.allocator;
     var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 5 };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};

@@ -39,6 +39,7 @@
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `upstream` | `string` | 是 | 目标上游名称（必须引用已存在的 server 或 group） |
+| `cache` | `boolean` | 否 | 省略或 `true` 遵循全局配置。`false` 仅在本轮转发跳过读取、写入和刷新。 |
 
 ---
 
@@ -96,7 +97,7 @@
 | `answer` | `RR[]` | 否 | Answer Section 的 RR 列表 |
 | `authority` | `RR[]` | 否 | Authority Section 的 RR 列表 |
 | `additional` | `RR[]` | 否 | Additional Section 的 RR 列表 |
-| `ttl` | `integer` | 否 | 默认 TTL（当 RR 未指定 ttl 时使用，系统默认 `300`） |
+| `ttl` | `integer` | 否 | 默认 TTL（当 RR 未指定 ttl 时使用，系统默认 `300`），范围 0–2147483647 秒 |
 | `flags` | `object` | 否 | 响应 flags |
 
 `reply.flags`：
@@ -222,7 +223,7 @@
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `addr` | `string[]` | 仅用于响应阶段；可分别提供一个 IPv4 和一个 IPv6 地址，同族最多一个 |
-| `ttl` | `integer` | 覆盖被修改记录的 TTL |
+| `ttl` | `integer` | 覆盖被修改记录的 TTL，范围 0–2147483647 秒 |
 
 `modify.remove`：
 

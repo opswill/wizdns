@@ -118,19 +118,20 @@ fn buildOversizedSoaNameResponse(allocator: std.mem.Allocator, query: []const u8
 }
 
 test "wire.cache_packet: positive response records explicit TTL offsets" {
+    var offsets: cache_packet.TtlOffsets = undefined;
     const allocator = std.testing.allocator;
     const query = try buildDnsQuery(allocator, 1, "scan.example", 1);
     defer allocator.free(query);
     const response = try buildAResponse(allocator, query, 120);
     defer allocator.free(response);
 
-    const analysis = try cache_packet.analyze(response, 1, 300);
+    const analysis = try cache_packet.analyze(response, 1, 300, null, &offsets);
     try std.testing.expectEqual(.positive, analysis.classification);
-    try std.testing.expectEqual(@as(usize, 1), analysis.ttl_count);
+    try std.testing.expectEqual(@as(usize, 1), analysis.ttl_offsets.len);
     try std.testing.expectEqual(@as(u32, 120), analysis.lifetime);
 
     var fields: [1]cache_packet.TtlField = undefined;
-    try cache_packet.fillTtlFields(response, 0, 0, &fields);
+    analysis.fillTtls(response, 0, 0, &fields);
     try std.testing.expectEqual(@as(u16, @intCast(query.len + 6)), fields[0].offset);
     try std.testing.expectEqual(@as(u32, 120), fields[0].effective_ttl);
     var copy = try allocator.dupe(u8, response);
@@ -140,6 +141,7 @@ test "wire.cache_packet: positive response records explicit TTL offsets" {
 }
 
 test "wire.cache_packet: distinguishes RFC 2308 negative responses from referrals" {
+    var offsets: cache_packet.TtlOffsets = undefined;
     const allocator = std.testing.allocator;
     const query = try buildDnsQuery(allocator, 1, "negative.example", 1);
     defer allocator.free(query);
@@ -150,23 +152,24 @@ test "wire.cache_packet: distinguishes RFC 2308 negative responses from referral
     const referral = try buildReferral(allocator, query);
     defer allocator.free(referral);
 
-    const nx = try cache_packet.analyze(nxdomain, 1, 300);
+    const nx = try cache_packet.analyze(nxdomain, 1, 300, null, &offsets);
     try std.testing.expectEqual(.nxdomain, nx.classification);
     try std.testing.expectEqual(@as(u32, 60), nx.lifetime);
-    const no = try cache_packet.analyze(nodata, 1, 300);
+    const no = try cache_packet.analyze(nodata, 1, 300, null, &offsets);
     try std.testing.expectEqual(.nodata, no.classification);
     try std.testing.expectEqual(@as(u32, 45), no.lifetime);
-    try std.testing.expectError(error.UncacheableResponse, cache_packet.analyze(referral, 1, 300));
+    try std.testing.expectError(error.UncacheableResponse, cache_packet.analyze(referral, 1, 300, null, &offsets));
 }
 
 test "wire.cache_packet: complete negative packet expires with its shortest RR" {
+    var offsets: cache_packet.TtlOffsets = undefined;
     const allocator = std.testing.allocator;
     const query = try buildDnsQuery(allocator, 1, "alias.example", 1);
     defer allocator.free(query);
     const response = try buildCnameSoaResponse(allocator, query, 10, 60);
     defer allocator.free(response);
 
-    const analysis = try cache_packet.analyze(response, 1, 300);
+    const analysis = try cache_packet.analyze(response, 1, 300, null, &offsets);
     try std.testing.expectEqual(.nxdomain, analysis.classification);
     try std.testing.expectEqual(@as(u32, 10), analysis.lifetime);
 }
@@ -187,10 +190,10 @@ test "wire.cache_packet: cached negative SOA TTL honors the effective lifetime" 
             options.min_ttl = 300;
             options.max_ttl = case.max;
             options.negative_max_ttl = case.negative_max;
-            const cache = try wizdns.cache.ResponseCache.init(allocator, options);
+            const cache = try wizdns.cache.packet_store.PacketStore.init(allocator, options);
             defer cache.deinit();
-            try std.testing.expect(try cache.store("negative", response, 1, 1));
-            const hit = try cache.lookup("negative", query, 1, allocator) orelse return error.TestExpectedCacheHit;
+            try std.testing.expect(try cache.store("negative", response, 1, .{ .policy_epoch = wizdns.cache.policy_epoch.current() }));
+            const hit = try cache.lookup("negative", query, wizdns.cache.policy_epoch.current(), allocator) orelse return error.TestExpectedCacheHit;
             defer allocator.free(hit.packet);
             const ttl = std.mem.readInt(u32, hit.packet[query.len + 6 ..][0..4], .big);
             try std.testing.expect(ttl > 0 and ttl <= case.expected);
@@ -200,16 +203,18 @@ test "wire.cache_packet: cached negative SOA TTL honors the effective lifetime" 
 }
 
 test "wire.cache_packet: rejects oversized SOA names through shared wire limits" {
+    var offsets: cache_packet.TtlOffsets = undefined;
     const allocator = std.testing.allocator;
     const query = try buildDnsQuery(allocator, 1, "negative.example", 1);
     defer allocator.free(query);
     const response = try buildOversizedSoaNameResponse(allocator, query);
     defer allocator.free(response);
 
-    try std.testing.expectError(error.InvalidSoa, cache_packet.analyze(response, 1, 300));
+    try std.testing.expectError(error.InvalidSoa, cache_packet.analyze(response, 1, 300, null, &offsets));
 }
 
 test "wire.cache_packet: excludes OPT pseudo TTL and rejects TSIG" {
+    var offsets: cache_packet.TtlOffsets = undefined;
     const allocator = std.testing.allocator;
     const query = try buildDnsQuery(allocator, 1, "opt.example", 1);
     defer allocator.free(query);
@@ -225,8 +230,8 @@ test "wire.cache_packet: excludes OPT pseudo TTL and rejects TSIG" {
     std.mem.writeInt(u16, opt[base.len + 3 ..][0..2], 1232, .big);
     std.mem.writeInt(u32, opt[base.len + 5 ..][0..4], 0x00008000, .big);
     std.mem.writeInt(u16, opt[base.len + 9 ..][0..2], 0, .big);
-    const analysis = try cache_packet.analyze(opt, 1, 300);
-    try std.testing.expectEqual(@as(usize, 1), analysis.ttl_count);
+    const analysis = try cache_packet.analyze(opt, 1, 300, null, &offsets);
+    try std.testing.expectEqual(@as(usize, 1), analysis.ttl_offsets.len);
 
     const cookie = try allocator.alloc(u8, base.len + 23);
     defer allocator.free(cookie);
@@ -238,7 +243,9 @@ test "wire.cache_packet: excludes OPT pseudo TTL and rejects TSIG" {
     std.mem.writeInt(u32, cookie[base.len + 5 ..][0..4], 0, .big);
     std.mem.writeInt(u16, cookie[base.len + 9 ..][0..2], 12, .big);
     cookie[base.len + 11 ..][0..12].* = .{ 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8 };
-    try std.testing.expectError(error.UncacheableResponse, cache_packet.analyze(cookie, 1, 300));
+    try std.testing.expectError(error.UncacheableResponse, cache_packet.analyze(cookie, 1, 300, null, &offsets));
+    const validated = try wizdns.wire.dns.response_validation.inspect(cookie, null);
+    try std.testing.expectError(error.UncacheableResponse, cache_packet.analyze(cookie, 1, 300, validated.layout, &offsets));
 
     var tsig = try allocator.alloc(u8, base.len + 11);
     defer allocator.free(tsig);
@@ -249,5 +256,30 @@ test "wire.cache_packet: excludes OPT pseudo TTL and rejects TSIG" {
     std.mem.writeInt(u16, tsig[base.len + 3 ..][0..2], 255, .big);
     std.mem.writeInt(u32, tsig[base.len + 5 ..][0..4], 0, .big);
     std.mem.writeInt(u16, tsig[base.len + 9 ..][0..2], 0, .big);
-    try std.testing.expectError(error.UncacheableResponse, cache_packet.analyze(tsig, 1, 300));
+    try std.testing.expectError(error.UncacheableResponse, cache_packet.analyze(tsig, 1, 300, null, &offsets));
+}
+
+test "one scan covers a large answer and produces identical TTLs with a validated layout" {
+    const a = std.testing.allocator;
+    const query = try buildDnsQuery(a, 1, "large.test", 1);
+    defer a.free(query);
+    const base = try buildAResponse(a, query, 60);
+    defer a.free(base);
+    const count = 512;
+    const packet = try a.alloc(u8, query.len + count * 16);
+    defer a.free(packet);
+    @memcpy(packet[0..query.len], base[0..query.len]);
+    std.mem.writeInt(u16, packet[6..8], count, .big);
+    for (0..count) |i| @memcpy(packet[query.len + 16 * i ..][0..16], base[query.len..]);
+    const checked = try wizdns.wire.dns.response_validation.inspect(packet, null);
+    for ([_]?wizdns.wire.dns.response_validation.Layout{ null, checked.layout }) |layout| {
+        var offsets: cache_packet.TtlOffsets = undefined;
+        const analysis = try cache_packet.analyze(packet, 1, 300, layout, &offsets);
+        var fields: [count]cache_packet.TtlField = undefined;
+        analysis.fillTtls(packet, 0, 30, &fields);
+        for (fields, 0..) |field, i| {
+            try std.testing.expectEqual(query.len + 16 * i + 6, field.offset);
+            try std.testing.expectEqual(30, field.effective_ttl);
+        }
+    }
 }

@@ -292,6 +292,9 @@ pub fn modifyRdata(
     new_ttl: ?u32, // Null preserves the original TTL.
     allocator: std.mem.Allocator,
 ) ![]u8 {
+    if (new_ttl) |ttl| {
+        if (ttl > @import("response_record.zig").MAX_TTL) return error.InvalidTTL;
+    }
     var new_ip4: ?[4]u8 = null;
     var new_ip6: ?[16]u8 = null;
     if (new_addrs) |addrs| {

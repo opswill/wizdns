@@ -185,6 +185,16 @@ pub const RefreshSnapshot = struct {
     processed_total: u64 = 0,
     rejected_total: u64 = 0,
     coalesced_total: u64 = 0,
+    payload_bytes: u64 = 0,
+    peak_payload_bytes: u64 = 0,
+    payload_limit_bytes: u64 = 0,
+    payload_rejected_total: u64 = 0,
+    stored_total: u64 = 0,
+    superseded_total: u64 = 0,
+    uncacheable_total: u64 = 0,
+    timeout_total: u64 = 0,
+    canceled_total: u64 = 0,
+    failed_total: u64 = 0,
 };
 
 pub const RuleHitSnapshot = struct {
@@ -283,8 +293,7 @@ pub const MetricsSnapshot = struct {
     refresh: ?RefreshSnapshot = null,
     rules: RulesSnapshot,
     actions: ActionsSnapshot,
-    cache_packet: ?cache_mod.packet_store.Stats = null,
-    cache_response: ?cache_mod.packet_store.Stats = null,
+    cache: ?cache_mod.packet_store.Stats = null,
     // The slice and every domain string are owned by this snapshot.
     top_domains: []TopDomainEntry,
 

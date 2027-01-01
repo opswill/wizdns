@@ -103,7 +103,7 @@ flowchart TD
 **Response phase binding**:
 
 - The response phase evaluates only the `response` section of the rule matched during the request phase, never other rules' response sections.
-- A response-phase `continue` discards the current response and resumes request matching at the next rule. Later rules can reply, reject, or forward. Another upstream query is needed only when forwarding without a response cache hit.
+- A response-phase `continue` discards the current response and resumes request matching at the next rule. Later rules can reply, reject, or forward. Another upstream query is needed only when forwarding without a cache hit.
 
 ---
 

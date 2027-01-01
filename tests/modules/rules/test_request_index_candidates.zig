@@ -200,7 +200,6 @@ fn checkPredicates(mem: std.mem.Allocator) !void {
     };
     var engine = try wiz.rules.RuleEngine.init(&rules, null, mem);
     defer engine.deinit();
-    try std.testing.expect(engine.predicates.vary_by_source);
     const ip_node = engine.predicates.request_steps.items[0].root_node;
     const addr_idx = engine.predicates.request_nodes.items[ip_node].source_addr;
     const split = engine.predicates.addr_matchers.items[addr_idx].split_ranges.?;

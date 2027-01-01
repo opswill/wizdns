@@ -23,13 +23,5 @@ pub fn snapshotResourceMetrics(ctx: *anyopaque, allocator: std.mem.Allocator) an
 
 pub fn snapshotRefreshMetrics(ctx: *anyopaque) metrics.RefreshSnapshot {
     const queue: *query_mod.RefreshQueue = @ptrCast(@alignCast(ctx));
-    const stats = queue.snapshotStats();
-    return .{
-        .queue_depth = stats.depth,
-        .active = stats.active,
-        .queue_total = stats.queue_total,
-        .processed_total = stats.processed_total,
-        .rejected_total = stats.rejected_total,
-        .coalesced_total = stats.coalesced_total,
-    };
+    return queue.snapshotStats();
 }

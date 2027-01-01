@@ -15,7 +15,7 @@
 - `addr_list`：IP/CIDR 列表（IPv4、IPv6、CIDR）。
 - `sing_box`：sing-box SRS 二进制规则集，保留嵌套 AND/OR 和取反语义；显式空 IP 集合不会退化为无条件规则。变长整数超出 64 位或 10 字节、紧凑索引树结构不完整、声明规则之后仍有解压内容或 zlib Adler-32 校验失败时拒绝加载。
 - `adguard`：AdGuard DNS 规则格式。
-- `zone_file`：Zone 文件；`$ORIGIN` 和 `$TTL` 各接受一个参数，多余参数会导致加载失败。TXT 保留引号内空白，支持反斜杠转义和三位十进制字节转义，多段文本按顺序拼接。
+- `zone_file`：Zone 文件；`$ORIGIN` 和 `$TTL` 各接受一个参数，多余参数会导致加载失败。TXT 保留引号内空白，支持反斜杠转义和三位十进制字节转义，多段文本按顺序拼接。 `$TTL` 和记录 TTL 的范围为 0–2147483647 秒。
 
 名称按文件格式分词后解析。`hosts`、`zone_file` 和 `domain_list` 中的 `a\.b.test` 与 `a\046b.test` 等价。分词符可用十进制转义，例如空格写成 `\032`。Zone 的相对名称在拼接 `$ORIGIN` 前必须有完整的转义。
 

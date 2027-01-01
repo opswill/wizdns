@@ -420,3 +420,12 @@ test "config.parser: DNS name escapes are compiled once and keywords stay litera
     defer invalid.deinit();
     try std.testing.expectError(error.InvalidDomainName, parser.parseRequestMatch(invalid.value, std.testing.allocator, "request.match"));
 }
+
+test "response rewrite rejects the reserved TTL bit" {
+    const allocator = std.testing.allocator;
+    var input = try parseJsonValue(allocator,
+        \\{"set":{"rdata":{"ttl":2147483648}}}
+    );
+    defer input.deinit();
+    try std.testing.expectError(error.InvalidTTL, parser.parseModifyAction(input.value, allocator, "modify"));
+}

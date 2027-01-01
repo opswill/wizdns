@@ -99,8 +99,7 @@ pub fn snapshot(self: anytype, allocator: std.mem.Allocator) !snapshots.MetricsS
             .modify = self.action_modify_total.load(.monotonic),
             .continue_count = self.action_continue_total.load(.monotonic),
         },
-        .cache_packet = if (self.packet_cache) |cache| cache.stats() else null,
-        .cache_response = if (self.response_cache) |cache| cache.stats() else null,
+        .cache = if (self.cache) |cache| cache.stats() else null,
         .top_domains = top_domains,
     };
 }

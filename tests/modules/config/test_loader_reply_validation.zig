@@ -259,3 +259,12 @@ test "config.loader: reply record missing name defaults to runtime qname" {
     const record = parsed.value.rules[0].response.?[0].actions[0].reply.answer.?[0];
     try std.testing.expectEqual(@as(usize, 0), record.name.len);
 }
+
+test "reply defaults and individual records enforce the DNS TTL range" {
+    try std.testing.expectError(error.InvalidReplyTtlValue, loadReply(std.testing.allocator,
+        \\{"rcode":"NOERROR","ttl":2147483648}
+    ));
+    try std.testing.expectError(error.InvalidReplyRecordTtlValue, loadReply(std.testing.allocator,
+        \\{"rcode":"NOERROR","answer":[{"type":"A","ttl":2147483648,"data":"192.0.2.1"}]}
+    ));
+}

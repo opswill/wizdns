@@ -170,6 +170,7 @@ pub const RuleEngine = struct {
                         .modified_packet = outcome.modified_packet,
                         .matched_rule_index = candidate.rule_index,
                         .forward_target_index = outcome.forward_target_index,
+                        .cache_allowed = outcome.cache_allowed,
                     };
                 }
             }

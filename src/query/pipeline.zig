@@ -14,14 +14,9 @@ pub const Dispatcher = struct {
     resolved_forward_targets: []const ?Upstream = &.{},
     rules_engine: ?*rules_engine_mod.RuleEngine = null,
 
-    packet_cache: ?*@import("../cache/mod.zig").PacketCache = null,
-    response_cache: ?*@import("../cache/mod.zig").ResponseCache = null,
+    cache: ?*@import("../cache/mod.zig").packet_store.PacketStore = null,
     refresh_queue: refresh_queue_mod.RefreshQueue,
     allocator: std.mem.Allocator,
-
-    pub fn variesBySource(self: *const Dispatcher) bool {
-        return if (self.rules_engine) |engine| engine.predicates.vary_by_source else false;
-    }
 
     /// Executes request rules from the requested continuation point.
     pub fn evaluateRequestPhase(

@@ -28,6 +28,7 @@ pub fn writeSection(
 ) !usize {
     var out_pos = start_pos;
     for (records) |*record| {
+        if (record.ttl > record_model.MAX_TTL) return error.InvalidTTL;
         if (all_question_owners or canUseQuestionNamePointer(record.name, question_name)) {
             std.mem.writeInt(u16, response[out_pos..][0..2], framing.QUESTION_NAME_POINTER, .big);
             out_pos += 2;

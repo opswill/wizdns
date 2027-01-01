@@ -11,7 +11,7 @@ WizDNS is written in Zig (minimum version in `build.zig.zon`, currently `0.17.1`
 | `app` | Startup orchestration, lifecycle, and wiring; no `global` container; metrics live in `observability/metrics_registry.zig`, caches are injected into `query.Dispatcher` by `app/cache_runtime.zig` |
 | `config` | Config DTOs, JSON loading, rule compilation, and validation; does not execute rules |
 | `ingress` | Inbound listeners, connection/session lifecycle, request parsing, and response writing |
-| `query` | Full query pipeline: validation, caches, request rules, upstream submission, response rules, cache writes, and refresh orchestration |
+| `query` | Full query pipeline: validation, request rules, post-routing cache lookup, upstream submission, response rules, cache writes, and refresh orchestration |
 | `rules` | Request/response matching and `mark` / `continue` / `reject` / `modify` / `reply` actions |
 | `upstream` | Upstream targets, groups, scheduling strategies, budgets, circuit breakers, and resolver entry points |
 | `outbound` | Outbound DNS/HTTP clients; free of rule, cache, or listener semantics |
@@ -19,7 +19,7 @@ WizDNS is written in Zig (minimum version in `build.zig.zon`, currently `0.17.1`
 | `transport` | TLS, SOCKS5, QUIC, and generic I/O; no DNS business logic |
 | `runtime` | Queues, pollers, arenas, shutdown primitives; `runtime/listener/` holds only cross-protocol listener runtime primitives |
 | `resources` | `source fetch -> format decode -> index build -> snapshot publish -> query match` |
-| `cache` | Shared packet store, TTL, CLOCK eviction, and stats for Packet/Response Caches; hit stage, keys, rule context, and refresh orchestration live in `query` |
+| `cache` | DNS packet storage, TTL, CLOCK eviction and stats; hit stage, keys, rule context, and refresh orchestration live in `query` |
 | `observability` | Logger, metrics, formatting, and telemetry |
 | `platform` | Cross-platform compat layer and third-party C bindings |
 
@@ -97,9 +97,9 @@ flowchart LR
 - Outbound clients are strictly **fail-fast** on connection, HTTP, QUIC, stream, timeout, or empty-response errors; retries, failover, racing, and circuit breaking belong in `upstream` groups and policies.
 - Inputs crossing owner loops must be copied/owned; DNS responses transfer ownership via `ResponseBody` and `ResponseBody.moveFrom()`; cancellations and completions pass through generation gates so stale completions are freed and dropped safely.
 
-### Rules, Resources, and Two-Layer Caching
-- `packet` cache matches before rules and skips all rules, resources, and upstreams (incompatible with request `time_range`). `response` cache matches after request rules and routing. Both share DNS packet storage, decrement TTLs on hit, and restore the transaction ID and Question casing.
-- `resources` and `rules` do not keep separate result caches; resource reloads invalidate stale `packet` cache entries via policy epochs.
+### Rules, Resources, and DNS Caching
+- Request rules and routing run before lookup by effective query, listener, logical upstream and rule group. Hits restore TXID and Question case and age TTLs. Only final forwarded answers are stored. Response `continue` selects a new route.
+- `resources` and `rules` do not keep separate result caches; resource reloads invalidate stale cache entries via policy epochs.
 
 ### Memory, Errors, and Logging
 - Pass `std.mem.Allocator` explicitly, roll back partial initialization with `errdefer`, and treat failure/shutdown paths with the same rigor as success paths.

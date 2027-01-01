@@ -11,7 +11,7 @@ WizDNS 使用 Zig（最低版本见 `build.zig.zon`，当前 `0.17.1`）编写�
 | `app` | 启动编排、生命周期与配置装配；不设 `global` 容器；metrics 归 `observability/metrics_registry.zig`，cache 由 `app/cache_runtime.zig` 注入 `query.Dispatcher` |
 | `config` | 配置 DTO、JSON 加载、规则编译与业务校验；不执行规则 |
 | `ingress` | 入站 listener、连接/session 生命周期、请求解析与响应写回 |
-| `query` | 完整查询流水线：校验、缓存、请求规则、上游调用、响应规则、缓存写入与刷新编排 |
+| `query` | 完整查询流水线：校验、请求规则、路由后缓存查找、上游调用、响应规则、缓存写入与刷新编排 |
 | `rules` | 请求/响应匹配及 `mark` / `continue` / `reject` / `modify` / `reply` 动作 |
 | `upstream` | 上游目标、分组、调度策略、预算、熔断与 resolver 入口 |
 | `outbound` | 出站 DNS/HTTP client；不含规则、缓存或 listener 语义 |
@@ -19,7 +19,7 @@ WizDNS 使用 Zig（最低版本见 `build.zig.zon`，当前 `0.17.1`）编写�
 | `transport` | TLS、SOCKS5、QUIC 与通用 I/O；不执行 DNS 业务 |
 | `runtime` | 队列、poller、arena、shutdown 等基础机制；`runtime/listener/` 仅放跨协议复用的 listener runtime |
 | `resources` | `source fetch -> format decode -> index build -> snapshot publish -> query match` |
-| `cache` | Packet/Response Cache 共用 packet store、TTL、CLOCK 驱逐与统计；命中阶段、key、规则上下文与 refresh 编排归 `query` |
+| `cache` | 统一 DNS 报文存储、TTL、CLOCK 驱逐与统计；命中阶段、key、规则上下文与 refresh 编排归 `query` |
 | `observability` | logger、metrics、格式化与观测数据 |
 | `platform` | 跨平台 compat 与第三方 C bindings |
 
@@ -97,9 +97,9 @@ flowchart LR
 - 出站 client 对连接、HTTP、QUIC、stream、超时和空响应保持 **fail-fast**，不做请求级重试或隐藏回退；高可用、故障切换、竞速与熔断统一由 `upstream` 组的策略层处理。
 - 跨 owner 线程传递的输入须拥有独立生命周期；响应体统一使用 `ResponseBody` 与 `ResponseBody.moveFrom()` 转移所有权；cancel 与 completion 经 generation gate 门控，迟到结果只释放并丢弃。
 
-### 规则、资源与双层缓存
-- `packet` 缓存在规则执行前命中，跳过全部规则、资源与上游（禁止与请求 `time_range` 同配）；`response` 缓存在请求规则与路由之后命中。两者共用 DNS packet 存储，命中时递减 TTL 并恢复事务 ID 与 Question 大小写。
-- `resources` 与 `rules` 不维护独立结果缓存；资源重载通过 policy epoch 使旧的 `packet` 缓存条目失效。
+### 规则、资源与 DNS 缓存
+- 请求规则与路由每次执行。按有效查询、监听器、逻辑上游和规则组查一次缓存，命中恢复 TXID 和 Question 大小写并递减 TTL。只有最终转发答复可写入，响应 `continue` 重新选路。
+- `resources` 与 `rules` 不维护独立结果缓存；资源重载通过 policy epoch 使旧缓存条目失效。
 
 ### 内存、错误与日志
 - 内存分配显式传递 `std.mem.Allocator`，部分初始化路径必须使用 `errdefer` 完整回滚，失败与关闭路径与成功路径同等重要。

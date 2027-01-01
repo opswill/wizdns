@@ -81,7 +81,7 @@ curl http://127.0.0.1:9153/stats
 - Upstream Group：请求数与成员选中次数
 - Rule / Action：规则命中、request/response phase 统计、forward/reject/drop/reply/modify/continue
 - Logger：队列容量、水位、丢弃、慢 sink 和文件写入错误
-- Cache / Resource / Refresh：Packet Cache、Response Cache、资源更新、刷新队列
+- Cache / Resource / Refresh：DNS 缓存、资源更新、刷新队列
 - Top Domains：仅在 `/stats` 可见，避免为 Prometheus 引入高基数域名标签；查询量来自采样估算，适合排序和趋势排查，不作为精确计费数据
 
 `wizdns_process_threads` 与 `/stats` 的 `server.threads` 在 Linux、macOS、Windows 上读取操作系统报告的当前进程线程数，不从 listener worker 配置推算。线程取数失败时导出值保留为零，不表示进程没有线程。
@@ -158,6 +158,12 @@ QUIC 的入口队列和查询完成队列按 listener 聚合，容量不会随 W
 - 对应的 `*_exhausted_total`、`rejected_*` 或 日志输出错误计数可定位回压和输出故障。
 
 ---
+
+#### 缓存与刷新指标
+
+启用时 `/stats` 提供一个 `cache` 对象。Prometheus 使用 `wizdns_cache_` 前缀，计数器以 `_total` 结尾。`hits`、`misses` 按实际查找计数，`bypasses` 单列。`hit_rate` 在 JSON 中为百分比字符串，在 Prometheus 中为 0–1 比例。命中交付最终答复，但同一请求可能因 `continue` 已经回源。`uncacheable` 统计拒绝存储的答复，`allocation_failures` 统计缓存分配失败。
+
+开启过期返回或预取时，`refresh`（Prometheus 前缀 `wizdns_refresh_`）提供排队与活动数量、载荷字节数 `payload_bytes` 和峰值 `peak_payload_bytes`。`processed_total` 为出队数。终态分别为 `stored_total`、`superseded_total`（路由、版本、代次变化或策略终止）、`uncacheable_total`、`timeout_total`、`canceled_total` 和 `failed_total`。 `payload_limit_bytes` 为载荷上限，`payload_rejected_total` 仅统计因载荷超限拒绝的入队，已计入 `rejected_total`。
 
 #### 六、Prometheus 与 /stats 的区别
 

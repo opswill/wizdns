@@ -262,13 +262,10 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
         engine.deinit();
     };
 
-    var caches = try cache_runtime.CacheRuntime.init(allocator, cfg.global, metrics_collector);
-    defer caches.deinit();
+    var cache = try cache_runtime.CacheRuntime.init(allocator, cfg.global, metrics_collector);
+    defer cache.deinit();
 
-    const refresh_capacity = runtime_limits.refreshQueueCapacity(caches.refresh_concurrency);
-    if (caches.packet != null) {
-        logger.info(SCOPE, "Packet Cache key plan: listener=true source={any} query_variant=true", .{if (rules_engine) |*engine| engine.predicates.vary_by_source else false});
-    }
+    const refresh_budget = runtime_limits.refreshBudget(cache.refresh_concurrency);
 
     const resolved_forward_targets: []?upstream.Upstream = if (rules_engine) |*engine| blk: {
         const names = engine.predicates.forward_targets.items;
@@ -284,13 +281,12 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
         .upstream_map = &upstream_map,
         .resolved_forward_targets = resolved_forward_targets,
         .rules_engine = if (rules_engine) |*engine| engine else null,
-        .packet_cache = caches.packet,
-        .response_cache = caches.response,
-        .refresh_queue = try query_mod.RefreshQueue.init(io, allocator, refresh_capacity, caches.refresh_concurrency),
+        .cache = cache.store,
+        .refresh_queue = try query_mod.RefreshQueue.init(io, allocator, refresh_budget),
         .allocator = allocator,
     };
     if (metrics_collector) |collector| {
-        collector.attachRefreshSource(&dispatcher.refresh_queue, metrics_sources.snapshotRefreshMetrics);
+        if (cache.refresh_concurrency != 0) collector.attachRefreshSource(&dispatcher.refresh_queue, metrics_sources.snapshotRefreshMetrics);
     }
     defer {
         if (metrics_collector) |collector| collector.detachRefreshSource();
@@ -339,7 +335,7 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
     logger.debug(SCOPE, "进入主事件循环", .{});
     var exit_reason: []const u8 = "signal.stop_requested";
     while (!platform.compat.signal.shouldStop()) {
-        if (caches.refresh_concurrency != 0) {
+        if (cache.refresh_concurrency != 0) {
             query_mod.processRefreshQueue(&dispatcher);
         }
 

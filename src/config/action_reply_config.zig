@@ -83,7 +83,7 @@ pub fn parseReplyAction(rep: std.json.Value, allocator: std.mem.Allocator, actio
             return error.InvalidReplyTtlType;
         }
         const n = ttl_val.integer;
-        if (n < 0 or n > std.math.maxInt(u32)) {
+        if (n < 0 or n > response_record.MAX_TTL) {
             var pbuf2: [common.MAX_PATH_BUF]u8 = undefined;
             common.reportLoadError(SCOPE, common.formatPath(&pbuf2, reply_path, "ttl", .{}), "超出范围", .{});
             return error.InvalidReplyTtlValue;
@@ -229,7 +229,7 @@ fn parseReplyRecord(val: std.json.Value, allocator: std.mem.Allocator, path: []c
             return error.InvalidReplyRecordTtlType;
         }
         const n = ttl_val.integer;
-        if (n < 0 or n > std.math.maxInt(u32)) {
+        if (n < 0 or n > response_record.MAX_TTL) {
             var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
             common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "ttl", .{}), "超出范围", .{});
             return error.InvalidReplyRecordTtlValue;

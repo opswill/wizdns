@@ -39,7 +39,7 @@ test "case: mixed listener admission precedes cache rules and continuations with
         try tls.writeDefaultTlsFixtures(&tmp);
         const metrics_port = try process.pickEphemeralTcpPort();
         const cfg = try a.print(
-            \\{{"global":{{"log":{{"level":"info","output":"dns.log"}},"metrics":{{"address":"127.0.0.1","port":{d}}},"cache":{{"response":{{"max_entries":128}}}}}},
+            \\{{"global":{{"log":{{"level":"info","output":"dns.log"}},"metrics":{{"address":"127.0.0.1","port":{d}}},"cache":{{"max_entries":128}}}},
             \\"listeners":[{{"name":"mixed","protocol":"doh","address":"127.0.0.1","port":{d},"worker_count":{d},"query_concurrency":5,"tls":{{"cert_file":"server.crt","key_file":"server.key","alpn_protocols":["http/1.1","h2","h3"]}}}},
             \\{{"name":"other","protocol":"{s}","address":"127.0.0.1","port":0,"worker_count":{d},"query_concurrency":1{s}}}],
             \\"upstreams":[{{"server":{{"name":"pending","protocol":"udp","address":"127.0.0.1","port":{d},"query_concurrency":8,"timeout":60000}}}},
@@ -114,7 +114,7 @@ test "case: mixed listener admission precedes cache rules and continuations with
         defer before.deinit();
         const initial = before.value.object.get("listeners").?.object.get("mixed").?.object.get("connections").?.object.get("runtime").?.object;
         try std.testing.expectEqual(5, initial.get("inflight_jobs").?.integer);
-        try std.testing.expectEqual(1, before.value.object.get("cache").?.object.get("response").?.object.get("hits").?.integer);
+        try std.testing.expectEqual(1, before.value.object.get("cache").?.object.get("hits").?.integer);
         const names = [_][]const u8{ "cache", "reply", "reject", "drop", "request", "response", "forward", "failover", "race" };
         for (drivers) |driver| for (names, 0..) |name, i| {
             const domain = try a.print("{s}.budget.test", .{name});
@@ -131,7 +131,7 @@ test "case: mixed listener admission precedes cache rules and continuations with
         try std.testing.expectEqual(@as(i64, 3 * names.len), load.get("admission_rejected_ingress_queue").?.integer);
         try std.testing.expectEqual(0, load.get("admission_rejected_connections").?.integer);
         try std.testing.expectEqual(before.value.object.get("rules").?.object.get("total_evaluations").?.integer, overloaded.value.object.get("rules").?.object.get("total_evaluations").?.integer);
-        try std.testing.expectEqual(1, overloaded.value.object.get("cache").?.object.get("response").?.object.get("hits").?.integer);
+        try std.testing.expectEqual(1, overloaded.value.object.get("cache").?.object.get("hits").?.integer);
         const other_driver = try runtime.client_factory.createAsyncDriver(std.testing.io, a, .{
             .protocol = switch (spec.client) {
                 inline else => |client| @field(Protocol, @tagName(client)),
@@ -208,7 +208,7 @@ test "case: mixed listener admission precedes cache rules and continuations with
         try std.testing.expectEqual(1, other_runtime.get("admission_hard_active_units").?.integer);
         try std.testing.expectEqual(0, other_runtime.get("admission_rejected_ingress_queue").?.integer);
         try std.testing.expectEqual(0, other_runtime.get("admission_rejected_connections").?.integer);
-        try std.testing.expectEqual(2, after.value.object.get("cache").?.object.get("response").?.object.get("hits").?.integer);
+        try std.testing.expectEqual(2, after.value.object.get("cache").?.object.get("hits").?.integer);
         const upstreams = after.value.object.get("upstreams").?.object;
         try std.testing.expectEqual(6, upstreams.get("pending").?.object.get("queries").?.integer);
         try std.testing.expectEqual(6, upstreams.get("ready").?.object.get("queries").?.integer);

@@ -26,7 +26,7 @@ test "config.validator: cache min_ttl cannot exceed max_ttl" {
     const allocator = std.testing.allocator;
 
     const cfg = config.types.Config{
-        .global = .{ .cache = .{ .response = .{ .max_entries = 128, .min_ttl = 600, .max_ttl = 300 } } },
+        .global = .{ .cache = .{ .max_entries = 128, .min_ttl = 600, .max_ttl = 300 } },
         .listeners = &[_]config.types.Listener{minimalListener(53571)},
         .upstreams = &[_]config.types.Upstream{upstreamServer("u1", "127.0.0.1", 53)},
     };
@@ -37,32 +37,25 @@ test "config.validator: cache min_ttl cannot exceed max_ttl" {
 test "config.validator: cache prefetch_threshold must be within range" {
     const allocator = std.testing.allocator;
 
-    {
-        const cfg = config.types.Config{
-            .global = .{ .cache = .{ .response = .{ .max_entries = 128, .prefetch_threshold = -0.1 } } },
-            .listeners = &[_]config.types.Listener{minimalListener(53572)},
-            .upstreams = &[_]config.types.Upstream{upstreamServer("u1", "127.0.0.1", 53)},
-        };
-
+    var cfg = config.types.Config{
+        .global = .{ .cache = .{ .max_entries = 128 } },
+        .listeners = &[_]config.types.Listener{minimalListener(53572)},
+        .upstreams = &[_]config.types.Upstream{upstreamServer("u1", "127.0.0.1", 53)},
+    };
+    for ([_]f64{ -0.1, 0, 1.5 }) |threshold| {
+        cfg.global.?.cache.?.prefetch_threshold = threshold;
         try std.testing.expectError(error.InvalidPrefetchThreshold, config.validator.validate(&cfg, allocator));
     }
-
-    {
-        const cfg = config.types.Config{
-            .global = .{ .cache = .{ .response = .{ .max_entries = 128, .prefetch_threshold = 1.5 } } },
-            .listeners = &[_]config.types.Listener{minimalListener(53573)},
-            .upstreams = &[_]config.types.Upstream{upstreamServer("u1", "127.0.0.1", 53)},
-        };
-
-        try std.testing.expectError(error.InvalidPrefetchThreshold, config.validator.validate(&cfg, allocator));
-    }
+    cfg.global.?.cache.?.prefetch_threshold = 1;
+    cfg.global.?.cache.?.stale_ttl = 0;
+    try std.testing.expectError(error.InvalidCacheTtlRange, config.validator.validate(&cfg, allocator));
 }
 
 test "config.validator: enabled cache object requires at least one capacity limit" {
     const allocator = std.testing.allocator;
 
     const cfg = config.types.Config{
-        .global = .{ .cache = .{ .response = .{} } },
+        .global = .{ .cache = .{ .min_ttl = 1 } },
         .listeners = &[_]config.types.Listener{minimalListener(53577)},
         .upstreams = &[_]config.types.Upstream{upstreamServer("u1", "127.0.0.1", 53)},
     };
@@ -70,30 +63,30 @@ test "config.validator: enabled cache object requires at least one capacity limi
     try std.testing.expectError(error.InvalidCacheSize, config.validator.validate(&cfg, allocator));
 }
 
-test "config.validator: packet cache rejects request time ranges" {
+test "config.validator: cache accepts request time ranges" {
     const allocator = std.testing.allocator;
     const windows = [_]config.types.TimeRange{.{ .start_minutes = 0, .end_minutes = 1439 }};
     const requests = [_]config.types.RequestRule{.{
         .match = .{ .time_range = &windows },
-        .actions = &.{},
+        .actions = &.{.{ .forward = .{ .upstream = "u1" } }},
     }};
     const rules = [_]config.types.Rule{.{ .name = "timed", .request = &requests }};
     const cfg = config.types.Config{
-        .global = .{ .cache = .{ .packet = .{ .max_entries = 128 } } },
+        .global = .{ .cache = .{ .max_entries = 128 } },
         .listeners = &[_]config.types.Listener{minimalListener(53578)},
         .upstreams = &[_]config.types.Upstream{upstreamServer("u1", "127.0.0.1", 53)},
         .rules = &rules,
     };
 
-    try std.testing.expectError(error.PacketCacheTimeRangeConflict, config.validator.validate(&cfg, allocator));
+    try config.validator.validate(&cfg, allocator);
 }
 
-test "config.validator: packet and response caches require positive limits" {
+test "config.validator: cache requires positive limits" {
     const allocator = std.testing.allocator;
 
     {
         const cfg = config.types.Config{
-            .global = .{ .cache = .{ .packet = .{ .max_entries = 0 } } },
+            .global = .{ .cache = .{ .max_entries = 0 } },
             .listeners = &[_]config.types.Listener{minimalListener(53575)},
             .upstreams = &[_]config.types.Upstream{upstreamServer("u1", "127.0.0.1", 53)},
         };
@@ -102,7 +95,7 @@ test "config.validator: packet and response caches require positive limits" {
 
     {
         const cfg = config.types.Config{
-            .global = .{ .cache = .{ .response = .{ .max_size = 0 } } },
+            .global = .{ .cache = .{ .max_size = 0 } },
             .listeners = &[_]config.types.Listener{minimalListener(53576)},
             .upstreams = &[_]config.types.Upstream{upstreamServer("u1", "127.0.0.1", 53)},
         };
@@ -115,7 +108,7 @@ test "config.validator: runtime limit fields must be positive" {
 
     {
         const cfg = config.types.Config{
-            .global = .{ .cache = .{ .refresh_concurrency = 0, .response = .{ .max_entries = 128 } } },
+            .global = .{ .cache = .{ .refresh_concurrency = 0, .max_entries = 128 } },
             .listeners = &[_]config.types.Listener{minimalListener(53570)},
             .upstreams = &[_]config.types.Upstream{upstreamServer("u1", "127.0.0.1", 53)},
         };
@@ -152,7 +145,7 @@ test "config.validator: runtime limit fields must not exceed hard bounds" {
 
     {
         const cfg = config.types.Config{
-            .global = .{ .cache = .{ .refresh_concurrency = runtime_limits.MAX_REFRESH_CONCURRENCY + 1, .response = .{ .max_entries = 128 } } },
+            .global = .{ .cache = .{ .refresh_concurrency = runtime_limits.MAX_REFRESH_CONCURRENCY + 1, .max_entries = 128 } },
             .listeners = &[_]config.types.Listener{minimalListener(53566)},
             .upstreams = &[_]config.types.Upstream{upstreamServer("u1", "127.0.0.1", 53)},
         };
@@ -425,6 +418,20 @@ test "config.validator: independent dynamic listener ports do not conflict" {
             },
             .upstreams = &.{upstreamServer("u1", "127.0.0.1", 53)},
         };
+        try config.validator.validate(&cfg, std.testing.allocator);
+    }
+}
+
+test "cache bounds RR TTLs separately from internal timers" {
+    var cfg = config.types.Config{
+        .global = .{ .cache = .{ .max_size = 1, .max_ttl = 0, .stale_ttl = std.math.maxInt(u32) } },
+        .listeners = &.{minimalListener(53572)},
+        .upstreams = &.{upstreamServer("u1", "127.0.0.1", 53)},
+    };
+    inline for (.{ "min_ttl", "max_ttl", "negative_max_ttl", "stale_reply_ttl" }) |field| {
+        @field(cfg.global.?.cache.?, field) = 0x80000000;
+        try std.testing.expectError(error.InvalidCacheTtlRange, config.validator.validate(&cfg, std.testing.allocator));
+        @field(cfg.global.?.cache.?, field) = 0x7fffffff;
         try config.validator.validate(&cfg, std.testing.allocator);
     }
 }

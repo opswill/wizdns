@@ -182,7 +182,7 @@ test "DNS stream synchronous submit failure leaves response to the current drive
     defer server.deinit();
     var dispatcher: wizdns.query.Dispatcher = .{
         .upstream = .{ .server = &server },
-        .refresh_queue = try wizdns.query.RefreshQueue.init(std.testing.io, allocator, 1, 1),
+        .refresh_queue = try wizdns.query.RefreshQueue.init(std.testing.io, allocator, .{}),
         .allocator = allocator,
     };
     defer dispatcher.refresh_queue.deinit();

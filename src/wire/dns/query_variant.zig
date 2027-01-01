@@ -1,4 +1,4 @@
-// Canonicalizes DNS request semantics used by packet-cache keys.
+// Canonicalizes DNS request semantics used by DNS cache keys.
 
 const std = @import("std");
 const packet_reader = @import("packet_reader.zig");

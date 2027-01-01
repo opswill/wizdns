@@ -122,6 +122,7 @@ pub fn buildHostsResponseWithOptions(
     ttl: u32,
     allocator: std.mem.Allocator,
 ) ![]u8 {
+    if (ttl > record_model.MAX_TTL) return error.InvalidTTL;
     if (original_packet.len < framing.HEADER_BYTES) {
         return error.PacketTooShort;
     }

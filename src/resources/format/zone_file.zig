@@ -6,6 +6,7 @@ const dns_name = @import("../../wire/dns/mod.zig").name;
 const QueryType = @import("../../wire/dns/mod.zig").rr_types.QueryType;
 const zone_file_rdata = @import("zone_file_rdata.zig");
 
+const Ttl = @import("../../wire/dns/response_record.zig").Ttl;
 const SCOPE = "resource.format.zone_file";
 const MAX_CNAME_DEPTH: usize = 16;
 
@@ -295,7 +296,7 @@ const Parser = struct {
             self.origin = normalized_origin;
             logger.debug(SCOPE, "设置 $ORIGIN = {s}", .{self.origin});
         } else if (std.ascii.eqlIgnoreCase(directive, "$TTL")) {
-            self.default_ttl = std.fmt.parseInt(u32, value, 10) catch |err| {
+            self.default_ttl = std.fmt.parseInt(Ttl, value, 10) catch |err| {
                 logger.err(SCOPE, "第 {d} 行：$TTL 值无效 '{s}'：{}", .{ line_num, value, err });
                 return error.InvalidDirective;
             };
@@ -338,7 +339,7 @@ const Parser = struct {
                     logger.err(SCOPE, "Line {d}: duplicate TTL '{s}'", .{ line_num, token });
                     return error.InvalidRecord;
                 }
-                current_ttl = std.fmt.parseInt(u32, token, 10) catch {
+                current_ttl = std.fmt.parseInt(Ttl, token, 10) catch {
                     logger.err(SCOPE, "Line {d}: invalid TTL '{s}'", .{ line_num, token });
                     return error.InvalidRecord;
                 };

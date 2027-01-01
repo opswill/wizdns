@@ -138,8 +138,7 @@ pub const MetricsCollector = struct {
     top_domains: metrics_top_domains.TopDomainTracker = .{},
     process_sampler: metrics_process.ProcessSampler,
 
-    packet_cache: ?*cache_mod.PacketCache = null,
-    response_cache: ?*cache_mod.ResponseCache = null,
+    cache: ?*cache_mod.packet_store.PacketStore = null,
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, listeners: []const config_types.Listener, rules: []const config_types.Rule, upstreams: []const config_types.Upstream) !*MetricsCollector {
         const self = try allocator.create(MetricsCollector);
@@ -233,15 +232,6 @@ pub const MetricsCollector = struct {
         self.allocator.free(self.rule_names);
         self.allocator.free(self.listeners);
         self.allocator.destroy(self);
-    }
-
-    pub fn attachCaches(
-        self: *MetricsCollector,
-        packet_cache: ?*cache_mod.PacketCache,
-        response_cache: ?*cache_mod.ResponseCache,
-    ) void {
-        self.packet_cache = packet_cache;
-        self.response_cache = response_cache;
     }
 
     /// Register a new counter lifetime; recreated runtimes must detach and attach even when ctx is reused.

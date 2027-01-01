@@ -67,11 +67,7 @@ test "config.loader: empty GlobalCacheConfig keeps caches disabled" {
     defer parsed.deinit();
 
     const g = parsed.value.global orelse return error.TestUnexpectedResult;
-    const cache = g.cache orelse return error.TestUnexpectedResult;
-
-    try std.testing.expect(cache.packet == null);
-    try std.testing.expect(cache.response == null);
-    try std.testing.expect(cache.refresh_concurrency == null);
+    try std.testing.expect(g.cache == null);
 }
 
 test "config.loader: cache object fields keep explicit capacity limits" {
@@ -86,8 +82,8 @@ test "config.loader: cache object fields keep explicit capacity limits" {
         \\  "global": {
         \\    "cache": {
         \\      "refresh_concurrency": 3,
-        \\      "packet": { "max_entries": 4096 },
-        \\      "response": { "max_size": 16 }
+        \\      "max_entries": 4096,
+        \\      "max_size": 16
         \\    }
         \\  },
         \\  "listeners": [
@@ -106,18 +102,15 @@ test "config.loader: cache object fields keep explicit capacity limits" {
     defer parsed.deinit();
 
     const cache = parsed.value.global.?.cache.?;
-    const packet = cache.packet orelse return error.TestUnexpectedResult;
-    const response = cache.response orelse return error.TestUnexpectedResult;
-
-    try std.testing.expectEqual(@as(?usize, 4096), packet.max_entries);
-    try std.testing.expectEqual(@as(usize, 4096), packet.max_entry_size);
-    try std.testing.expectEqual(@as(u32, 0), response.min_ttl);
-    try std.testing.expectEqual(@as(u32, 86400), response.max_ttl);
-    try std.testing.expectEqual(@as(u32, 300), response.negative_max_ttl);
-    try std.testing.expect(response.stale_ttl == null);
-    try std.testing.expect(response.prefetch_threshold == null);
-    try std.testing.expectEqual(@as(u32, 100), response.refresh_timeout_ms);
-    try std.testing.expectEqual(@as(?u64, 16), response.max_size);
+    try std.testing.expectEqual(@as(?usize, 4096), cache.max_entries);
+    try std.testing.expectEqual(@as(usize, 65535), cache.max_entry_size);
+    try std.testing.expectEqual(@as(u32, 0), cache.min_ttl);
+    try std.testing.expectEqual(@as(u32, 86400), cache.max_ttl);
+    try std.testing.expectEqual(@as(u32, 300), cache.negative_max_ttl);
+    try std.testing.expect(cache.stale_ttl == null);
+    try std.testing.expect(cache.prefetch_threshold == null);
+    try std.testing.expectEqual(@as(u32, 100), cache.refresh_timeout_ms);
+    try std.testing.expectEqual(@as(?u64, 16), cache.max_size);
     try std.testing.expectEqual(@as(?usize, 3), cache.refresh_concurrency);
 }
 
@@ -131,7 +124,7 @@ test "config.loader: runtime limit fields parse" {
         \\
         \\{
         \\  "global": {
-        \\    "cache": { "refresh_concurrency": 3, "response": { "max_entries": 128 } }
+        \\    "cache": { "refresh_concurrency": 3, "max_entries": 128 }
         \\  },
         \\  "listeners": [
         \\    {
@@ -261,4 +254,19 @@ test "config.loader: listener rejects unknown fields" {
     defer allocator.free(path);
 
     try std.testing.expectError(error.UnknownConfigField, config.loader.load(std.testing.io, allocator, path));
+}
+
+test "config.loader: reject nested cache settings and non-boolean route switches" {
+    var t = tmpdir.Tmp.init();
+    defer t.deinit();
+    const path = try tmpConfigPath(std.testing.allocator, &t);
+    defer std.testing.allocator.free(path);
+    try tmpdir.writeFile(t.dir(), "config.json",
+        \\{"global":{"cache":{"packet":{"max_entries":1}}}}
+    );
+    try std.testing.expectError(error.UnknownConfigField, config.loader.load(std.testing.io, std.testing.allocator, path));
+    try tmpdir.writeFile(t.dir(), "config.json",
+        \\{"rules":[{"name":"r","request":[{"match":{"qname":{"full":["a.test"]}},"actions":[{"forward":{"upstream":"u","cache":0}}]}]}]}
+    );
+    try std.testing.expectError(error.InvalidForwardCacheType, config.loader.load(std.testing.io, std.testing.allocator, path));
 }

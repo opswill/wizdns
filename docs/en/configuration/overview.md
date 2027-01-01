@@ -14,18 +14,16 @@ WizDNS uses a JSON configuration file. The default path is `config.json`.
 
 ## Query processing flow
 
-Without caching, requests select an upstream through rules, then process the response. When enabled, the two caches operate at these stages:
+Request rules run on every query. After routing, eligible requests can reuse the final answer.
 
 ```mermaid
 flowchart TD
   C[Client request] --> L[Listener]
-  L --> P{Packet Cache hit?}
-  P -- Yes --> RET[Return to client]
-  P -- No or disabled --> R[Request rules and routing]
-  R -- reply or reject --> RET
-  R -- forward or default upstream --> S{Response Cache hit?}
+  L --> R[Request rules and routing]
+  R -- reply or reject --> RET[Return to client]
+  R -- forward or default upstream --> S{Cache hit?}
   S -- Yes --> RET
-  S -- No or disabled --> U[Query upstream]
+  S -- Miss or bypass --> U[Query upstream]
   U --> A[Matched rule response processing]
   A -- Done --> W[Cache reusable responses as configured]
   W --> RET

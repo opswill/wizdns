@@ -227,7 +227,7 @@ test "case: metrics endpoint exposes listener and upstream counters after UDP bu
     try std.testing.expectEqual(@as(i64, 1), live_owners);
 }
 
-test "case: response cache serves positive hit without second upstream query" {
+test "case: ECS edits and a conditional response reply preserve cache hits" {
     var tmp = tmpdir.Tmp.init();
     defer tmp.deinit();
 
@@ -244,13 +244,13 @@ test "case: response cache serves positive hit without second upstream query" {
         \\    "log": {{ "level": "info", "output": "dns.log" }},
         \\    "metrics": {{ "address": "127.0.0.1", "port": {d} }},
         \\    "cache": {{
-        \\      "packet": {{ "max_entries": 128, "max_entry_size": 12 }},
-        \\      "response": {{ "max_entries": 128, "min_ttl": 5, "max_ttl": 60, "negative_max_ttl": 30 }}
+        \\      "max_entries": 128, "min_ttl": 5, "max_ttl": 60, "negative_max_ttl": 30
         \\    }}
         \\  }},
         \\  "listeners": [{{ "name": "udp-main", "protocol": "udp", "address": "127.0.0.1", "port": {d} }}],
         \\  "upstreams": [{{ "server": {{ "name": "u1", "address": "127.0.0.1", "protocol": "udp", "port": {d} }} }}],
-        \\  "rules": [{{ "name": "forward", "request": [{{ "match": {{ "qname": {{ "full": ["cache-hit.test"] }} }}, "actions": [{{ "forward": {{ "upstream": "u1" }} }}] }}] }}]
+        \\  "rules": [{{ "name": "forward", "request": [{{ "match": {{ "qname": {{ "full": ["cache-hit.test"] }} }}, "actions": [{{ "modify": {{ "set": {{ "edns": {{ "ecs": "192.0.2.0/24" }} }} }} }}, {{ "forward": {{ "upstream": "u1" }} }}] }}],
+        \\    "response": [{{ "match": {{ "rcode": ["SERVFAIL"] }}, "actions": [{{ "reply": {{ "rcode": "NXDOMAIN" }} }}] }}] }}]
         \\}}
     ,
         .{ metrics_port, listen_port, upstream.port },
@@ -286,7 +286,7 @@ test "case: NXDOMAIN without SOA is not cached" {
         \\{{
         \\  "global": {{
         \\    "log": {{ "level": "info", "output": "dns.log" }},
-        \\    "cache": {{ "response": {{ "max_entries": 128, "min_ttl": 0, "max_ttl": 60, "negative_max_ttl": 30 }} }}
+        \\    "cache": {{ "max_entries": 128, "min_ttl": 0, "max_ttl": 60, "negative_max_ttl": 30 }}
         \\  }},
         \\  "listeners": [{{ "name": "udp-main", "protocol": "udp", "address": "127.0.0.1", "port": {d} }}],
         \\  "upstreams": [{{ "server": {{ "name": "u1", "address": "127.0.0.1", "protocol": "udp", "port": {d} }} }}],
@@ -323,7 +323,7 @@ test "case: stale_ttl serves stale response after ttl expiry" {
         \\  "global": {{
         \\    "log": {{ "level": "info", "output": "dns.log" }},
         \\    "metrics": {{ "address": "127.0.0.1", "port": {d} }},
-        \\    "cache": {{ "response": {{ "max_entries": 128, "min_ttl": 0, "max_ttl": 60, "negative_max_ttl": 30, "stale_ttl": 30 }} }}
+        \\    "cache": {{ "max_entries": 128, "min_ttl": 0, "max_ttl": 60, "negative_max_ttl": 30, "stale_ttl": 30 }}
         \\  }},
         \\  "listeners": [{{ "name": "udp-main", "protocol": "udp", "address": "127.0.0.1", "port": {d} }}],
         \\  "upstreams": [{{ "server": {{ "name": "u1", "address": "127.0.0.1", "protocol": "udp", "port": {d} }} }}],
@@ -349,10 +349,10 @@ test "case: stale_ttl serves stale response after ttl expiry" {
 
     var metrics = try fixtures.httpGet(metrics_port, "/metrics", 5000, std.testing.allocator);
     defer metrics.deinit(std.testing.allocator);
-    try std.testing.expect((fixtures.findPrometheusMetricValue(metrics.body, "wizdns_cache_response_stale_hits_total", null) orelse 0) >= 1);
+    try std.testing.expect((fixtures.findPrometheusMetricValue(metrics.body, "wizdns_cache_stale_hits_total", null) orelse 0) >= 1);
 }
 
-test "case: response cache prefetch refreshes cached answer" {
+test "case: cache prefetch refreshes cached answer" {
     var tmp = tmpdir.Tmp.init();
     defer tmp.deinit();
 
@@ -366,7 +366,7 @@ test "case: response cache prefetch refreshes cached answer" {
         \\{{
         \\  "global": {{
         \\    "log": {{ "level": "info", "output": "dns.log" }},
-        \\    "cache": {{ "response": {{ "max_entries": 128, "min_ttl": 0, "max_ttl": 30, "negative_max_ttl": 30, "prefetch_threshold": 1.0 }} }}
+        \\    "cache": {{ "max_entries": 128, "min_ttl": 0, "max_ttl": 30, "negative_max_ttl": 30, "prefetch_threshold": 1.0 }}
         \\  }},
         \\  "listeners": [{{ "name": "udp-main", "protocol": "udp", "address": "127.0.0.1", "port": {d} }}],
         \\  "upstreams": [{{ "server": {{ "name": "u1", "address": "127.0.0.1", "protocol": "udp", "port": {d} }} }}],
@@ -403,7 +403,7 @@ test "case: response cache prefetch refreshes cached answer" {
     try std.testing.expect(upstream.queryCount() >= 2);
 }
 
-test "case: packet cache bypasses rules and refreshes without response cache" {
+test "case: default cache refreshes and disabled forwarding always reaches upstream" {
     var tmp = tmpdir.Tmp.init();
     defer tmp.deinit();
 
@@ -417,11 +417,11 @@ test "case: packet cache bypasses rules and refreshes without response cache" {
         \\{{
         \\  "global": {{
         \\    "log": {{ "level": "info", "output": "dns.log" }},
-        \\    "cache": {{ "packet": {{ "max_entries": 128, "min_ttl": 5, "max_ttl": 60, "negative_max_ttl": 30, "prefetch_threshold": 1.0 }} }}
+        \\    "cache": {{ "max_entries": 128, "min_ttl": 5, "max_ttl": 60, "negative_max_ttl": 30, "prefetch_threshold": 1.0 }}
         \\  }},
         \\  "listeners": [{{ "name": "udp-main", "protocol": "udp", "address": "127.0.0.1", "port": {d} }}],
         \\  "upstreams": [{{ "server": {{ "name": "u1", "address": "127.0.0.1", "protocol": "udp", "port": {d} }} }}],
-        \\  "rules": [{{ "name": "forward", "request": [{{ "match": {{ "qname": {{ "full": ["packet-only.test"] }} }}, "actions": [{{ "forward": {{ "upstream": "u1" }} }}] }}] }}]
+        \\  "rules": [{{ "name": "forward", "request": [{{ "match": {{ "qname": {{ "full": ["dynamic.test"] }} }}, "actions": [{{ "forward": {{ "upstream": "u1", "cache": false }} }}] }}] }}]
         \\}}
     ,
         .{ listen_port, upstream.port },
@@ -433,16 +433,22 @@ test "case: packet cache bypasses rules and refreshes without response cache" {
     try process_runner.waitForStartup(&tmp, "dns.log");
     listen_port = try process_runner.listenerPort(&tmp, "dns.log", "udp-main");
 
-    const first = try fixtures.queryDnsOverUdp(listen_port, "packet-only.test", 1, 0xD220, LOCAL_QUERY_TIMEOUT_MS, std.testing.allocator);
+    for (0..2) |i| {
+        const dynamic = try fixtures.queryDnsOverUdp(listen_port, "dynamic.test", 1, @intCast(100 + i), LOCAL_QUERY_TIMEOUT_MS, std.testing.allocator);
+        defer std.testing.allocator.free(dynamic);
+        try fixtures.expectSingleAAnswer(dynamic, "dynamic.test", "3.4.5.6", 600);
+    }
+    try std.testing.expectEqual(2, upstream.queryCount());
+    const first = try fixtures.queryDnsOverUdp(listen_port, "default.test", 1, 0xD220, LOCAL_QUERY_TIMEOUT_MS, std.testing.allocator);
     defer std.testing.allocator.free(first);
     upstream.setBehavior(.{ .fixed_a = .{ .ip = .{ 4, 5, 6, 7 } } });
-    const second = try fixtures.queryDnsOverUdp(listen_port, "packet-only.test", 1, 0xD221, LOCAL_QUERY_TIMEOUT_MS, std.testing.allocator);
+    const second = try fixtures.queryDnsOverUdp(listen_port, "default.test", 1, 0xD221, LOCAL_QUERY_TIMEOUT_MS, std.testing.allocator);
     defer std.testing.allocator.free(second);
 
-    try fixtures.expectSingleAAnswer(first, "packet-only.test", "3.4.5.6", 600);
-    try fixtures.expectSingleAAnswer(second, "packet-only.test", "3.4.5.6", 60);
-    try waitForSingleAAnswer(listen_port, "packet-only.test", "4.5.6.7", 60, 0xD222);
-    try std.testing.expect(upstream.queryCount() >= 2);
+    try fixtures.expectSingleAAnswer(first, "default.test", "3.4.5.6", 600);
+    try fixtures.expectSingleAAnswer(second, "default.test", "3.4.5.6", 60);
+    try waitForSingleAAnswer(listen_port, "default.test", "4.5.6.7", 60, 0xD222);
+    try std.testing.expect(upstream.queryCount() >= 4);
 }
 
 test "case: SRS matches DNS presentation bytes without implicit IDNA or UTF-8 conversion" {

@@ -184,7 +184,7 @@ pub fn makeAsyncDispatcher(allocator: std.mem.Allocator, server: *upstreams.Serv
     try server.resolver.ensureRuntime();
     return .{
         .upstream = .{ .server = server },
-        .refresh_queue = try query.RefreshQueue.init(std.testing.io, allocator, 8, 1),
+        .refresh_queue = try query.RefreshQueue.init(std.testing.io, allocator, .{}),
         .allocator = allocator,
     };
 }

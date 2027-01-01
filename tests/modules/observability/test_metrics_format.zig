@@ -172,6 +172,10 @@ test "global.metrics_format: formatters include upstream metrics" {
             .processed_total = 6,
             .rejected_total = 1,
             .coalesced_total = 3,
+            .peak_payload_bytes = 321,
+            .payload_limit_bytes = 4096,
+            .payload_rejected_total = 1,
+            .stored_total = 4,
         },
         .rules = .{
             .evaluations_request = 0,
@@ -192,7 +196,7 @@ test "global.metrics_format: formatters include upstream metrics" {
             .modify = 0,
             .continue_count = 0,
         },
-        .cache_packet = .{
+        .cache = .{
             .hits = 5,
             .misses = 2,
             .policy_invalid_misses = 1,
@@ -204,7 +208,6 @@ test "global.metrics_format: formatters include upstream metrics" {
             .entries = 2,
             .total_bytes = 640,
         },
-        .cache_response = null,
         .top_domains = try makeTopDomains(allocator),
     };
     defer snapshot.deinit(allocator);
@@ -304,8 +307,12 @@ test "global.metrics_format: formatters include upstream metrics" {
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_transport_errors_total{upstream=\"cloudflare-doh\",reason=\"fd_quota_exceeded\"} 1") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_transport_errors_total{upstream=\"cloudflare-doh\",reason=\"upstream_overload\"} 1") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_refresh_active 2") != null);
-    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_cache_packet_bytes 640") != null);
-    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_cache_packet_uncacheable_total 3") != null);
+    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_refresh_peak_payload_bytes 321") != null);
+    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_refresh_payload_limit_bytes 4096") != null);
+    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_refresh_payload_rejected_total 1") != null);
+    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_refresh_stored_total 4") != null);
+    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_cache_bytes 640") != null);
+    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_cache_uncacheable_total 3") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_resource_snapshot_bytes{resource_name=\"geoip-cn\",type=\"domain_set\",format=\"sing_box\"} 4096") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_resource_snapshot_component_bytes{resource_name=\"geoip-cn\",type=\"domain_set\",format=\"sing_box\",component=\"matcher_index\"} 512") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_resource_build_peak_bytes{resource_name=\"geoip-cn\"} 8192") != null);
@@ -373,7 +380,9 @@ test "global.metrics_format: formatters include upstream metrics" {
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"upstreams\":{") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"cloudflare-doh\":{") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"connection_reuse_total\":8") != null);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"packet\":{\"hits\":5,\"misses\":2,\"policy_invalid_misses\":1,\"expired_misses\":1") != null);
+    try std.testing.expect(std.mem.find(u8, json.list.items, "\"peak_payload_bytes\":321") != null);
+    try std.testing.expect(std.mem.find(u8, json.list.items, "\"stored_total\":4") != null);
+    try std.testing.expect(std.mem.find(u8, json.list.items, "\"cache\":{\"hits\":5,\"misses\":2,\"policy_invalid_misses\":1,\"expired_misses\":1") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"runtime\":{\"state\":\"warm\",\"generation\":2,\"driver_count\":1,\"lane_count\":1,\"inflight\":2,\"last_used_seconds\":5.000000,\"warm_total\":1,\"create_fail_total\":0,\"pressure_count\":3,\"wait\":{\"calls\":3,\"ready_entries\":3,\"empty_returns\":1,\"errors\":1,\"fd_samples\":9,\"fd_peak\":4,\"backend_calls\":") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"canceled_total\":1") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"lane_queue_wait_avg_ms\":2") != null);

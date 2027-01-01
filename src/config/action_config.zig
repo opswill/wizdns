@@ -84,7 +84,7 @@ fn parseForwardAction(fwd: std.json.Value, action_path: []const u8) !types.Actio
         common.reportLoadError(SCOPE, action_path, "forward 必须是对象", .{});
         return error.InvalidForwardActionFormat;
     }
-    try common.requireOnlyKnownFields(SCOPE, fwd.object, action_path, .{"upstream"}, "forward");
+    try common.requireOnlyKnownFields(SCOPE, fwd.object, action_path, .{ "upstream", "cache" }, "forward");
     const upstream_val = fwd.object.get("upstream") orelse {
         common.reportLoadError(SCOPE, action_path, "forward 缺少 upstream 字段", .{});
         return error.MissingForwardUpstream;
@@ -94,7 +94,15 @@ fn parseForwardAction(fwd: std.json.Value, action_path: []const u8) !types.Actio
         common.reportLoadError(SCOPE, common.formatPath(&pbuf, action_path, "forward.upstream", .{}), "必须是字符串", .{});
         return error.InvalidForwardUpstreamType;
     }
-    return types.Action{ .forward = .{ .upstream = upstream_val.string } };
+    const cache = if (fwd.object.get("cache")) |value| switch (value) {
+        .bool => |enabled| enabled,
+        else => {
+            var buf: [common.MAX_PATH_BUF]u8 = undefined;
+            common.reportLoadError(SCOPE, common.formatPath(&buf, action_path, "forward.cache", .{}), "必须是布尔值", .{});
+            return error.InvalidForwardCacheType;
+        },
+    } else true;
+    return .{ .forward = .{ .upstream = upstream_val.string, .cache = cache } };
 }
 
 fn parseRejectAction(rej: std.json.Value, action_path: []const u8) !types.Action {

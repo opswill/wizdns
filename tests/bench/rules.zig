@@ -5,7 +5,7 @@ const bench = @import("main.zig");
 const core = @import("core.zig");
 const a = std.heap.c_allocator;
 const types = wiz.config.types;
-pub const Scale = enum { build_100k, domain_hit_100k, domain_miss_100k, cidr_hit_1k, cidr_miss_1k, suffix_1k, regex_100, exact_1k, miss_1k, normalized_hit, normalized_miss, normalized_resume, full_first, full_middle, full_last, suffix_last, mixed_last, regex_batch, inline_4, inline_16, inline_64, inline_1k, build_inline, resource_single, resource_repeat, resource_many, marks_4, marks_256, marks_metrics, mixed_regex_hit, mixed_regex_miss, full_100x100, full_10000x1, build_full_10k, resume_10k, overlap_64, time_same, time_mixed, rr_single, rr_many, validated_rr_many, edns_fields, dual_cache_miss };
+pub const Scale = enum { build_100k, domain_hit_100k, domain_miss_100k, cidr_hit_1k, cidr_miss_1k, suffix_1k, regex_100, exact_1k, miss_1k, normalized_hit, normalized_miss, normalized_resume, full_first, full_middle, full_last, suffix_last, mixed_last, regex_batch, inline_4, inline_16, inline_64, inline_1k, build_inline, resource_single, resource_repeat, resource_many, marks_4, marks_256, marks_metrics, mixed_regex_hit, mixed_regex_miss, full_100x100, full_10000x1, build_full_10k, resume_10k, overlap_64, time_same, time_mixed, rr_single, rr_many, validated_rr_many, edns_fields, dual_cache_miss, escaped_cache_miss, srs_suffix, srs_escaped, long_full_miss_100k, long_suffix_hit, zone_escaped, hosts_escaped, adguard_escaped };
 fn timed(report: *bench.Report, module: []const u8, comptime task: Scale, ctx: anytype) !void {
     try @import("measure.zig").timed(scaleOperation, "rules", if (task == .build_100k or task == .build_inline or task == .build_full_10k) "index" else "lookup", report, module, task, ctx);
 }
@@ -29,7 +29,12 @@ fn scaleOperation(comptime task: Scale, ctx: anytype, i: usize) !void {
             defer result.deinit(a);
             if (result.matched_rule_index != ctx.last or result.action != .reject_drop) return error.InvalidRuleMatch;
         },
-        .normalized_hit, .normalized_miss => {
+        .zone_escaped, .hosts_escaped, .adguard_escaped => {
+            const result = try ctx.engine.evaluateNormalizedRequestFromIndex(&.{ .query_domain_lower = ctx.name, .resource_manager = ctx.manager }, null);
+            defer result.deinit(a);
+            if (result.matched_rule_index != 0) return error.InvalidRuleMatch;
+        },
+        .normalized_hit, .normalized_miss, .long_full_miss_100k, .long_suffix_hit => {
             const result = try ctx.engine.evaluateNormalizedRequestFromIndex(&.{ .request_id = "BENCH001", .query_domain = ctx.name, .query_domain_lower = ctx.name, .query_type = 1 }, null);
             defer result.deinit(a);
             if (result.matched_rule_index != ctx.expected) return error.InvalidRuleMatch;
@@ -44,7 +49,11 @@ fn scaleOperation(comptime task: Scale, ctx: anytype, i: usize) !void {
             defer result.deinit(a);
             if (result.matched_rule_index != 9999) return error.InvalidRuleMatch;
         },
-        .edns_fields, .dual_cache_miss => {
+        .srs_suffix, .srs_escaped => {
+            const name = if (task == .srs_suffix) "abc.s.test" else "abc\\.s.test";
+            if ((try wiz.internals.resources.format.sing_box_match.matchNormalized(ctx, name)) != (task == .srs_suffix)) return error.InvalidRuleMatch;
+        },
+        .edns_fields, .dual_cache_miss, .escaped_cache_miss => {
             var op = wiz.query.operation.Operation.init();
             defer op.deinit();
             var result = try op.startForwardOnly(.{
@@ -252,6 +261,9 @@ pub fn run(report: *bench.Report) !void {
         defer engine.deinit();
         try timed(report, "rules", task, .{ .engine = &engine, .name = names[0], .expected = @as(?usize, null) });
     }
+    var sample = try wiz.internals.resources.format.build_data.fromContent(a, @import("../support/srs_samples.zig").samples[1], .sing_box);
+    defer sample.data.deinit();
+    inline for (.{ Scale.srs_suffix, Scale.srs_escaped }) |task| try timed(report, "resources", task, &sample.data);
     const dns = wiz.wire.dns;
     const query = try @import("../support/dns/dns_helpers.zig").buildDnsQuery(mem, 123, names[0], 1);
     {
@@ -273,6 +285,8 @@ pub fn run(report: *bench.Report) !void {
         dispatcher.packet_cache = packet_cache;
         dispatcher.response_cache = response_cache;
         try timed(report, "rules", .dual_cache_miss, .{ .dispatcher = &dispatcher, .packet = padded });
+        padded[14] = '.';
+        try timed(report, "rules", .escaped_cache_miss, .{ .dispatcher = &dispatcher, .packet = padded });
     }
     inline for (.{ Scale.rr_single, Scale.rr_many }, .{ 1, 32 }) |task, n| {
         const ips: [n][]const u8 = @splat("192.0.2.1");
@@ -283,5 +297,30 @@ pub fn run(report: *bench.Report) !void {
         defer engine.deinit();
         try timed(report, "rules", task, .{ .engine = &engine, .answer = answer, .header = header });
         if (n == 32) try timed(report, "rules", .validated_rr_many, .{ .engine = &engine, .answer = answer, .header = header, .layout = (try dns.response_validation.inspect(answer, null)).layout });
+    }
+
+    // Keep additional resource fixtures out of the shared lookup benchmarks.
+    var escaped_manager = try wiz.resources.ResourceManager.init(std.testing.io, a, null);
+    defer escaped_manager.deinit();
+    const escaped = "a\\.b.example";
+    inline for (.{ .zone_file, .hosts, .adguard }, .{ "a\\046b.example. 60 IN A 192.0.2.1", "192.0.2.1 a\\046b.example", "||*.a\\.b.example^" }) |format, line| {
+        try escaped_manager.addResource(.{ .name = @tagName(format), .type = .@"inline", .format = format, .source = .{ .@"inline" = .{ .data = &.{line} } } });
+    }
+    escaped_manager.freeze();
+    inline for (.{ Scale.zone_escaped, Scale.hosts_escaped, Scale.adguard_escaped }, .{ "zone_file", "hosts", "adguard" }) |task, resource| {
+        var engine = try wiz.rules.RuleEngine.init(&.{.{ .name = "escaped", .request = &.{.{ .match = .{ .qname = .{ .resource = &.{resource} } }, .actions = reject }} }}, &escaped_manager, a);
+        defer engine.deinit();
+        try timed(report, "resources", task, .{ .engine = &engine, .manager = &escaped_manager, .name = if (task == .adguard_escaped) "sub." ++ escaped else escaped });
+    }
+
+    var long_buf: [wiz.wire.dns.name.MAX_PRESENTATION_BYTES]u8 = undefined;
+    const label = try wiz.wire.dns.name.writeLabel(&long_buf, &@as([63]u8, @splat(255)));
+    const long_suffix = try mem.print("{s}.test", .{long_buf[0..label]});
+    const long_name = try mem.print("x.{s}", .{long_suffix});
+    inline for (.{ Scale.long_full_miss_100k, Scale.long_suffix_hit }) |task| {
+        const matcher: types.DomainMatcher = if (task == .long_full_miss_100k) .{ .full = names } else .{ .suffix = &.{long_suffix} };
+        var engine = try wiz.rules.RuleEngine.init(&.{.{ .name = "long", .request = &.{.{ .match = .{ .qname = matcher }, .actions = reject }} }}, null, a);
+        defer engine.deinit();
+        try timed(report, "rules", task, .{ .engine = &engine, .name = long_name, .expected = if (task == .long_full_miss_100k) @as(?usize, null) else @as(?usize, 0) });
     }
 }

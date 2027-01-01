@@ -402,7 +402,6 @@ test "query.operation: records client metrics and excludes internal refresh" {
     try std.testing.expect(wizdns.query.cache_write.response(response_cache, .{
         .listener_name = "udp-main",
         .query_packet = query,
-        .normalized_qname = "metrics-cache.test",
         .qtype = 1,
         .qclass = 1,
         .upstream_name = "primary",
@@ -527,7 +526,6 @@ test "query.operation: response cache refresh preserves original query and write
     try std.testing.expect(wizdns.query.cache_write.response(response_cache, .{
         .listener_name = "udp-main",
         .query_packet = forwarded_query,
-        .normalized_qname = "cache-hit.test",
         .qtype = 1,
         .qclass = 1,
         .upstream_name = "primary",
@@ -579,7 +577,7 @@ test "query.response_commit: response refresh does not promote into packet cache
     wizdns.query.response_commit.cacheOnly(&dispatcher, response, .{
         .listener_name = "udp-main",
         .actual_qtype = 1,
-        .response_cache_key = try wizdns.internals.query_cache_key.response("refresh.test", 1, 1, "udp-main", "primary", null, query, .datagram),
+        .response_cache_key = try wizdns.internals.query_cache_key.response(1, 1, "udp-main", "primary", null, query, .datagram),
         .target_upstream_name = "primary",
         .packet_cache_key = "packet-key",
         .policy_epoch = wizdns.cache.policy_epoch.current(),
@@ -610,7 +608,7 @@ test "query.operation: response lookup preserves pending packet cache key" {
     };
     defer dispatcher.refresh_queue.deinit();
 
-    const query = try buildDnsQuery(allocator, 0x1234, "both-caches.test", 1);
+    const query = try buildDnsQuery(allocator, 0x1234, "both\\.caches.test", 1);
     defer allocator.free(query);
     var ctx: u8 = 0;
     var first_op = operation.Operation.init();
@@ -631,8 +629,8 @@ test "query.operation: response lookup preserves pending packet cache key" {
         else => return error.UnexpectedResult,
     };
     const keys = wizdns.internals.query_cache_key;
-    _ = try keys.response("unrelated.test", 1, 1, "udp-main", "other", 1, query, .stream);
-    try std.testing.expectEqualSlices(u8, try keys.response("both-caches.test", 1, 1, "udp-main", "primary", null, query, .datagram), first_op.pending_query.?.response_cache_key.?);
+    _ = try keys.response(1, 1, "udp-main", "other", 1, query, .stream);
+    try std.testing.expectEqualSlices(u8, try keys.response(1, 1, "udp-main", "primary", null, query, .datagram), first_op.pending_query.?.response_cache_key.?);
     const response = try buildAResponse(allocator, query, 60);
     var completed = first_op.resumeUpstream(generation, .{
         .ok = .{ .body = ResponseBody.allocatorOwned(allocator, response), .effective_rcode = 0 },
@@ -640,21 +638,48 @@ test "query.operation: response lookup preserves pending packet cache key" {
     defer completed.deinit();
     try std.testing.expect(std.meta.activeTag(completed) == .final_response);
 
-    dispatcher.response_cache = null;
-    var second_op = operation.Operation.init();
-    defer second_op.deinit();
-    var second = try second_op.startForwardOnly(.{
-        .dispatcher = &dispatcher,
-        .target = .{ .server = &server },
-        .query_packet = query,
-        .request_id = [_]u8{ 'C', 'A', 'C', 'H', 'E', 'H', 'I', 'T' },
+    // A successful source-independent packet write suppresses the response write.
+    try std.testing.expectEqual(0, response_cache.stats().entries);
+    try std.testing.expect(wizdns.query.cache_write.response(response_cache, .{
         .listener_name = "udp-main",
-        .allocator = allocator,
-        .completion_ctx = &ctx,
-        .completion_fn = ignoreCompletion,
-    });
-    defer second.deinit();
-    try std.testing.expect(std.meta.activeTag(second) == .final_response);
+        .query_packet = query,
+        .qtype = 1,
+        .qclass = 1,
+        .upstream_name = "primary",
+        .matched_rule_index = null,
+        .transport_profile = .datagram,
+    }, completed.final_response.body.slice(), wizdns.cache.policy_epoch.current(), "CACHEKEY"));
+    const changed = try buildDnsQuery(allocator, 0x5678, "Both\\.Caches.test", 1);
+    defer allocator.free(changed);
+    const ordinary = try buildDnsQuery(allocator, 0x5678, "Both.Caches.test", 1);
+    defer allocator.free(ordinary);
+    for ([_]bool{ true, false }) |packet_only| {
+        dispatcher.packet_cache = if (packet_only) packet_cache else null;
+        dispatcher.response_cache = if (packet_only) null else response_cache;
+        for ([_][]const u8{ changed, ordinary }, [_]bool{ true, false }) |request, hit| {
+            var second_op = operation.Operation.init();
+            defer second_op.deinit();
+            var second = try second_op.startForwardOnly(.{
+                .dispatcher = &dispatcher,
+                .target = dispatcher.upstream,
+                .query_packet = request,
+                .request_id = "CACHEHIT".*,
+                .listener_name = "udp-main",
+                .allocator = allocator,
+                .completion_ctx = &ctx,
+                .completion_fn = ignoreCompletion,
+            });
+            defer second.deinit();
+            if (!hit) {
+                try std.testing.expect(second == .pending_upstream);
+                continue;
+            }
+            try std.testing.expect(second == .final_response);
+            const bytes = second.final_response.body.slice();
+            try std.testing.expectEqualSlices(u8, request[0..2], bytes[0..2]);
+            try std.testing.expectEqualSlices(u8, request[12..], bytes[12..request.len]);
+        }
+    }
 }
 
 test "query.operation: startForwardOnly after cancel drops" {
@@ -971,7 +996,7 @@ test "query.operation: full and suffix distinguish literal dots" {
     ordinary[12] = 1;
     ordinary[14] = 1;
     var variant: [128]u8 = undefined;
-    try std.testing.expectError(error.UncacheableQueryName, dns.query_variant.encode(&literal, .datagram, &variant));
+    _ = try dns.query_variant.encode(&literal, .datagram, &variant);
     _ = try dns.query_variant.encode(&ordinary, .datagram, &variant);
     var server = upstreams.Server{ .name = "primary", .allocator = a, .resolver = undefined };
     var dispatcher = wizdns.query.Dispatcher{ .upstream = .{ .server = &server }, .allocator = a, .refresh_queue = try wizdns.query.RefreshQueue.init(std.testing.io, a, 1, 1) };
@@ -996,8 +1021,8 @@ test "query.operation: full and suffix distinguish literal dots" {
                 try std.testing.expect(step == .drop);
             } else {
                 try std.testing.expect(step == .pending_upstream);
-                try std.testing.expect(op.pending_query.?.packet_cache_key == null);
-                try std.testing.expect(op.pending_query.?.response_cache_key == null);
+                try std.testing.expect(op.pending_query.?.packet_cache_key != null);
+                try std.testing.expect(op.pending_query.?.response_cache_key != null);
             }
         }
     }

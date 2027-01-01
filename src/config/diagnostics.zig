@@ -102,7 +102,7 @@ pub fn parseStringArray(
     val: std.json.Value,
     allocator: std.mem.Allocator,
     path: []const u8,
-) ![]const []const u8 {
+) ![][]const u8 {
     if (val != .array) {
         reportLoadError(scope, path, "必须是数组", .{});
         return error.ExpectedArray;

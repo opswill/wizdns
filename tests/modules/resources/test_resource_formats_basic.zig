@@ -413,7 +413,7 @@ test "resource formats release partial results on allocation failure" {
 
 test "sing_box rejects unsupported version early" {
     const allocator = std.testing.allocator;
-    const content = [_]u8{ 0x53, 0x52, 0x53, 0x05 };
+    const content = [_]u8{ 0x53, 0x52, 0x53, 0x06 };
     try std.testing.expectError(error.UnsupportedVersion, sing_box.parse(allocator, &content));
 }
 
@@ -530,4 +530,79 @@ test "sing_box keyword ownership preserves lowercase matching across merged rule
     }
     try std.testing.expect(!try sing_box_match.match(&data, "absent.example"));
     try std.testing.checkAllAllocationFailures(std.testing.allocator, parseAndDeinit, .{ &content, @import("wizdns").resources.types.ResourceFormat.sing_box });
+}
+
+test "sing-box releases preserve suffix markers, UTF-8 and unknown conditions" {
+    for (@import("../../support/srs_samples.zig").samples, 1..) |sample, v| {
+        try std.testing.expectEqual(v, sample[3]);
+        var result = try buildFromReleasedSource(std.testing.allocator, sample, .sing_box);
+        defer result.data.deinit();
+        for ([_][]const u8{ "a\\.b.test", "中文.test", "exact.test", "s.test", "sub.s.test", "sub.only.test", "a\\\\.s.test" }) |text|
+            try std.testing.expect(try sing_box_match.match(&result.data, text));
+        for ([_][]const u8{ "a.b.test", "only.test", "a\\.only.test", "a\\.s.test", "not.test" }) |text|
+            try std.testing.expect(!try sing_box_match.match(&result.data, text));
+    }
+}
+
+test "resources: escaped labels remain distinct across text formats" {
+    const Format = @import("wizdns").resources.types.ResourceFormat;
+    inline for (.{ Format.hosts, Format.zone_file, Format.domain_list }, .{
+        "192.0.2.1 a\\046b.test\n", "$ORIGIN test.\na\\046b 60 IN A 192.0.2.1\n", "a\\046b.test\n",
+    }) |format, source| {
+        var result = try buildFromReleasedSource(std.testing.allocator, source, format);
+        defer result.data.deinit();
+        for ([_][]const u8{ "A\\.B.test.", "a.b.test" }, [_]bool{ true, false }) |name, want| {
+            try std.testing.expectEqual(want, switch (format) {
+                .hosts => hosts.hasMatch(&result.data, name, 1),
+                .zone_file => try formats.zone_file.match(&result.data, name),
+                .domain_list => try sing_box_match.match(&result.data, name),
+                else => unreachable,
+            });
+        }
+    }
+    var ad = try buildFromReleasedSource(std.testing.allocator, "||b.test^\n|x\\046y.test^\n||*.w.test^\n", .adguard);
+    try std.testing.expect(try sing_box_match.match(&ad.data, "x\\.y.test"));
+    try std.testing.expect(!try sing_box_match.match(&ad.data, "x.y.test"));
+    try std.testing.expect(!try sing_box_match.match(&ad.data, "x\\.w.test"));
+    try std.testing.expect(try sing_box_match.match(&ad.data, "x.w.test"));
+    defer ad.data.deinit();
+    try std.testing.expect(!try sing_box_match.match(&ad.data, "a\\.b.test"));
+    try std.testing.expect(try sing_box_match.match(&ad.data, "a\\\\.b.test"));
+}
+
+test "resources: file wildcard syntax is independent of DNS escapes" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "a\\*.test", "a\\042.test" }) |line| {
+        var data = try buildFromReleasedSource(a, line, .domain_list);
+        defer data.data.deinit();
+        try std.testing.expect(try sing_box_match.match(&data.data, "a*.test"));
+        try std.testing.expect(!try sing_box_match.match(&data.data, "abc.test"));
+    }
+    try std.testing.expectError(error.InvalidFormat, buildFromReleasedSource(a, "a*.test", .domain_list));
+    for ([_][]const u8{ "||*.a\\.b.test^", "||*.a\\046b.test^" }) |line| {
+        var data = try buildFromReleasedSource(a, line, .adguard);
+        defer data.data.deinit();
+        try std.testing.expect(try sing_box_match.match(&data.data, "x.a\\.b.test"));
+        try std.testing.expect(!try sing_box_match.match(&data.data, "x.a.b.test"));
+        try std.testing.expect(!try sing_box_match.match(&data.data, "x\\.a\\.b.test"));
+    }
+}
+
+test "resources: wire UTF-8 uses decimal escapes and does not imply IDNA conversion" {
+    const dns = @import("wizdns").wire.dns;
+    const a = std.testing.allocator;
+    const query = try dns.address_query.buildQueryPacket(a, "中文.test", 1);
+    defer a.free(query);
+    var buf: [dns.name.MAX_PRESENTATION_BYTES]u8 = undefined;
+    const parsed = try dns.parseRequestIntoBuffer(query, &buf);
+    try std.testing.expectEqualStrings("\\228\\184\\173\\230\\150\\135.test", parsed.name);
+    for (@import("../../support/srs_samples.zig").samples) |sample| {
+        var data = try buildFromReleasedSource(a, sample, .sing_box);
+        defer data.data.deinit();
+        try std.testing.expect(!try sing_box_match.matchNormalized(&data.data, parsed.name));
+        try std.testing.expect(!try sing_box_match.matchNormalized(&data.data, "xn--fiq228c.test"));
+    }
+    var text = try buildFromReleasedSource(a, parsed.name, .domain_list);
+    defer text.data.deinit();
+    try std.testing.expect(try sing_box_match.matchNormalized(&text.data, parsed.name));
 }

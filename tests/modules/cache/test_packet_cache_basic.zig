@@ -327,8 +327,8 @@ test "response cache rule IDs reserve zero and reject overflow before increment"
     const key = wizdns.internals.query_cache_key;
     const query = try buildDnsQuery(std.testing.allocator, 1, "example.test", 1);
     defer std.testing.allocator.free(query);
-    _ = try key.response("example.test", 1, 1, null, "local", std.math.maxInt(u32) - 1, query, .stream);
+    _ = try key.response(1, 1, null, "local", std.math.maxInt(u32) - 1, query, .stream);
     for ([_]usize{ std.math.maxInt(u32), std.math.maxInt(usize) }) |idx| {
-        try std.testing.expectError(error.RuleIndexOverflow, key.response("example.test", 1, 1, null, "local", idx, query, .stream));
+        try std.testing.expectError(error.RuleIndexOverflow, key.response(1, 1, null, "local", idx, query, .stream));
     }
 }

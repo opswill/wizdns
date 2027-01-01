@@ -153,14 +153,14 @@ pub fn operation(comptime task: Task, ctx: anytype, i: usize) !void {
             if (analysis.ttl_count != 32 or analysis.lifetime != 600) return error.WrongAnalysis;
         },
         .packet_key_ecs, .packet_key_source => {
-            const key = try ti.query_cache_key.packet(domain, 1, 1, "bench", ctx.source, true, ctx.packet, .datagram);
+            const key = try ti.query_cache_key.packet(1, 1, "bench", ctx.source, true, ctx.packet, .datagram);
             std.mem.doNotOptimizeAway(key.ptr);
         },
         .packet_key, .response_key => {
             const key = if (task == .packet_key)
-                try ti.query_cache_key.packet(domain, 1, 1, "bench", null, false, ctx, .datagram)
+                try ti.query_cache_key.packet(1, 1, "bench", null, false, ctx, .datagram)
             else
-                try ti.query_cache_key.response(domain, 1, 1, "bench", "local", 0, ctx, .stream);
+                try ti.query_cache_key.response(1, 1, "bench", "local", 0, ctx, .stream);
             std.mem.doNotOptimizeAway(key.ptr);
         },
         .packet_hit, .packet_miss => {

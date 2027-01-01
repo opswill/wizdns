@@ -36,6 +36,7 @@ const ruleItemNetworkIsExpensive: u8 = 19;
 const ruleItemNetworkIsConstrained: u8 = 20;
 const ruleItemNetworkInterfaceAddress: u8 = 21;
 const ruleItemDefaultInterfaceAddress: u8 = 22;
+const ruleItemPackageNameRegex: u8 = 23;
 const ruleItemFinal: u8 = 0xFF;
 
 const readExact = sing_box_reader.readExact;
@@ -60,7 +61,7 @@ pub fn parse(allocator: std.mem.Allocator, content: []const u8) !types.ResourceD
     }
 
     const version = try reader.takeByte();
-    if (version == 0 or version > 4) {
+    if (version == 0 or version > 5) {
         logger.err(SCOPE, "Unsupported SRS version: {d}", .{version});
         return error.UnsupportedVersion;
     }
@@ -89,6 +90,7 @@ pub fn parse(allocator: std.mem.Allocator, content: []const u8) !types.ResourceD
     errdefer root_rules.deinit(allocator);
 
     var parse_ctx = SrsParseContext{
+        .version = version,
         .allocator = allocator,
         .nodes = &nodes,
         .children = &children,
@@ -138,6 +140,7 @@ pub fn parse(allocator: std.mem.Allocator, content: []const u8) !types.ResourceD
 }
 
 const SrsParseContext = struct {
+    version: u8,
     allocator: std.mem.Allocator,
     nodes: *std.ArrayList(types.SrsRuleNode),
     children: *std.ArrayList(u32),
@@ -409,7 +412,8 @@ fn readDefaultRule(ctx: *SrsParseContext, reader: *std.Io.Reader) anyerror!u32 {
                 try skipVarbinStringSlice(reader);
                 has_unsupported_items = true;
             },
-            ruleItemPackageName => {
+            ruleItemPackageName, ruleItemPackageNameRegex => {
+                if (item_type == ruleItemPackageNameRegex and ctx.version < 5) return error.InvalidFormat;
                 try skipVarbinStringSlice(reader);
                 has_unsupported_items = true;
             },

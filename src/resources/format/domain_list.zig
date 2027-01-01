@@ -55,33 +55,40 @@ pub fn parseToMatcher(
             logger.err(SCOPE, "第 {d} 行：格式错误，'domain_list' 应为域名，但检测到 IP 地址：{s}", .{ line_num, line });
             return error.InvalidFormat;
         }
+        const is_wildcard = line.len > 2 and std.mem.startsWith(u8, line, "*.");
+        const plain_domain = if (is_wildcard) line[2..] else line;
         var needs_lowercase = false;
-        for (line) |c| {
+        var has_escape = false;
+        var i: usize = 0;
+        while (i < plain_domain.len) {
+            const c = plain_domain[i];
+            i += 1;
+            if (c == '\\') {
+                _ = dns_name.readEscape(plain_domain, &i) catch return error.InvalidFormat;
+                has_escape = true;
+                continue;
+            }
             if (std.ascii.isUpper(c)) needs_lowercase = true;
-            if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-' and c != '*' and c != '_') {
+            if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-' and c != '_') {
                 logger.err(SCOPE, "第 {d} 行：格式错误，域名包含非法字符：{s}", .{ line_num, line });
                 return error.InvalidFormat;
             }
-        }
-        const is_wildcard = line.len > 2 and std.mem.startsWith(u8, line, "*.");
-        const plain_domain = if (is_wildcard) line[2..] else line;
-        if (std.mem.findScalar(u8, plain_domain, '*') != null) {
-            logger.err(SCOPE, "Line {d}: only '*.' prefix wildcards are supported: {s}", .{ line_num, line });
-            return error.InvalidFormat;
         }
         if (is_wildcard and plain_domain[0] == '.') {
             logger.err(SCOPE, "Line {d}: invalid wildcard domain '{s}'", .{ line_num, line });
             return error.InvalidFormat;
         }
-        _ = dns_name.encodedWireLength(plain_domain) catch |err| {
-            logger.err(SCOPE, "Line {d}: invalid domain '{s}': {}", .{ line_num, line, err });
-            return error.InvalidFormat;
+        var buf: [dns_name.MAX_PRESENTATION_BYTES]u8 = undefined;
+        const text = if (has_escape)
+            dns_name.canonicalInto(plain_domain, &buf) catch return error.InvalidFormat
+        else blk: {
+            _ = dns_name.encodedWireLength(plain_domain) catch |err| {
+                logger.err(SCOPE, "Line {d}: invalid domain '{s}': {}", .{ line_num, line, err });
+                return error.InvalidFormat;
+            };
+            break :blk dns_name.withoutTrailingDot(plain_domain);
         };
-        // The builder copies keys before the source buffer is released.
-        const lower_domain = if (needs_lowercase)
-            try dns_name.normalizeLowerWithoutTrailingDotAlloc(temp_allocator, plain_domain)
-        else
-            std.mem.cutSuffix(u8, plain_domain, ".") orelse plain_domain;
+        const lower_domain = if (needs_lowercase or has_escape) try std.ascii.allocLowerString(temp_allocator, text) else text;
         if (is_wildcard) {
             try suffixes.append(temp_allocator, lower_domain);
         } else {

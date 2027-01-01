@@ -77,6 +77,7 @@ pub const PendingQueryInput = struct {
 };
 
 pub const OriginalRequest = struct {
+    wire_name_len: u8,
     allocator: std.mem.Allocator,
     storage: []u8,
     packet: []u8,

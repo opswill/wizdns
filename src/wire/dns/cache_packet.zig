@@ -129,9 +129,12 @@ pub fn patchTtls(packet: []u8, fields: []const TtlField, age_seconds: u64, stale
     }
 }
 
-pub fn questionCanPatch(request: []const u8, expected: QuestionPatch) bool {
-    const actual = firstQuestionPatch(request) catch return false;
-    return actual != null and actual.?.offset == expected.offset and actual.?.len == expected.len;
+pub fn questionCanPatch(request: []const u8, response: []const u8, expected: QuestionPatch) bool {
+    const start: usize = expected.offset;
+    const end = start + expected.len;
+    // Length octets are below ASCII 'A'. QTYPE and QCLASS must match byte for byte.
+    return request.len >= end + 4 and std.ascii.eqlIgnoreCase(request[start..end], response[start..end]) and
+        std.mem.eql(u8, request[end..][0..4], response[end..][0..4]);
 }
 
 fn firstQuestionPatch(packet: []const u8) !?QuestionPatch {
@@ -145,7 +148,7 @@ fn firstQuestionPatch(packet: []const u8) !?QuestionPatch {
         if (len > dns_name.MAX_LABEL_BYTES or pos + len > packet.len) return error.InvalidQuestion;
         pos += len;
     }
-    if (pos + 4 > packet.len) return error.InvalidQuestion;
+    if (pos + 4 > packet.len or pos - start > dns_name.MAX_WIRE_BYTES) return error.InvalidQuestion;
     const offset = std.math.cast(u16, start) orelse return error.InvalidQuestion;
     const len = std.math.cast(u16, pos - start) orelse return error.InvalidQuestion;
     return .{ .offset = offset, .len = len };

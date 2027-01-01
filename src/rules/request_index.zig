@@ -29,14 +29,16 @@ pub const RequestIndex = struct {
     qtype: QtypeMap = .empty,
     listener: StringMap = .empty,
     qname_full: StringMap = .empty,
-    full_lengths: std.StaticBitSet(packet.name.MAX_TEXT_BYTES + 1) = .empty,
+    // Lengths sharing the low byte only cause an extra full-key lookup.
+    full_lengths: std.StaticBitSet(256) = .empty,
     qname_suffix: StringMap = .empty,
     domain_only: bool = false,
     qtype_only: bool = false,
+    sole_qtype: ?struct { code: u16, refs: []const StepRef } = null,
     has_dotted_suffix: bool = false,
     has_bare_suffix: bool = false,
-    min_suffix_len: u8 = 255,
-    max_suffix_len: u8 = 0,
+    min_suffix_len: u16 = std.math.maxInt(u16),
+    max_suffix_len: u16 = 0,
     owned_keys: std.ArrayList([]u8) = .empty,
 
     pub fn addStep(self: *RequestIndex, gate: ?*const types.RequestMatch, rule_index: u32, flat_index: u32, gate_node: u32) !void {
@@ -58,6 +60,17 @@ pub const RequestIndex = struct {
         }
     }
 
+    pub fn finish(self: *RequestIndex, steps: usize, qtype_only: bool) void {
+        self.domain_only = self.qname_fallback.items.len == steps;
+        self.qtype_only = qtype_only and self.qtype.count() != 0;
+        if (self.qtype_only and self.qtype.count() == 1) {
+            // Borrow only after the map and shared lists have stopped growing.
+            var it = self.qtype.iterator();
+            const entry = it.next().?;
+            self.sole_qtype = .{ .code = entry.key_ptr.*, .refs = self.references(entry.value_ptr) };
+        }
+    }
+
     pub fn deinit(self: *RequestIndex) void {
         self.qtype.deinit(self.allocator);
         self.listener.deinit(self.allocator);
@@ -76,31 +89,36 @@ pub const RequestIndex = struct {
     }
 
     pub fn candidates(self: *const RequestIndex, context: *const request_match.RequestMatchContext, start_index: usize) CandidateSet {
-        var set = CandidateSet{};
+        var set: CandidateSet = undefined;
         const ok = self.populateCandidates(&set, context, start_index);
         std.debug.assert(ok);
         return set;
     }
 
-    /// Populates `set` in-place. Returns false only if `set` is too small for the matched lists.
+    /// Initializes a fresh candidate set. Returns false if the matched lists do not fit.
     pub fn populateCandidates(self: *const RequestIndex, set: anytype, context: *const request_match.RequestMatchContext, start_index: usize) bool {
+        // Only lists below count are live. Avoid clearing the entire stack buffer on every query.
+        set.count = 0;
+        set.order = .unchecked;
         if (self.qtype_only) {
             const qt = context.query_type orelse return true;
-            const bucket = self.qtype.getPtr(qt) orelse return true;
-            const refs = self.references(bucket);
+            const refs = if (self.sole_qtype) |sole| blk: {
+                if (qt != sole.code) return true;
+                break :blk sole.refs;
+            } else self.references(self.qtype.getPtr(qt) orelse return true);
             return set.tryAdd(if (start_index == 0) refs else sliceAfterRule(refs, @intCast(start_index - 1)));
         }
         if (self.qname_fallback.items.len != 0) {
             if (context.query_domain_lower) |domain| {
                 const normalized = request_match.trimDomainTrailingDot(domain);
                 // Unbounded inputs cannot use the DNS suffix list bound or prove a normalized hit.
-                if (normalized.len > packet.name.MAX_TEXT_BYTES or
-                    (normalized.len > 1 and normalized[normalized.len - 1] == '.'))
+                if (normalized.len > packet.name.MAX_PRESENTATION_BYTES or
+                    (normalized.len > 1 and packet.name.isBoundary(normalized, normalized.len - 1)))
                 {
                     if (!set.tryAdd(self.qname_fallback.items)) return false;
                 } else {
                     const saved_count = set.count;
-                    if (self.full_lengths.isSet(normalized.len)) {
+                    if (self.full_lengths.isSet(normalized.len & 255)) {
                         if (self.qname_full.getPtr(normalized)) |refs| {
                             if (!set.tryAdd(self.references(refs))) return false;
                         }
@@ -158,9 +176,11 @@ pub const RequestIndex = struct {
         // A bare key starts one byte after a separator. A dotted key includes it.
         const first = domain.len -| (@as(usize, self.max_suffix_len) + 1);
         const end = domain.len -| (self.min_suffix_len -| @as(u8, @intFromBool(self.has_dotted_suffix)));
-        for (domain[first..end], first..) |ch, idx| {
-            if (ch != '.') continue;
-            if (idx > 0 and domain[idx - 1] == '.') return .invalid_dots;
+        for (first..end) |idx| {
+            if (!packet.name.isBoundary(domain, idx)) continue;
+            // Direct callers can supply non-DNS text with more than 127 labels.
+            if (@TypeOf(set.*) == CandidateSet and set.count > 254) return .invalid_dots;
+            if (idx > 0 and packet.name.isBoundary(domain, idx - 1)) return .invalid_dots;
             if (self.has_dotted_suffix) {
                 if (self.qname_suffix.getPtr(domain[idx..])) |refs| {
                     if (!set.tryAdd(self.references(refs))) return .overflow;
@@ -242,8 +262,7 @@ pub const RequestIndex = struct {
         if (!normalize_domain) return value;
         const key = try request_match.lowerDomainKey(self.allocator, &self.owned_keys, map, request_match.trimDomainTrailingDot(value));
         if (is_suffix) {
-            // Longer presentation names use the ordered fallback.
-            const len: u8 = @intCast(@min(key.len, 255));
+            const len: u16 = @intCast(@min(key.len, std.math.maxInt(u16)));
             self.min_suffix_len = @min(self.min_suffix_len, len);
             self.max_suffix_len = @max(self.max_suffix_len, len);
             if (key.len > 0 and key[0] == '.') {
@@ -251,8 +270,8 @@ pub const RequestIndex = struct {
             } else {
                 self.has_bare_suffix = true;
             }
-        } else if (key.len <= packet.name.MAX_TEXT_BYTES) {
-            self.full_lengths.set(key.len);
+        } else if (key.len <= packet.name.MAX_PRESENTATION_BYTES) {
+            self.full_lengths.set(key.len & 255);
         }
         return key;
     }
@@ -376,7 +395,7 @@ pub fn CandidateList(comptime max_lists: usize) type {
 
 /// Small stack fast-path covering typical multi-label DNS queries.
 pub const SmallCandidateSet = CandidateList(16);
-/// Full bound for a 253-byte DNS name (127 labels * 2 suffix lookups + 6 fixed lists + mark fallback).
+/// Full bound for a 255-byte wire name (127 labels * 2 suffix lookups + 6 fixed lists + mark fallback).
 pub const CandidateSet = CandidateList(264);
 
 fn compareRule(index: u32, ref: StepRef) std.math.Order {

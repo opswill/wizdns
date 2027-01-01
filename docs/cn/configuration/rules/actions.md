@@ -115,6 +115,7 @@
 - 使用 `resource` 时，`rcode` 必须是 `NOERROR`（或 `0`/`NODATA`）。
 - 显式 RR 和 `zone_file` 资源响应支持类型：`A` / `AAAA` / `CNAME` / `NS` / `PTR` / `TXT` / `MX` / `SOA` / `SRV`。zone 文件中的其他类型仍可用于资源匹配，但不会由 `reply.resource` 输出。
 - RR 的 `name` 可省略；省略时默认继承当前 Question 的 `qname`，显式填写时可覆盖 owner name。
+- 显式 owner 和域名型 RDATA 与 `qname.full` 使用相同的 DNS 转义。例如 `"name": "a\\.b.test."` 将 `a.b` 写入一个标签。TXT 仍按文本处理。
 - 构造响应时会做严格 QTYPE 过滤（仅保留与查询类型匹配的 RR，`CNAME` 始终保留；`ANY` 查询保留上述可输出类型）。域名存在但没有可输出的查询类型时返回 `NOERROR` 空 Answer；只有域名不存在时返回 `NXDOMAIN`。
 
 ---

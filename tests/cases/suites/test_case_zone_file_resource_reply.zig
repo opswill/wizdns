@@ -21,7 +21,7 @@ test "case: reply resource serves inline zone_file records" {
         \\      "name": "zone1",
         \\      "type": "inline",
         \\      "format": "zone_file",
-        \\      "source": {{ "data": ["$ORIGIN zone.case.test.", "$TTL 70", "www IN A 10.20.30.40"] }}
+        \\      "source": {{ "data": ["$ORIGIN zone.case.test.", "$TTL 70", "www IN A 10.20.30.40", "a\\046b IN A 10.20.30.41", "a.b IN A 10.20.30.42"] }}
         \\    }}
         \\  ],
         \\  "rules": [
@@ -49,4 +49,10 @@ test "case: reply resource serves inline zone_file records" {
     const packet = try fixtures.queryDnsOverUdp(listen_port, "www.zone.case.test", 1, 0xF101, 5000, std.testing.allocator);
     defer std.testing.allocator.free(packet);
     try fixtures.expectSingleAAnswer(packet, "www.zone.case.test", "10.20.30.40", 70);
+
+    for ([_][]const u8{ "a\\.b.zone.case.test", "a.b.zone.case.test" }, [_][]const u8{ "10.20.30.41", "10.20.30.42" }) |name, ip| {
+        const answer = try fixtures.queryDnsOverUdp(listen_port, name, 1, 0xF102, 5000, std.testing.allocator);
+        defer std.testing.allocator.free(answer);
+        try fixtures.expectSingleAAnswer(answer, name, ip, 70);
+    }
 }

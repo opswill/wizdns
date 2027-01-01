@@ -402,3 +402,21 @@ test "config.parser: malformed time range fields fail during parsing" {
         try std.testing.expectError(case[1], parser.parseRequestMatch(parsed.value, allocator, "request.match"));
     }
 }
+
+test "config.parser: DNS name escapes are compiled once and keywords stay literal" {
+    var parsed = try parseJsonValue(std.testing.allocator,
+        \\{"qname":{"full":["A\\046B.test."],"prefix":["x\\."],"suffix":[".x\\092.test"],"keyword":["\\046"]}}
+    );
+    defer parsed.deinit();
+    const match = try parser.parseRequestMatch(parsed.value, std.testing.allocator, "request.match");
+    defer wizdns.internals.config_match_primitives.freeRequestMatch(std.testing.allocator, &match);
+    try std.testing.expectEqualStrings("A\\.B.test", match.qname.full.?[0]);
+    try std.testing.expectEqualStrings("x\\.", match.qname.prefix.?[0]);
+    try std.testing.expectEqualStrings(".x\\\\.test", match.qname.suffix.?[0]);
+    try std.testing.expectEqualStrings("\\046", match.qname.keyword.?[0]);
+    var invalid = try parseJsonValue(std.testing.allocator,
+        \\{"qname":{"suffix":["ok.test","a\\256.test"]}}
+    );
+    defer invalid.deinit();
+    try std.testing.expectError(error.InvalidDomainName, parser.parseRequestMatch(invalid.value, std.testing.allocator, "request.match"));
+}

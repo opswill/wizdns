@@ -101,7 +101,7 @@ fn processEditsAndTerminal(
             .reply => |rep_info| {
                 const rep = rep_info.action.*;
                 if (rep.resource) |res_name| {
-                    const query_domain = context.query_domain orelse {
+                    const query_domain = context.query_domain_lower orelse context.query_domain orelse {
                         logger.errWithId(SCOPE, request_id, "reply(resource) 缺少查询域名", .{});
                         return error.MissingQueryDomain;
                     };

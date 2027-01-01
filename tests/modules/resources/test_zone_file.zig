@@ -444,3 +444,16 @@ test "zone TXT preserves escaped whitespace at line and comment boundaries" {
         try std.testing.expectEqualStrings(case.expected, data.zone_file.records[0].rdata.TXT);
     }
 }
+
+test "zone: a dangling escape cannot absorb the origin separator" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidDomainName, zone_file.parse(a, "$ORIGIN test.\nx 60 IN CNAME end\\\n"));
+    var zone = try zone_file.parse(a, "$ORIGIN test.\nx 60 IN CNAME end\\\\\nend\\\\ 60 IN A 192.0.2.1\nend\\. 60 IN A 192.0.2.2\n");
+    defer zone.deinit();
+    const records = (try zone_file.lookup(&zone, "X.TEST.", 1, a)).?;
+    defer a.free(records);
+    try std.testing.expectEqual(2, records.len);
+    try std.testing.expectEqualStrings("end\\\\.test.", records[0].rdata.CNAME);
+    try std.testing.expectEqualStrings(records[0].rdata.CNAME, records[1].name);
+    try std.testing.expect(try zone_file.match(&zone, "end\\..test."));
+}

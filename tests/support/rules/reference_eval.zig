@@ -122,7 +122,7 @@ pub fn matchDomainValue(
             const prefix = trimDomainTrailingDot(raw_prefix);
             if (std.ascii.startsWithIgnoreCase(ctx_domain, prefix)) {
                 if (prefix.len == ctx_domain.len) return true;
-                if (ctx_domain.len > prefix.len and ctx_domain[prefix.len] == '.') return true;
+                if (ctx_domain.len > prefix.len and packet.name.isBoundary(ctx_domain, prefix.len)) return true;
             }
         }
     }
@@ -433,7 +433,7 @@ fn matchesType(names: []const []const u8, code: u16) bool {
 }
 
 fn trimDomainTrailingDot(domain: []const u8) []const u8 {
-    if (domain.len > 1 and domain[domain.len - 1] == '.') return domain[0 .. domain.len - 1];
+    if (domain.len > 1 and packet.name.isBoundary(domain, domain.len - 1)) return domain[0 .. domain.len - 1];
     return domain;
 }
 
@@ -443,14 +443,15 @@ fn matchesLinearDomains(values: []const []const u8, domain: []const u8, comptime
         if (std.ascii.eqlIgnoreCase(trimDomainTrailingDot(value), trimDomainTrailingDot(domain))) return true;
         if (suffix and std.ascii.endsWithIgnoreCase(domain, value)) {
             const prefix = domain.len - value.len;
-            if ((value.len > 0 and value[0] == '.') or (prefix > 0 and domain[prefix - 1] == '.')) return true;
+            const dotted = value.len > 0 and value[0] == '.';
+            if (prefix > 0 and packet.name.isBoundary(domain, if (dotted) prefix else prefix - 1)) return true;
         }
     }
     return false;
 }
 
 fn domainContains(domain: []const u8, keyword: []const u8) bool {
-    const needle = trimDomainTrailingDot(keyword);
+    const needle = keyword;
     if (needle.len == 0) return true;
     if (needle.len > domain.len) return false;
     var i: usize = 0;

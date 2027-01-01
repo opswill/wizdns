@@ -115,6 +115,7 @@ Build a DNS response directly, without querying upstream:
 - With `resource`, `rcode` must be `NOERROR` (or `0`/`NODATA`).
 - Explicit RRs and `zone_file` responses support `A` / `AAAA` / `CNAME` / `NS` / `PTR` / `TXT` / `MX` / `SOA` / `SRV`. Other Zone types remain available for resource matching but are not emitted by `reply.resource`.
 - RR `name` is optional and defaults to the current Question's `qname`; an explicit value overrides the owner name.
+- Explicit owners and domain-valued RDATA use the same DNS escapes as `qname.full`. For example, `"name": "a\\.b.test."` encodes `a.b` as one label. TXT remains plain text.
 - Construction strictly filters by QTYPE: only matching types remain, with `CNAME` always retained; `ANY` retains all supported output types above. Existing names without records of the requested output type return `NOERROR` with empty Answer. Only nonexistent names return `NXDOMAIN`.
 
 ---

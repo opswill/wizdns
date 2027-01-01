@@ -14,15 +14,8 @@ fn encodedTxtLength(text_len: usize) !usize {
     return checkedAdd(text_len, segment_count);
 }
 
-fn stripTrailingDot(name: []const u8) []const u8 {
-    if (name.len > 1 and name[name.len - 1] == '.') return name[0 .. name.len - 1];
-    return name;
-}
-
 pub fn canUseQuestionNamePointer(name: []const u8, question_name: []const u8) bool {
-    // Explicit owners use literal labels. Escaped questions can always use the implicit owner.
-    return name.len == 0 or (std.ascii.eqlIgnoreCase(stripTrailingDot(name), stripTrailingDot(question_name)) and
-        std.mem.findScalar(u8, question_name, '\\') == null);
+    return name.len == 0 or std.ascii.eqlIgnoreCase(dns_name.withoutTrailingDot(name), dns_name.withoutTrailingDot(question_name));
 }
 
 pub fn writeSection(

@@ -40,7 +40,7 @@ A fast, cross-platform, multi-protocol DNS proxy built with Zig, featuring rule-
 | Capability | Description |
 |---|---|
 | **Multi-Protocol Listeners & Upstreams** | Receive and forward DNS queries over `UDP`, `TCP`, `DoT`, `DoH` (HTTP/1.1, HTTP/2, HTTP/3), and `DoQ`, with optional SOCKS5 proxy support for upstreams and remote resources. |
-| **Rules & Resources Engine** | Match on domain, client address, query type, EDNS, time range, or response content; forward, reject, reply, modify, or chain rules with marks. Built-in support for `hosts`, domain/IP lists, `sing-box` SRS, AdGuard rules, and RFC 1035 zone files. |
+| **Rules & Resources Engine** | Match on domain, client address, query type, EDNS, time range, or response content; forward, reject, reply, modify, or chain rules with marks. Built-in support for `hosts`, domain/IP lists, `sing-box` SRS v1–v5, AdGuard rules, and RFC 1035 zone files. |
 | **Multi-Strategy Upstream Groups** | Combine servers with `failover`, `race`, `round_robin`, `random`, `qname_hash`, `least_inflight`, or `adaptive_score`, with automatic failure detection and recovery. |
 | **Two-Layer DNS Caching** | Pre-rule `packet` cache and post-routing `response` cache, with serve-stale and background refresh. |
 | **Observability & Tooling** | Structured logging with rotation, Prometheus `/metrics`, JSON `/stats`, and `/health` probes, plus a bilingual [config.schema.json](config.schema.json) for editor validation. |

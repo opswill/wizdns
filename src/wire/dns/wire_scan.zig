@@ -50,21 +50,25 @@ pub fn skipName(dns_packet: []const u8, pos: *usize) !void {
 
 /// Decompresses and validates a DNS name, advancing `pos` past the wire-format name.
 pub fn reconstructNameInto(dns_packet: []const u8, pos: *usize, out: []u8) ![]const u8 {
-    return reconstructName(dns_packet, pos, out, .text);
+    return reconstructName(dns_packet, pos, out, .text, null);
 }
 
 /// Decompresses a name while preserving label boundaries and folding ASCII case.
 pub fn canonicalNameInto(dns_packet: []const u8, pos: *usize, out: []u8) ![]const u8 {
-    return reconstructName(dns_packet, pos, out, .canonical);
+    return reconstructName(dns_packet, pos, out, .canonical, null);
 }
 
 pub fn uncompressedNameInto(dns_packet: []const u8, pos: *usize, out: []u8) ![]const u8 {
-    return reconstructName(dns_packet, pos, out, .wire);
+    return reconstructName(dns_packet, pos, out, .wire, null);
+}
+
+pub fn readQuestionName(packet: []const u8, pos: *usize, out: []u8, wire_len: *u8) ![]const u8 {
+    return reconstructName(packet, pos, out, .text, wire_len);
 }
 
 const NameFormat = enum { text, wire, canonical };
 
-fn reconstructName(dns_packet: []const u8, pos: *usize, out: []u8, comptime format: NameFormat) ![]const u8 {
+fn reconstructName(dns_packet: []const u8, pos: *usize, out: []u8, comptime format: NameFormat, question_len: ?*u8) ![]const u8 {
     const wire = format != .text;
     var out_len: usize = 0;
     var wire_len: usize = 1;
@@ -108,17 +112,7 @@ fn reconstructName(dns_packet: []const u8, pos: *usize, out: []u8, comptime form
         if (current + len > dns_packet.len) return error.PacketTooShort;
         const label = dns_packet[current .. current + len];
         if (!wire) {
-            for (label) |ch| {
-                if (ch == '.' or ch == '\\') {
-                    if (out.len - out_len < 4) return error.NameTooLong;
-                    out[out_len..][0..4].* = if (ch == '.') "\\046".* else "\\092".*;
-                    out_len += 4;
-                } else {
-                    if (out_len == out.len) return error.NameTooLong;
-                    out[out_len] = ch;
-                    out_len += 1;
-                }
-            }
+            out_len += try dns_name.writeLabel(out[out_len..], label);
             current += len;
             continue;
         }
@@ -131,6 +125,7 @@ fn reconstructName(dns_packet: []const u8, pos: *usize, out: []u8, comptime form
     }
 
     if (!jumped) pos.* = current;
+    if (question_len) |len| len.* = if (jumped) 0 else @intCast(wire_len);
     if (wire) {
         if (out_len >= out.len) return error.NameTooLong;
         out[out_len] = 0;

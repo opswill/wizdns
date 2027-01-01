@@ -62,14 +62,14 @@ pub const RuleEngine = struct {
         start_index: ?usize,
     ) !RequestEvalResult {
         if (context.query_domain_lower) |domain| {
-            if (request_match.hasUpperAscii(domain))
+            if (packet.name.hasUpperAscii(domain))
                 return @call(.never_inline, evaluateMixedCase, .{ self, context, start_index, domain });
         }
         return self.evaluateNormalizedRequestFromIndex(context, start_index);
     }
 
     fn evaluateMixedCase(self: *RuleEngine, context: *const request_match.RequestMatchContext, start_index: ?usize, domain: []const u8) !RequestEvalResult {
-        var lower_buf: [packet.name.MAX_WIRE_BYTES]u8 = undefined;
+        var lower_buf: [packet.name.MAX_PRESENTATION_BYTES]u8 = undefined;
         var checked = context.*;
         if (domain.len <= lower_buf.len) {
             checked.query_domain_lower = std.ascii.lowerString(&lower_buf, domain);
@@ -98,7 +98,7 @@ pub const RuleEngine = struct {
             return .{ .action = .{ .forward = .{ .default = {} } } };
         }
 
-        var candidates: request_index_mod.SmallCandidateSet = .{};
+        var candidates: request_index_mod.SmallCandidateSet = undefined;
         if (!self.request_index.populateCandidates(&candidates, context, start_idx)) {
             return @call(.never_inline, evaluateWithLargeCandidates, .{ self, context, start_idx, result_allocator });
         }
@@ -111,7 +111,7 @@ pub const RuleEngine = struct {
         start_idx: usize,
         result_allocator: std.mem.Allocator,
     ) !RequestEvalResult {
-        var candidates: request_index_mod.CandidateSet = .{};
+        var candidates: request_index_mod.CandidateSet = undefined;
         const ok = self.request_index.populateCandidates(&candidates, context, start_idx);
         std.debug.assert(ok);
         return self.runCandidates(&candidates, context, result_allocator);

@@ -617,3 +617,10 @@ test "upstreams.group: startup fails before admission when a backup cannot initi
     try std.testing.expectError(error.ProtocolHandlerNotInitialized, upstream_blocking.prepare(&group));
     try std.testing.expectEqual(@as(usize, 0), driver.submit_count);
 }
+
+test "upstream: qname hash ignores only the root dot" {
+    const hash = wizdns.internals.upstream.strategy.hashDomain;
+    try std.testing.expectEqual(hash("A\\."), hash("a\\.."));
+    try std.testing.expect(hash("a\\.") != hash("a"));
+    try std.testing.expectEqual(hash("a\\\\"), hash("A\\\\."));
+}

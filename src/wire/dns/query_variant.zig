@@ -17,24 +17,24 @@ pub fn encode(
 ) ![]const u8 {
     var name: [@import("name.zig").MAX_PRESENTATION_BYTES]u8 = undefined;
     const parsed = try packet_reader.readRequestSections(dns_packet, try packet_reader.parseHeader(dns_packet), &name);
-    return encodeParsed(dns_packet, parsed.name, parsed.header.arcount, parsed.opt, transport, out);
+    return encodeParsed(dns_packet, parsed.header.arcount, parsed.opt, transport, out);
 }
 
 /// The question and OPT summary must refer to the original, unchanged request.
-pub fn encodeParsed(dns_packet: []const u8, name: []const u8, arcount: u16, opt: edns_parser.Summary, transport: TransportProfile, out: []u8) ![]const u8 {
-    if (std.mem.findScalar(u8, name, '\\') != null) return error.UncacheableQueryName;
+pub fn encodeParsed(dns_packet: []const u8, arcount: u16, opt: edns_parser.Summary, transport: TransportProfile, out: []u8) ![]const u8 {
     if (arcount != @as(u16, @intFromBool(opt.rdata_start != 0))) return error.UnsupportedAdditionalRecord;
+    if (out.len < 5) return error.WriteFailed;
+    out[0..5].* = .{ 2, dns_packet[2], dns_packet[3], @backingInt(transport), @intCast(arcount) };
+    const record = opt.view(dns_packet) orelse return out[0..5];
+    if (out.len < 11) return error.WriteFailed;
+    out[5] = record.version;
+    out[6] = record.extended_rcode;
+    std.mem.writeInt(u16, out[7..9], (@as(u16, @intFromBool(record.dnssec_ok)) << 15) | record.z, .big);
+    std.mem.writeInt(u16, out[9..11], if (transport == .datagram) @max(record.udp_size, 512) else 0, .big);
     var writer = std.Io.Writer.fixed(out);
-    try writer.writeByte(2);
-    try writer.writeInt(u16, std.mem.readInt(u16, dns_packet[2..4], .big), .big);
-    try writer.writeByte(@backingInt(transport));
-
-    if (opt.view(dns_packet)) |record| {
-        try writer.writeByte(1);
-        try writer.writeByte(record.version);
-        try writer.writeByte(record.extended_rcode);
-        try writer.writeInt(u16, (@as(u16, @intFromBool(record.dnssec_ok)) << 15) | record.z, .big);
-        try writer.writeInt(u16, if (transport == .datagram) @max(record.udp_size, 512) else 0, .big);
+    writer.end = 11;
+    // The validated summary already covers every option when only presence matters.
+    if (!opt.presence_only) {
         var options = edns_parser.OptionIterator.init(record.raw_options);
         while (try options.next()) |option| {
             if (option.code == .PADDING or option.code == .COOKIE) continue;
@@ -46,15 +46,15 @@ pub fn encodeParsed(dns_packet: []const u8, name: []const u8, arcount: u16, opt:
                 try writer.writeAll(option.data);
             }
         }
-        if (record.presence.padding) {
-            try writer.writeInt(u16, edns_types.OptionCode.PADDING.toU16(), .big);
-            try writer.writeInt(u16, 0, .big);
-        }
-        if (record.presence.cookie) {
-            try writer.writeInt(u16, edns_types.OptionCode.COOKIE.toU16(), .big);
-            try writer.writeInt(u16, 0, .big);
-        }
-    } else try writer.writeByte(0);
+    }
+    if (record.presence.padding) {
+        try writer.writeInt(u16, edns_types.OptionCode.PADDING.toU16(), .big);
+        try writer.writeInt(u16, 0, .big);
+    }
+    if (record.presence.cookie) {
+        try writer.writeInt(u16, edns_types.OptionCode.COOKIE.toU16(), .big);
+        try writer.writeInt(u16, 0, .big);
+    }
     return writer.buffered();
 }
 

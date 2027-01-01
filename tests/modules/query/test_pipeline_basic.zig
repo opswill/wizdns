@@ -1186,8 +1186,8 @@ fn checkSecondPending(mode: enum { plain, cached, modified }) !void {
                 try std.testing.expectEqual(op.original_request.?.packet_cache_key.?.ptr, owned.packet_cache_key.?.ptr);
                 try std.testing.expectEqualSlices(u8, owned.storage, owned.response_cache_key.?);
                 const keys = wizdns.internals.query_cache_key;
-                _ = try keys.response("unrelated.test", 1, 1, "udp", "other", 1, query, .stream);
-                try std.testing.expectEqualSlices(u8, try keys.response("response-continue-forward.operation.test", 1, 1, "udp", pending.target.getName(), 1, query, .datagram), owned.response_cache_key.?);
+                _ = try keys.response(1, 1, "udp", "other", 1, query, .stream);
+                try std.testing.expectEqualSlices(u8, try keys.response(1, 1, "udp", pending.target.getName(), 1, query, .datagram), owned.response_cache_key.?);
             } else if (mode == .plain) try std.testing.expectEqual(0, owned.storage.len);
             if (mode == .modified) {
                 try std.testing.expectEqualSlices(u8, query, op.original_request.?.packet);

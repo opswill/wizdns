@@ -45,14 +45,16 @@ test "rules: candidate merge preserves order and resets active slots between que
     try std.testing.expectEqual(@as(u32, 3), continued.next().?.step_flat_index);
     try std.testing.expect(continued.next() == null);
 
-    var sparse = engine.request_index.candidates(&.{}, 0);
-    try std.testing.expect(sparse.next() == null);
+    try std.testing.expect(engine.request_index.populateCandidates(&all, &ctx_with_mark, 0));
+    try std.testing.expectEqual(0, all.next().?.step_flat_index);
+    try std.testing.expect(engine.request_index.populateCandidates(&all, &.{}, 0));
+    try std.testing.expect(all.next() == null);
     var empty = engine.request_index.candidates(&context, rules.len);
     try std.testing.expect(empty.next() == null);
 }
 
 test "rules: uppercase detection agrees with ASCII across block boundaries" {
-    const hasUpper = ti.rules.request_match.hasUpperAscii;
+    const hasUpper = @import("wizdns").wire.dns.name.hasUpperAscii;
     var buf: [66]u8 = @splat('a');
     for (0..buf.len) |len| {
         const value = buf[1..][0..len];
@@ -253,6 +255,42 @@ fn checkMixedDomains(allocator: std.mem.Allocator) !void {
 
 test "rules: sorted alternatives preserve domain semantics and regex reachability across allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkMixedDomains, .{});
+}
+
+test "rules: sole QTYPE resumes across gaps and repeated steps after engine construction" {
+    const wiz = @import("wizdns");
+    const a = std.testing.allocator;
+    const step = wiz.config.types.RequestRule{
+        .match = .{ .qtype = &.{ "A", "TYPE1" } },
+        .actions = &.{.{ .reject = .{ .drop = true } }},
+    };
+    const rules = [_]wiz.config.types.Rule{
+        .{ .name = "first", .request = &.{step} },
+        .{ .name = "gap" },
+        .{ .name = "repeated", .request = &.{ step, step } },
+        .{ .name = "last", .request = &.{step} },
+    };
+    for ([_]usize{ 1, rules.len }) |n| {
+        var engine = try wiz.rules.RuleEngine.init(rules[0..n], null, a);
+        defer engine.deinit();
+        try std.testing.expect(engine.request_index.sole_qtype != null);
+        for ([_]?u16{ null, 28, 1 }) |qt| {
+            for (0..n + 1) |start| {
+                const result = try engine.evaluateNormalizedRequestFromIndex(&.{ .query_type = qt }, start);
+                defer result.deinit(a);
+                const expected: ?usize = if (qt != 1 or start >= n) null else if (start == 1) 2 else start;
+                try std.testing.expectEqual(expected, result.matched_rule_index);
+            }
+        }
+    }
+    const dense: [4]wiz.config.types.Rule = @splat(rules[0]);
+    var engine = try wiz.rules.RuleEngine.init(&dense, null, a);
+    defer engine.deinit();
+    for (0..dense.len + 1) |start| {
+        var list = engine.request_index.candidates(&.{ .query_type = 1 }, start);
+        for (start..dense.len) |i| try std.testing.expectEqual(i, list.next().?.rule_index);
+        try std.testing.expect(list.next() == null);
+    }
 }
 
 test "rules: continuation jumps past duplicate keys and removes exhausted lists" {
@@ -517,7 +555,7 @@ test "rules: suffix length bounds include both ends with bare and dotted keys" {
     }
 }
 
-test "rules: exact length filter uses normalized keys and preserves long-name fallback" {
+test "rules: exact length filter includes names beyond 253 presentation bytes" {
     const wiz = @import("wizdns");
     const a = std.testing.allocator;
     const label = &@as([63]u8, @splat('a'));
@@ -526,7 +564,7 @@ test "rules: exact length filter uses normalized keys and preserves long-name fa
     const match = wiz.config.types.RequestMatch{ .qname = .{ .full = &.{ "AbC.", "length", longest, extended } } };
     var engine = try wiz.rules.RuleEngine.init(&.{.{ .name = "full", .request = &.{.{ .match = match, .actions = &.{.{ .reject = .{ .drop = true } }} }} }}, null, a);
     defer engine.deinit();
-    try std.testing.expectEqual(3, engine.request_index.full_lengths.count());
+    try std.testing.expectEqual(4, engine.request_index.full_lengths.count());
     for ([_][]const u8{ "a", "abc", "abc.", "abd", "abcd", "length", longest, longest ++ ".", extended, extended ++ "x" }) |name| {
         const ctx = ti.rules.request_match.RequestMatchContext{ .query_domain = name, .query_domain_lower = name };
         const result = try engine.evaluateNormalizedRequestFromIndex(&ctx, null);
@@ -656,5 +694,55 @@ test "rules: skipping exhausted candidates preserves ordered ranges before and a
         try std.testing.expectEqual(2, list.next().?.rule_index);
         try std.testing.expectEqual(3, list.next().?.rule_index);
         try std.testing.expect(list.next() == null);
+    }
+}
+
+test "rules: escaped label boundaries agree in indexed, hashed and linear predicates" {
+    const wiz = @import("wizdns");
+    const types = wiz.config.types;
+    const a = std.testing.allocator;
+    const many: [32][]const u8 = @splat(".b.test");
+    for ([_]types.DomainMatcher{
+        .{ .suffix = &.{"b.test"} }, .{ .suffix = &.{".b.test"} }, .{ .suffix = &many, .keyword = &.{"never"} }, .{ .suffix = &.{"b.test"}, .keyword = &.{"never"} },
+    }) |matcher| {
+        var engine = try wiz.rules.RuleEngine.init(&.{.{ .name = "boundary", .request = &.{.{ .match = .{ .qname = matcher }, .actions = &.{.{ .reject = .{ .drop = true } }} }} }}, null, a);
+        defer engine.deinit();
+        for ([_][]const u8{ "a\\.b.test", "a\\\\.b.test", "a\\..b.test", "a.b.test" }, [_]bool{ false, true, true, true }) |text, expected| {
+            const result = try engine.evaluateRequest(&.{ .query_domain_lower = text });
+            defer result.deinit(a);
+            try std.testing.expectEqual(expected, result.matched_rule_index != null);
+        }
+    }
+    var engine = try wiz.rules.RuleEngine.init(&.{.{ .name = "prefix", .request = &.{.{ .match = .{ .qname = .{ .prefix = &.{"a\\."} } }, .actions = &.{.{ .reject = .{ .drop = true } }} }} }}, null, a);
+    defer engine.deinit();
+    for ([_][]const u8{ "a\\.", "a\\..x", "a\\.x", "a.x" }, [_]bool{ true, true, false, false }) |text, expected| {
+        const result = try engine.evaluateRequest(&.{ .query_domain_lower = text });
+        defer result.deinit(a);
+        try std.testing.expectEqual(expected, result.matched_rule_index != null);
+    }
+}
+
+test "rules: long escaped names prove full and suffix hits without a linear scan" {
+    const wiz = @import("wizdns");
+    const a = std.testing.allocator;
+    var buf: [wiz.wire.dns.name.MAX_PRESENTATION_BYTES]u8 = undefined;
+    const n = try wiz.wire.dns.name.writeLabel(&buf, &@as([63]u8, @splat(255)));
+    const label = buf[0..n];
+    const suffix = try std.mem.concat(a, u8, &.{ label, ".", label, ".", label, ".", label[0 .. 59 * 4] });
+    defer a.free(suffix);
+    const dotted = try std.mem.concat(a, u8, &.{ ".", suffix });
+    defer a.free(dotted);
+    const full = try std.mem.concat(a, u8, &.{ "x", dotted });
+    defer a.free(full);
+    try std.testing.expectEqual(255, try wiz.wire.dns.name.encodedWireLength(full));
+    for ([_]wiz.config.types.DomainMatcher{ .{ .full = &.{full} }, .{ .suffix = &.{suffix} }, .{ .suffix = &.{dotted} } }) |matcher| {
+        var engine = try wiz.rules.RuleEngine.init(&.{.{ .name = "long", .request = &.{.{ .match = .{ .qname = matcher }, .actions = &.{.{ .reject = .{ .drop = true } }} }} }}, null, a);
+        defer engine.deinit();
+        var hit = engine.request_index.candidates(&.{ .query_domain_lower = full }, 0);
+        try std.testing.expectEqual(engine.predicates.request_steps.items[0].root_node, hit.next().?.proven_node);
+        var miss = engine.request_index.candidates(&.{ .query_domain_lower = full[0 .. full.len - 4] }, 0);
+        try std.testing.expect(miss.next() == null);
+        var collision = engine.request_index.candidates(&.{ .query_domain_lower = full[0 .. full.len - 768] }, 0);
+        try std.testing.expect(collision.next() == null);
     }
 }

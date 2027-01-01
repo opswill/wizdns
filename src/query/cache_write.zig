@@ -24,7 +24,6 @@ pub fn packet(
 pub const ResponseInput = struct {
     listener_name: ?[]const u8,
     query_packet: []const u8,
-    normalized_qname: ?[]const u8,
     qtype: u16,
     qclass: u16,
     upstream_name: []const u8,
@@ -40,9 +39,7 @@ pub fn response(
     request_id: []const u8,
 ) bool {
     if (policy_epoch != cache.policy_epoch.current()) return false;
-    const qname = input.normalized_qname orelse return false;
     const key = cache_key.response(
-        qname,
         input.qtype,
         input.qclass,
         input.listener_name,

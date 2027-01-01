@@ -37,13 +37,18 @@ pub const OptionIterator = struct {
 pub const Summary = struct {
     rdata_start: u16 = 0,
     presence: types.Presence = .{},
+    presence_only: bool = false,
 
     pub fn observe(self: *Summary, packet: []const u8, rr: wire_scan.ResourceRecordInfo) !void {
         if (packet[rr.start] != 0) return error.InvalidEdnsOptName;
         if (self.rdata_start != 0) return error.DuplicateEdnsOpt;
         self.rdata_start = std.math.cast(u16, rr.rdata_start) orelse return error.PacketTooLong;
         var it = OptionIterator.init(packet[rr.rdata_start..rr.rdata_end]);
-        while (try it.next()) |option| self.presence.note(option.code);
+        self.presence_only = true;
+        while (try it.next()) |option| {
+            self.presence.note(option.code);
+            if (option.code != .COOKIE and option.code != .PADDING) self.presence_only = false;
+        }
     }
 
     /// Only for the unchanged packet scanned by observe.

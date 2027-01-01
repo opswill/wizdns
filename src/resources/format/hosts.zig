@@ -47,11 +47,12 @@ pub fn parse(
 
         var domain_count: usize = 0;
         while (parts.next()) |domain_str| {
-            _ = dns.name.encodedWireLength(domain_str) catch |err| {
+            var text: [dns.name.MAX_PRESENTATION_BYTES]u8 = undefined;
+            const canonical = dns.name.canonicalInto(domain_str, &text) catch |err| {
                 logger.err(SCOPE, "第 {d} 行：无效的 hosts 域名 '{s}'：{}", .{ line_num, domain_str, err });
                 return error.InvalidFormat;
             };
-            const domain = try dns.name.normalizeLowerWithoutTrailingDotAlloc(allocator, domain_str);
+            const domain = try std.ascii.allocLowerString(allocator, canonical);
             errdefer allocator.free(domain);
             const ip_copy = try allocator.dupe(u8, ip_str);
             errdefer allocator.free(ip_copy);
@@ -104,10 +105,8 @@ pub fn parse(
 
 fn lookupEntries(data: *const types.ResourceData, query_domain: []const u8) []const types.DomainEntry {
     if (data.* != .hosts) return &.{};
-    var buf: [dns.name.MAX_TEXT_BYTES]u8 = undefined;
-    var literal: [dns.name.MAX_WIRE_BYTES]u8 = undefined;
-    const owner = dns.name.literalLabels(query_domain, &literal) orelse return &.{};
-    const name = dns.name.normalizeLowerWithoutTrailingDotInto(owner, &buf) catch return &.{};
+    var buf: [dns.name.MAX_PRESENTATION_BYTES]u8 = undefined;
+    const name = dns.name.normalizeLowerWithoutTrailingDotInto(query_domain, &buf) catch return &.{};
     const range = data.hosts.index.get(name) orelse return &.{};
     return data.hosts.entries[range.start..][0..range.len];
 }

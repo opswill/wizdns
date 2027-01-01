@@ -14,7 +14,19 @@ pub const Keys = struct {
     pub fn appendReversed(self: *Keys, raw: []const u8) !void {
         const key = try self.allocator.alloc(u8, raw.len);
         errdefer self.allocator.free(key);
-        for (raw, 0..) |ch, i| key[raw.len - 1 - i] = ch;
+        for (raw, 0..) |ch, i| {
+            if (ch >= 128) {
+                const view = try std.unicode.Utf8View.init(raw[i..]);
+                var iter = view.iterator();
+                var pos = raw.len - i;
+                while (iter.nextCodepointSlice()) |rune| {
+                    pos -= rune.len;
+                    @memcpy(key[pos..][0..rune.len], rune);
+                }
+                break;
+            }
+            key[raw.len - 1 - i] = ch;
+        }
         try self.list.append(self.allocator, key);
     }
 

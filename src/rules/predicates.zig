@@ -54,7 +54,7 @@ pub const DomainSet = struct {
     pub fn containsSuffix(self: *const DomainSet, domain_lower: []const u8) bool {
         if (self.has_bare and self.map.contains(domain_lower)) return true;
         for (domain_lower, 0..) |ch, i| {
-            if (ch != '.') continue;
+            if (ch != '.' or !packet.name.isBoundary(domain_lower, i)) continue;
             if (self.has_dotted and self.map.contains(domain_lower[i..])) return true;
             if (self.has_bare and i + 1 < domain_lower.len and self.map.contains(domain_lower[i + 1 ..])) return true;
         }
@@ -316,9 +316,7 @@ pub const Predicates = struct {
                 store.rules[idx].response_steps = .{ .start = start, .len = @intCast(response_rules.len) };
             }
         }
-        // Only steps with an indexed domain gate enter qname_fallback.
-        index.qtype_only = qtype_only and index.qtype.count() != 0;
-        index.domain_only = index.qname_fallback.items.len == store.request_steps.items.len;
+        index.finish(store.request_steps.items.len, qtype_only);
         return store;
     }
 
@@ -483,7 +481,7 @@ pub const Predicates = struct {
         // Preserve legacy comparisons for noncanonical multiple trailing dots.
         for (values) |raw| {
             const trimmed = request_match.trimDomainTrailingDot(raw);
-            if (trimmed.len > 1 and trimmed[trimmed.len - 1] == '.') return null;
+            if (trimmed.len > 1 and packet.name.isBoundary(trimmed, trimmed.len - 1)) return null;
         }
 
         const set = try self.allocator.create(DomainSet);

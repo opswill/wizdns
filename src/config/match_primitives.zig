@@ -13,10 +13,15 @@ pub fn freeAddrMatcher(allocator: std.mem.Allocator, matcher: *const types.AddrM
 }
 
 pub fn freeDomainMatcher(allocator: std.mem.Allocator, matcher: *const types.DomainMatcher) void {
-    if (matcher.full) |items| allocator.free(items);
+    inline for (.{ "full", "suffix", "prefix" }) |field| {
+        if (@field(matcher.*, field)) |items| {
+            for (items) |item| allocator.free(item);
+            allocator.free(items);
+        }
+    }
+
     if (matcher.keyword) |items| allocator.free(items);
-    if (matcher.suffix) |items| allocator.free(items);
-    if (matcher.prefix) |items| allocator.free(items);
+
     if (matcher.regex) |items| allocator.free(items);
     if (matcher.resource) |items| allocator.free(items);
 }
@@ -175,6 +180,30 @@ fn parseStringMatcherField(
     }
 }
 
+fn parseNames(value: std.json.Value, allocator: std.mem.Allocator, path: []const u8, suffix: bool) ![]const []const u8 {
+    const dns_name = @import("../wire/dns/name.zig");
+    const items = try common.parseStringArray(SCOPE, value, allocator, path);
+    var owned: usize = 0;
+    errdefer {
+        for (items[0..owned]) |item| allocator.free(item);
+        allocator.free(items);
+    }
+    for (items) |*slot| {
+        const raw = slot.*;
+        const marker: usize = @intFromBool(suffix and raw.len > 1 and raw[0] == '.');
+        var buf: [dns_name.MAX_PRESENTATION_BYTES + 1]u8 = undefined;
+        buf[0] = '.';
+        const text = dns_name.canonicalInto(raw[marker..], buf[marker..]) catch |err| {
+            common.reportLoadError(SCOPE, path, "第 {d} 个 DNS 名称无效 ({s})", .{ owned + 1, @errorName(err) });
+            return err;
+        };
+        if (text.len == 0 and !std.mem.eql(u8, raw, ".")) return error.InvalidDomainName;
+        slot.* = try allocator.dupe(u8, if (text.len == 0) "." else buf[0 .. marker + text.len]);
+        owned += 1;
+    }
+    return items;
+}
+
 pub fn parseDomainMatcher(val: std.json.Value, allocator: std.mem.Allocator, path: []const u8) !types.DomainMatcher {
     const obj = switch (val) {
         .object => |o| o,
@@ -190,7 +219,12 @@ pub fn parseDomainMatcher(val: std.json.Value, allocator: std.mem.Allocator, pat
     errdefer freeDomainMatcher(allocator, &matcher);
 
     inline for (fields) |field| {
-        try parseStringMatcherField(types.DomainMatcher, &matcher, obj, allocator, path, field);
+        if (comptime std.mem.eql(u8, field, "full") or std.mem.eql(u8, field, "prefix") or std.mem.eql(u8, field, "suffix")) {
+            if (obj.get(field)) |value| {
+                var buf: [common.MAX_PATH_BUF]u8 = undefined;
+                @field(matcher, field) = try parseNames(value, allocator, common.formatPath(&buf, path, field, .{}), std.mem.eql(u8, field, "suffix"));
+            }
+        } else try parseStringMatcherField(types.DomainMatcher, &matcher, obj, allocator, path, field);
     }
 
     if (obj.count() == 0) {

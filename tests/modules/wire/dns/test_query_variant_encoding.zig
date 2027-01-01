@@ -157,3 +157,18 @@ test "wire.query_variant: rejects non-root OPT owner" {
     var out: [256]u8 = undefined;
     try std.testing.expectError(error.InvalidEdnsOptName, wizdns.wire.dns.query_variant.encode(invalid, .datagram, &out));
 }
+
+test "wire.query_variant: compact headers and presence-only options keep exact key bytes" {
+    const a = std.testing.allocator;
+    const variant = wizdns.wire.dns.query_variant;
+    const query = try buildEdnsQuery(a, 1232, &.{ 0, 10, 0, 1, 42, 0, 12, 0, 0, 0, 12, 0, 0 });
+    defer a.free(query);
+    const expected = [_]u8{ 2, 1, 0, 0, 1, 0, 0, 0, 0, 4, 208, 0, 12, 0, 0, 0, 10, 0, 0 };
+    var buf: [expected.len]u8 = undefined;
+    for (0..buf.len) |n| try std.testing.expectError(error.WriteFailed, variant.encode(query, .datagram, buf[0..n]));
+    try std.testing.expectEqualSlices(u8, &expected, try variant.encode(query, .datagram, &buf));
+    const mixed = try buildEdnsQuery(a, 1232, &.{ 0, 12, 0, 0, 0xfd, 0x01, 0, 1, 42, 0, 10, 0, 1, 42 });
+    defer a.free(mixed);
+    var full: [24]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, expected[0..11] ++ &[_]u8{ 0xfd, 0x01, 0, 1, 42 } ++ expected[11..], try variant.encode(mixed, .datagram, &full));
+}

@@ -137,7 +137,8 @@ fn matchesLinearDomains(values: []const []const u8, domain: []const u8, comptime
         if (domainEql(value, domain)) return true;
         if (suffix and std.ascii.endsWithIgnoreCase(domain, value)) {
             const prefix = domain.len - value.len;
-            if ((value.len > 0 and value[0] == '.') or (prefix > 0 and domain[prefix - 1] == '.')) return true;
+            const dotted = value.len > 0 and value[0] == '.';
+            if (prefix > 0 and packet.name.isBoundary(domain, if (dotted) prefix else prefix - 1)) return true;
         }
     }
     return false;
@@ -157,7 +158,7 @@ pub fn matchCompiledDomainValue(
 }
 
 fn matchNormalized(matcher: *const CompiledDomainMatcher, value: []const u8, context: DomainValueMatchContext) !bool {
-    const has_extra_trailing_dot = value.len > 1 and value[value.len - 1] == '.';
+    const has_extra_trailing_dot = value.len > 1 and packet.name.isBoundary(value, value.len - 1);
 
     if (matcher.full_set) |set| {
         if (!has_extra_trailing_dot) {
@@ -190,7 +191,7 @@ fn matchNormalized(matcher: *const CompiledDomainMatcher, value: []const u8, con
             const prefix = trimDomainTrailingDot(raw_prefix);
             if (std.ascii.startsWithIgnoreCase(value, prefix)) {
                 if (prefix.len == value.len) return true;
-                if (value.len > prefix.len and value[prefix.len] == '.') return true;
+                if (value.len > prefix.len and packet.name.isBoundary(value, prefix.len)) return true;
             }
         }
     }
@@ -230,35 +231,9 @@ const NormalizedDomainView = struct {
     owned: ?[]u8 = null,
 };
 
-pub fn hasUpperAscii(value: []const u8) bool {
-    if (value.len < 8) {
-        for (value) |ch| if (std.ascii.isUpper(ch)) return true;
-        return false;
-    }
-    if (value.len <= 16) return upperEnds(8, value);
-
-    var tail = value;
-    while (tail.len > 32) {
-        const Bytes = @Vector(16, u8);
-        const bytes: Bytes = tail[0..16].*;
-        if (@reduce(.Or, (bytes -% @as(Bytes, @splat('A'))) < @as(Bytes, @splat(26)))) return true;
-        tail = tail[16..];
-    }
-    return upperEnds(16, tail);
-}
-
-// The first and last blocks cover the slice and may overlap. Check both in parallel.
-inline fn upperEnds(comptime width: usize, value: []const u8) bool {
-    const Bytes = @Vector(width, u8);
-    const first: Bytes = value[0..width].*;
-    const last: Bytes = value[value.len - width ..][0..width].*;
-    const base: Bytes = @splat('A');
-    return @reduce(.Or, @min(first -% base, last -% base) < @as(Bytes, @splat(26)));
-}
-
 fn normalizeDomainForMatch(domain: []const u8, stack_buf: []u8, allocator: std.mem.Allocator) !NormalizedDomainView {
     const trimmed = trimDomainTrailingDot(domain);
-    if (!hasUpperAscii(trimmed)) return .{ .value = trimmed };
+    if (!packet.name.hasUpperAscii(trimmed)) return .{ .value = trimmed };
     if (trimmed.len <= stack_buf.len) return .{ .value = std.ascii.lowerString(stack_buf, trimmed) };
     const owned = try std.ascii.allocLowerString(allocator, trimmed);
     return .{ .value = owned, .owned = owned };
@@ -266,7 +241,7 @@ fn normalizeDomainForMatch(domain: []const u8, stack_buf: []u8, allocator: std.m
 
 pub inline fn lowerDomainKey(allocator: std.mem.Allocator, owned_keys: *std.ArrayList([]u8), map: anytype, trimmed: []const u8) ![]const u8 {
     // Lowercase keys can borrow configuration storage for the index lifetime.
-    if (!hasUpperAscii(trimmed)) return trimmed;
+    if (!packet.name.hasUpperAscii(trimmed)) return trimmed;
     return ownLowerDomainKey(allocator, owned_keys, map, trimmed);
 }
 
@@ -283,7 +258,7 @@ fn ownLowerDomainKey(allocator: std.mem.Allocator, owned_keys: *std.ArrayList([]
 }
 
 pub fn trimDomainTrailingDot(domain: []const u8) []const u8 {
-    if (domain.len > 1 and domain[domain.len - 1] == '.') return domain[0 .. domain.len - 1];
+    if (domain.len > 1 and packet.name.isBoundary(domain, domain.len - 1)) return domain[0 .. domain.len - 1];
     return domain;
 }
 
@@ -292,7 +267,7 @@ fn domainEql(a: []const u8, b: []const u8) bool {
 }
 
 fn domainContains(domain: []const u8, keyword: []const u8) bool {
-    const needle = trimDomainTrailingDot(keyword);
+    const needle = keyword;
     if (needle.len == 0) return true;
     if (needle.len > domain.len) return false;
     var i: usize = 0;

@@ -5,169 +5,184 @@ const std = @import("std");
 pub const MAX_LABEL_BYTES: usize = 63;
 pub const MAX_WIRE_BYTES: usize = 255;
 pub const MAX_TEXT_BYTES: usize = 253;
-/// Decimal escapes keep dots inside labels distinct from separators.
 pub const MAX_PRESENTATION_BYTES = MAX_TEXT_BYTES * 4;
 
-/// Hosts and zone owners use literal labels separated by dots. A label containing
-/// a dot has no such representation. Decode backslashes without a second pass.
-pub fn literalLabels(domain: []const u8, buf: *[MAX_WIRE_BYTES]u8) ?[]const u8 {
-    var i = std.mem.findScalar(u8, domain, '\\') orelse return domain;
-    if (i >= buf.len) return null;
-    @memcpy(buf[0..i], domain[0..i]);
-    var n = i;
+pub inline fn isBoundary(text: []const u8, i: usize) bool {
+    return text[i] == '.' and (i == 0 or text[i - 1] != '\\' or evenSlashes(text, i));
+}
+
+fn evenSlashes(text: []const u8, end: usize) bool {
+    var start = end;
+    while (start > 0 and text[start - 1] == '\\') start -= 1;
+    return (end - start) % 2 == 0;
+}
+
+/// The cursor starts immediately after a backslash.
+pub fn readEscape(text: []const u8, cursor: *usize) !u8 {
+    const i = cursor.*;
+    if (i >= text.len) return error.InvalidDomainName;
+    const ch = text[i];
+    if (!std.ascii.isDigit(ch)) {
+        cursor.* = i + 1;
+        return ch;
+    }
+    if (text.len - i < 3 or !std.ascii.isDigit(text[i + 1]) or !std.ascii.isDigit(text[i + 2])) return error.InvalidDomainName;
+    const byte = @as(u16, ch - '0') * 100 + (text[i + 1] - '0') * 10 + (text[i + 2] - '0');
+    if (byte > 255) return error.InvalidDomainName;
+    cursor.* = i + 3;
+    return @intCast(byte);
+}
+
+fn parse(domain: []const u8, out: *[MAX_WIRE_BYTES]u8) !usize {
+    var pos: usize = 0;
+    var i: usize = 0;
+    if (std.mem.eql(u8, domain, ".")) {
+        out[0] = 0;
+        return 1;
+    }
     while (i < domain.len) {
-        if (n == buf.len) return null;
-        if (domain[i] == '\\') {
-            if (!std.mem.startsWith(u8, domain[i..], "\\092")) return null;
-            i += 3;
-            buf[n] = '\\';
-        } else buf[n] = domain[i];
-        n += 1;
+        const start = pos;
+        pos += 1;
+        while (i < domain.len and domain[i] != '.') {
+            var ch = domain[i];
+            i += 1;
+            if (ch == '\\') ch = try readEscape(domain, &i);
+            if (pos - start > MAX_LABEL_BYTES) return error.LabelTooLong;
+            if (pos >= MAX_WIRE_BYTES - 1) return error.NameTooLong;
+            out[pos] = ch;
+            pos += 1;
+        }
+        if (pos == start + 1) return error.InvalidDomainName;
+        out[start] = @intCast(pos - start - 1);
+        if (i < domain.len) i += 1;
+    }
+    out[pos] = 0;
+    return pos + 1;
+}
+
+pub fn encodedWireLength(domain: []const u8) !usize {
+    var wire: [MAX_WIRE_BYTES]u8 = undefined;
+    return parse(domain, &wire);
+}
+
+pub fn appendWire(list: *std.ArrayList(u8), allocator: std.mem.Allocator, domain: []const u8) !void {
+    var wire: [MAX_WIRE_BYTES]u8 = undefined;
+    try list.appendSlice(allocator, wire[0..try parse(domain, &wire)]);
+}
+
+pub fn encodeInto(out: []u8, pos: usize, domain: []const u8) !usize {
+    var wire: [MAX_WIRE_BYTES]u8 = undefined;
+    const len = try parse(domain, &wire);
+    if (pos > out.len or len > out.len - pos) return error.BufferOverflow;
+    @memcpy(out[pos..][0..len], wire[0..len]);
+    return pos + len;
+}
+
+pub fn writeLabel(out: []u8, label: []const u8) !usize {
+    if (out.len < label.len) return error.NameTooLong;
+    // Reserve one byte per input octet up front. Only escapes need more space.
+    var spare = out.len - label.len;
+    var n: usize = 0;
+    for (label) |ch| switch (ch) {
+        '.', '\\', '"', '\'', ' ', '@', ';', '(', ')' => {
+            if (spare < 1) return error.NameTooLong;
+            spare -= 1;
+            out[n..][0..2].* = .{ '\\', ch };
+            n += 2;
+        },
+        0...31, 127...255 => {
+            if (spare < 3) return error.NameTooLong;
+            spare -= 3;
+            out[n..][0..4].* = .{ '\\', '0' + ch / 100, '0' + ch / 10 % 10, '0' + ch % 10 };
+            n += 4;
+        },
+        else => {
+            out[n] = ch;
+            n += 1;
+        },
+    };
+    return n;
+}
+
+pub fn canonicalInto(domain: []const u8, buf: []u8) ![]const u8 {
+    var wire: [MAX_WIRE_BYTES]u8 = undefined;
+    _ = try parse(domain, &wire);
+    var i: usize = 0;
+    var n: usize = 0;
+    while (wire[i] != 0) {
+        if (n != 0) {
+            if (n == buf.len) return error.BufferTooSmall;
+            buf[n] = '.';
+            n += 1;
+        }
+        const len = wire[i];
         i += 1;
+        n += writeLabel(buf[n..], wire[i..][0..len]) catch return error.BufferTooSmall;
+        i += len;
     }
     return buf[0..n];
 }
 
-pub fn encodedWireLength(domain: []const u8) !usize {
-    if (domain.len == 0 or std.mem.eql(u8, domain, ".")) return 1;
-
-    const end = if (domain[domain.len - 1] == '.') domain.len - 1 else domain.len;
-    const trimmed = domain[0..end];
-    if (trimmed.len == 0) return 1;
-    if (trimmed[trimmed.len - 1] == '.') return error.InvalidDomainName;
-
-    var len: usize = 1;
-    var remaining = trimmed;
-
-    while (remaining.len > 0) {
-        const dot_idx = std.mem.findScalar(u8, remaining, '.') orelse remaining.len;
-        if (dot_idx == 0) return error.InvalidDomainName;
-        if (dot_idx > MAX_LABEL_BYTES) return error.LabelTooLong;
-        len = std.math.add(usize, len, 1 + dot_idx) catch return error.NameTooLong;
-        if (len > MAX_WIRE_BYTES) return error.NameTooLong;
-        if (dot_idx < remaining.len) {
-            remaining = remaining[dot_idx + 1 ..];
-        } else {
-            break;
-        }
+pub fn hasUpperAscii(value: []const u8) bool {
+    if (value.len < 8) {
+        for (value) |ch| if (std.ascii.isUpper(ch)) return true;
+        return false;
     }
+    if (value.len <= 16) return upperEnds(8, value);
 
-    return len;
-}
-
-pub fn appendWire(list: *std.ArrayList(u8), allocator: std.mem.Allocator, domain: []const u8) !void {
-    const wire_len = try encodedWireLength(domain);
-    writeLabels(try list.addManyAsSlice(allocator, wire_len), domain);
-}
-
-pub fn encodeInto(out: []u8, pos: usize, domain: []const u8) !usize {
-    const len = try encodedWireLength(domain);
-    if (pos > out.len or len > out.len - pos) return error.BufferOverflow;
-    writeLabels(out[pos..][0..len], domain);
-    return pos + len;
-}
-
-fn writeLabels(out: []u8, domain: []const u8) void {
-    var remaining = std.mem.cutSuffix(u8, domain, ".") orelse domain;
-    var pos: usize = 0;
-    while (remaining.len != 0) {
-        const len = std.mem.findScalar(u8, remaining, '.') orelse remaining.len;
-        out[pos] = @intCast(len);
-        pos += 1;
-        @memcpy(out[pos..][0..len], remaining[0..len]);
-        pos += len;
-        if (len == remaining.len) break;
-        remaining = remaining[len + 1 ..];
+    var tail = value;
+    while (tail.len > 32) {
+        const Bytes = @Vector(16, u8);
+        const bytes: Bytes = tail[0..16].*;
+        if (@reduce(.Or, (bytes -% @as(Bytes, @splat('A'))) < @as(Bytes, @splat(26)))) return true;
+        tail = tail[16..];
     }
-    out[pos] = 0;
+    return upperEnds(16, tail);
+}
+
+// The first and last blocks cover the slice and may overlap. Check both in parallel.
+inline fn upperEnds(comptime width: usize, value: []const u8) bool {
+    const Bytes = @Vector(width, u8);
+    const first: Bytes = value[0..width].*;
+    const last: Bytes = value[value.len - width ..][0..width].*;
+    const base: Bytes = @splat('A');
+    return @reduce(.Or, @min(first -% base, last -% base) < @as(Bytes, @splat(26)));
 }
 
 pub const NormalizeError = error{BufferTooSmall};
 
-/// Cache and resource keys represent the root as an empty string.
+/// Text resource keys represent the root as an empty string.
 pub fn withoutTrailingDot(domain: []const u8) []const u8 {
-    return if (domain.len > 0 and domain[domain.len - 1] == '.') domain[0 .. domain.len - 1] else domain;
+    return if (domain.len > 0 and isBoundary(domain, domain.len - 1)) domain[0 .. domain.len - 1] else domain;
 }
 
 pub fn normalizeLowerWithoutTrailingDotInto(domain: []const u8, buf: []u8) NormalizeError![]const u8 {
     const trimmed = withoutTrailingDot(domain);
     if (buf.len < trimmed.len) return error.BufferTooSmall;
-    return std.ascii.lowerString(buf, trimmed);
-}
-
-pub fn normalizeLowerWithoutTrailingDotAlloc(allocator: std.mem.Allocator, domain: []const u8) ![]u8 {
-    return std.ascii.allocLowerString(allocator, withoutTrailingDot(domain));
+    return if (hasUpperAscii(trimmed)) std.ascii.lowerString(buf, trimmed) else trimmed;
 }
 
 pub fn normalizeAbsoluteAlloc(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
-    const trimmed = std.mem.trim(u8, name, " \t\r\n");
-    if (trimmed.len == 0) return error.InvalidDomainName;
-    _ = try encodedWireLength(trimmed);
-
-    const need_dot = !std.mem.eql(u8, trimmed, ".") and trimmed[trimmed.len - 1] != '.';
-    const out = try allocator.alloc(u8, trimmed.len + @intFromBool(need_dot));
-
-    for (trimmed, 0..) |ch, i| {
-        out[i] = std.ascii.toLower(ch);
-    }
-
-    if (need_dot) {
-        out[out.len - 1] = '.';
-    }
-
-    return out;
+    var buf: [MAX_PRESENTATION_BYTES + 1]u8 = undefined;
+    return allocator.dupe(u8, try normalizeAbsoluteInto(name, &buf));
 }
 
 pub fn normalizeAbsoluteInto(name: []const u8, buf: []u8) ![]const u8 {
-    const trimmed = std.mem.trim(u8, name, " \t\r\n");
-    if (trimmed.len == 0) return error.InvalidDomainName;
-    _ = try encodedWireLength(trimmed);
-
-    const need_dot = !std.mem.eql(u8, trimmed, ".") and trimmed[trimmed.len - 1] != '.';
-    const out_len = trimmed.len + @intFromBool(need_dot);
-    if (buf.len < out_len) return error.BufferTooSmall;
-
-    _ = std.ascii.lowerString(buf[0..trimmed.len], trimmed);
-    if (need_dot) buf[out_len - 1] = '.';
-    return buf[0..out_len];
+    if (name.len == 0) return error.InvalidDomainName;
+    const n = (try canonicalInto(name, buf)).len;
+    if (n == buf.len) return error.BufferTooSmall;
+    for (buf[0..n]) |*ch| ch.* = std.ascii.toLower(ch.*);
+    buf[n] = '.';
+    return buf[0 .. n + 1];
 }
 
-/// Normalizes a relative or absolute zone domain against `origin` into a lowercase absolute domain.
-pub fn normalizeWithOriginAlloc(
-    allocator: std.mem.Allocator,
-    name: []const u8,
-    origin: []const u8,
-) ![]u8 {
-    const actual_name = if (std.mem.eql(u8, name, "@")) origin else name;
-    const trimmed = std.mem.trim(u8, actual_name, " \t\r\n");
-    if (trimmed.len == 0) return error.InvalidDomainName;
-
-    const lower = try std.ascii.allocLowerString(allocator, trimmed);
-    errdefer allocator.free(lower);
-
-    if (lower[lower.len - 1] == '.') {
-        _ = try encodedWireLength(lower);
-        return lower;
-    }
-
-    const trimmed_origin = std.mem.trim(u8, origin, " \t\r\n");
-    if (std.mem.eql(u8, trimmed_origin, ".")) {
-        const absolute = try allocator.print("{s}.", .{lower});
-        errdefer allocator.free(absolute);
-        _ = try encodedWireLength(absolute);
-        allocator.free(lower);
-        return absolute;
-    }
-
-    const lower_origin = try std.ascii.allocLowerString(allocator, trimmed_origin);
-    defer allocator.free(lower_origin);
-
-    const absolute = if (lower_origin.len > 0 and lower_origin[lower_origin.len - 1] == '.')
-        try allocator.print("{s}.{s}", .{ lower, lower_origin })
-    else
-        try allocator.print("{s}.{s}.", .{ lower, lower_origin });
-    errdefer allocator.free(absolute);
-    _ = try encodedWireLength(absolute);
-    allocator.free(lower);
-    return absolute;
+pub fn normalizeWithOriginAlloc(allocator: std.mem.Allocator, name: []const u8, origin: []const u8) ![]u8 {
+    if (std.mem.eql(u8, name, "@")) return normalizeAbsoluteAlloc(allocator, origin);
+    if (name.len == 0) return error.InvalidDomainName;
+    // A trailing escape must never consume the separator added before the origin.
+    if (name[name.len - 1] == '\\' and !evenSlashes(name, name.len)) return error.InvalidDomainName;
+    if (isBoundary(name, name.len - 1) or std.mem.eql(u8, origin, ".")) return normalizeAbsoluteAlloc(allocator, name);
+    var buf: [MAX_PRESENTATION_BYTES + 1]u8 = undefined;
+    const joined = std.fmt.bufPrint(&buf, "{s}.{s}", .{ name, origin }) catch return error.NameTooLong;
+    return normalizeAbsoluteAlloc(allocator, joined);
 }

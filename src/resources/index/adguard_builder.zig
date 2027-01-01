@@ -59,7 +59,7 @@ pub fn buildMatcherWithAlloc(
         try buf.appendSlice(temp_allocator, rule_line);
 
         if (!has_end) {
-            if (buf.items.len > 0 and buf.items[buf.items.len - 1] == '.') {
+            if (buf.items.len > 0 and @import("../../wire/dns/name.zig").isBoundary(buf.items, buf.items.len - 1)) {
                 _ = buf.pop();
             }
             try buf.append(temp_allocator, suffix_label);

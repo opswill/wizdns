@@ -2350,59 +2350,7 @@
       "type": "object",
       "properties": {
         "qname": {
-          "type": "object",
-          "properties": {
-            "full": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "minItems": 1,
-              "description": "完全匹配域名列表\n\nEnglish: Exact domain name list."
-            },
-            "keyword": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "minItems": 1,
-              "description": "域名包含关键词列表\n\nEnglish: Domain substring list."
-            },
-            "suffix": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "minItems": 1,
-              "description": "域名后缀匹配列表。支持两种格式：(1) 以 . 开头（如 .home）自动匹配所有子域名；(2) 不以 . 开头（如 com）需要域名边界检查（匹配 example.com 但不匹配 examplecom）\n\nEnglish: Domain suffix list. A leading dot, such as .home, matches subdomains directly. Without a leading dot, such as com, a domain boundary is required: matches example.com but not examplecom."
-            },
-            "prefix": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "minItems": 1,
-              "description": "域名前缀匹配列表\n\nEnglish: Domain prefix list."
-            },
-            "regex": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "minItems": 1,
-              "description": "PCRE2 正则表达式列表\n\nEnglish: PCRE2 regular expression list."
-            },
-            "resource": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "minItems": 1,
-              "description": "可选：资源名称列表，用于从资源中匹配域名（多个资源之间是 OR 关系）\n\nEnglish: Optional resource names for domain matching, with OR across resources."
-            }
-          },
-          "additionalProperties": false,
-          "minProperties": 1,
+          "$ref": "#/$defs/DomainMatcher",
           "description": "QNAME (查询域名) 匹配条件，子类型之间为 OR 关系\n\nEnglish: Query name (QNAME) conditions, with OR across matcher types."
         }
       },
@@ -2866,12 +2814,13 @@
     },
     "DomainMatcher": {
       "type": "object",
-      "description": "域名匹配器，支持多种匹配方式和资源引用。匹配文本中，标签内的点写作 \\046，反斜杠写作 \\092。\n\nEnglish: Domain matcher supporting multiple match methods and resource references. In the matched text, a dot within a label is written as \\046 and a backslash as \\092.",
+      "description": "域名匹配器。full、suffix、prefix 按 DNS 标签匹配。标签内的点写作 \\. 或 \\046，反斜杠写作 \\\\ 或 \\092。keyword 和 regex 匹配小写展示文本。\n\nEnglish: full, suffix and prefix match DNS labels. Use \\. or \\046 for a literal dot and \\\\ or \\092 for a backslash. Keywords and regexes see lowercase presentation text.",
       "properties": {
         "full": {
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           },
           "minItems": 1,
           "description": "完全匹配域名列表\n\nEnglish: Exact domain name list."
@@ -2887,15 +2836,17 @@
         "suffix": {
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           },
           "minItems": 1,
-          "description": "域名后缀匹配列表。支持两种格式：(1) 以 . 开头（如 .home）自动匹配所有子域名；(2) 不以 . 开头（如 com）需要域名边界检查（匹配 example.com 但不匹配 examplecom）\n\nEnglish: Domain suffix list. A leading dot, such as .home, matches subdomains directly. Without a leading dot, such as com, a domain boundary is required: matches example.com but not examplecom."
+          "description": "域名后缀按标签匹配。example.org 包含自身和子域，.example.org 只匹配子域。\n\nEnglish: Suffixes match complete labels. example.org includes the apex and subdomains. .example.org includes subdomains only."
         },
         "prefix": {
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           },
           "minItems": 1,
           "description": "域名前缀匹配列表\n\nEnglish: Domain prefix list."
@@ -3062,7 +3013,7 @@
             "adguard",
             "zone_file"
           ],
-          "description": "资源数据格式：\n- 'hosts': /etc/hosts 格式（IP domain [aliases...]）\n- 'domain_list': 纯文本域名列表（每行一个，支持 /regex/）\n- 'addr_list': IP/CIDR 列表（每行一个）\n- 'sing_box': sing-box SRS 二进制规则集格式（支持 domain 和 ip_cidr 规则）\n- 'adguard': AdGuard DNS 过滤规则（支持 ||domain^、@@ 例外规则、$important、/regex/、hosts 格式和纯域名；其余不支持的 modifier 规则会被跳过）\n- 'zone_file': RFC 1035 DNS zone file 格式（支持 A、AAAA、CNAME、MX、TXT、NS、SOA、SRV、PTR、CAA、SSHFP、TLSA、DNAME、HINFO、RP、NAPTR、DS、DNSKEY 等 30+ 记录类型）\n\nEnglish: Resource format: hosts uses /etc/hosts lines (IP domain [aliases...]); domain_list uses one domain or /regex/ per line; addr_list uses one IP/CIDR per line; sing_box uses binary sing-box SRS rule sets with domain and ip_cidr rules; adguard accepts Adblock-style ||domain^, @@ exception rules, $important, /regex/, hosts lines and plain domains, skipping other unsupported modifier rules; zone_file uses RFC 1035 zone files with over 30 RR types, including A, AAAA, CNAME, MX, TXT, NS, SOA, SRV, PTR, CAA, SSHFP, TLSA, DNAME, HINFO, RP, NAPTR, DS and DNSKEY."
+          "description": "资源数据格式：\n- 'hosts': /etc/hosts 格式（IP domain [aliases...]）\n- 'domain_list': 纯文本域名列表（每行一个，支持 /regex/）\n- 'addr_list': IP/CIDR 列表（每行一个）\n- 'sing_box': sing-box SRS v1–v5 二进制规则集格式（支持 domain 和 ip_cidr 规则）\n- 'adguard': AdGuard DNS 过滤规则（支持 ||domain^、@@ 例外规则、$important、/regex/、hosts 格式和纯域名；其余不支持的 modifier 规则会被跳过）\n- 'zone_file': RFC 1035 DNS zone file 格式（支持 A、AAAA、CNAME、MX、TXT、NS、SOA、SRV、PTR、CAA、SSHFP、TLSA、DNAME、HINFO、RP、NAPTR、DS、DNSKEY 等 30+ 记录类型）\n\nEnglish: Resource format: hosts uses /etc/hosts lines (IP domain [aliases...]); domain_list uses one domain or /regex/ per line; addr_list uses one IP/CIDR per line; sing_box uses binary sing-box SRS v1–v5 rule sets with domain and ip_cidr rules; adguard accepts Adblock-style ||domain^, @@ exception rules, $important, /regex/, hosts lines and plain domains, skipping other unsupported modifier rules; zone_file uses RFC 1035 zone files with over 30 RR types, including A, AAAA, CNAME, MX, TXT, NS, SOA, SRV, PTR, CAA, SSHFP, TLSA, DNAME, HINFO, RP, NAPTR, DS and DNSKEY."
         },
         "source": {
           "type": "object",

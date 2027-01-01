@@ -29,15 +29,18 @@ test "wire.dns: literal label dots cannot alias ordinary names" {
     try std.testing.expectError(error.InvalidDnsResponse, dns.response_validation.validateResponseMatchesQuery(&response, &query));
 }
 
-test "wire.dns: cache variants reject ambiguous textual names" {
+test "wire.dns: cache keys preserve wire labels" {
     const query = [_]u8{ 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 'a', '.', 'b', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1 };
     var ordinary = query;
     ordinary[12] = 1;
     ordinary[14] = 1;
     var variant: [256]u8 = undefined;
     for ([_]dns.query_variant.TransportProfile{ .datagram, .stream }) |transport| {
-        try std.testing.expectError(error.UncacheableQueryName, dns.query_variant.encode(&query, transport, &variant));
-        _ = try dns.query_variant.encode(&ordinary, transport, &variant);
+        const keys = @import("wizdns").internals.query_cache_key;
+        const first = try keys.packet(1, 1, null, null, false, &query, transport);
+        @memcpy(variant[0..first.len], first);
+        const second = try keys.packet(1, 1, null, null, false, &ordinary, transport);
+        try std.testing.expect(!std.mem.eql(u8, variant[0..first.len], second));
     }
 }
 
@@ -97,13 +100,13 @@ test "wire.dns: escaped names preserve separators, compression and wire limits" 
     const packet = prefix ++ [_]u8{ 3, 'A', '.', 'B', 4, '\\', '0', '4', '6', 0, 192, 12 };
     var buf: [dns.name.MAX_PRESENTATION_BYTES]u8 = undefined;
     var pos: usize = 12;
-    for (0..2) |_| try std.testing.expectEqualStrings("A\\046B.\\092046", try dns.reconstructNameInto(&packet, &pos, &buf));
+    for (0..2) |_| try std.testing.expectEqualStrings("A\\.B.\\\\046", try dns.reconstructNameInto(&packet, &pos, &buf));
     try std.testing.expectEqual(packet.len, pos);
-    var literal: [dns.name.MAX_WIRE_BYTES]u8 = undefined;
-    try std.testing.expect(dns.name.literalLabels("A\\046B.com", &literal) == null);
-    try std.testing.expectEqualStrings("A\\046B.com", dns.name.literalLabels("A\\092046B.com", &literal).?);
-    const label = [_]u8{63} ++ @as([63]u8, @splat('.'));
-    const longest = prefix ++ label ++ label ++ label ++ [_]u8{61} ++ @as([61]u8, @splat('.')) ++ [_]u8{0};
+    var wire: [255]u8 = undefined;
+    const len = try dns.name.encodeInto(&wire, 0, "A\\046B.\\092046");
+    try std.testing.expectEqualSlices(u8, packet[12 .. packet.len - 2], wire[0..len]);
+    const label = [_]u8{63} ++ @as([63]u8, @splat(255));
+    const longest = prefix ++ label ++ label ++ label ++ [_]u8{61} ++ @as([61]u8, @splat(255)) ++ [_]u8{0};
     pos = 12;
     try std.testing.expectEqual(@as(usize, 250 * 4 + 3), (try dns.reconstructNameInto(&longest, &pos, &buf)).len);
     const excessive = prefix ++ label ++ label ++ label ++ label ++ [_]u8{0};
@@ -116,7 +119,7 @@ test "wire.dns: reply compresses implicit owners without aliasing explicit liter
     const query = [_]u8{ 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 'a', '.', 'b', 0, 0, 1, 0, 1 };
     const response = try dns.buildReplyResponse(&query, 0, .{}, &.{
         .{ .name = "", .rtype = .A, .ttl = 30, .rdata = .{ .A = .{ 192, 0, 2, 1 } } },
-        .{ .name = "a\\046b", .rtype = .A, .ttl = 30, .rdata = .{ .A = .{ 192, 0, 2, 2 } } },
+        .{ .name = "a\\\\046b", .rtype = .A, .ttl = 30, .rdata = .{ .A = .{ 192, 0, 2, 2 } } },
     }, &.{}, &.{}, a);
     defer a.free(response);
     var pos: usize = query.len;
@@ -124,7 +127,22 @@ test "wire.dns: reply compresses implicit owners without aliasing explicit liter
     defer a.free(implicit.name);
     const explicit = try dns.parseResourceRecord(response, &pos, a);
     defer a.free(explicit.name);
-    try std.testing.expectEqualStrings("a\\046b", implicit.name);
-    try std.testing.expectEqualStrings("a\\092046b", explicit.name);
+    try std.testing.expectEqualStrings("a\\.b", implicit.name);
+    try std.testing.expectEqualStrings("a\\\\046b", explicit.name);
     try std.testing.expectEqual(response.len, pos);
+}
+
+test "wire.dns: every label octet round trips and invalid escapes fail" {
+    var text: [dns.name.MAX_PRESENTATION_BYTES]u8 = undefined;
+    var wire: [255]u8 = undefined;
+    for (0..256) |n| {
+        const raw = [_]u8{ 'A', @intCast(n), '0' };
+        const len = try dns.name.writeLabel(&text, &raw);
+        try std.testing.expectEqual(5, try dns.name.encodeInto(&wire, 0, text[0..len]));
+        try std.testing.expectEqualSlices(u8, &raw, wire[1..4]);
+    }
+    for ([_][]const u8{ "x\\", "x\\1", "x\\01", "x\\2ab", "x\\256", "x..", ".x", "x..y" }) |bad|
+        try std.testing.expectError(error.InvalidDomainName, dns.name.encodedWireLength(bad));
+    try std.testing.expectEqualStrings("x\\.", try dns.name.canonicalInto("x\\046.", &text));
+    try std.testing.expectEqualStrings("x\\\\", try dns.name.canonicalInto("x\\092.", &text));
 }

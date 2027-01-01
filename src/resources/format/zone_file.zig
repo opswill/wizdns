@@ -34,7 +34,7 @@ pub fn parse(
         var run_end = run_start + 1;
         while (run_end < parser.records.items.len and std.mem.eql(u8, parser.records.items[run_end].name, name)) : (run_end += 1) {}
 
-        try index.put(allocator, name, .{
+        try index.put(allocator, dns_name.withoutTrailingDot(name), .{
             .start = run_start,
             .len = run_end - run_start,
         });
@@ -68,11 +68,8 @@ pub fn match(
 
     const zone_data = data.zone_file;
 
-    var literal: [dns_name.MAX_WIRE_BYTES]u8 = undefined;
-    const owner = dns_name.literalLabels(query_domain, &literal) orelse return false;
-    var normalized_buf: [255]u8 = undefined;
-    const normalized = try dns_name.normalizeAbsoluteInto(owner, &normalized_buf);
-
+    var normalized_buf: [dns_name.MAX_PRESENTATION_BYTES]u8 = undefined;
+    const normalized = try dns_name.normalizeLowerWithoutTrailingDotInto(query_domain, &normalized_buf);
     return zone_data.index.contains(normalized);
 }
 
@@ -90,17 +87,14 @@ pub fn lookup(
     var matches = std.ArrayList(types.ZoneRecord).empty;
     errdefer matches.deinit(allocator);
 
-    var literal: [dns_name.MAX_WIRE_BYTES]u8 = undefined;
-    const owner = dns_name.literalLabels(query_name, &literal) orelse return null;
-    var names: [MAX_CNAME_DEPTH + 1][255]u8 = undefined;
-    var name_lengths: [MAX_CNAME_DEPTH + 1]usize = undefined;
-    var current_name = try dns_name.normalizeAbsoluteInto(owner, &names[0]);
-    name_lengths[0] = current_name.len;
+    var buf: [dns_name.MAX_PRESENTATION_BYTES]u8 = undefined;
+    var names: [MAX_CNAME_DEPTH][]const u8 = undefined;
+    var current_name = try dns_name.normalizeLowerWithoutTrailingDotInto(query_name, &buf);
     var depth: usize = 0;
 
     while (depth < MAX_CNAME_DEPTH) : (depth += 1) {
-        for (names[0..depth], name_lengths[0..depth]) |*visited, visited_len| {
-            if (std.mem.eql(u8, current_name, visited[0..visited_len])) return finishLookup(&matches, allocator);
+        for (names[0..depth]) |visited| {
+            if (std.mem.eql(u8, current_name, visited)) return finishLookup(&matches, allocator);
         }
 
         var cname_target: ?[]const u8 = null;
@@ -126,8 +120,8 @@ pub fn lookup(
         }
 
         if (cname_target) |target| {
-            current_name = try dns_name.normalizeAbsoluteInto(target, &names[depth + 1]);
-            name_lengths[depth + 1] = current_name.len;
+            names[depth] = current_name;
+            current_name = dns_name.withoutTrailingDot(target);
         } else {
             break;
         }
@@ -234,7 +228,9 @@ const Parser = struct {
         var escaped = false;
         for (line) |ch| {
             if (escaped) {
-                try out.append(allocator, ch);
+                if (!in_quotes.* and (ch == ' ' or ch == '\t')) {
+                    try out.appendSlice(allocator, if (ch == ' ') "032" else "009");
+                } else try out.append(allocator, ch);
                 escaped = false;
                 continue;
             }

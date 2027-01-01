@@ -158,11 +158,12 @@ pub fn parseQueryIntoBuffer(packet: []const u8, name_buf: []u8) !types.DnsQueryI
     }
 
     var pos: usize = framing.HEADER_BYTES;
-    return readQuestion(packet, &pos, name_buf);
+    var wire_len: u8 = undefined;
+    return readQuestion(packet, &pos, name_buf, &wire_len);
 }
 
-fn readQuestion(packet: []const u8, pos: *usize, name_buf: []u8) !types.DnsQueryInfoView {
-    const name = try wire_scan.reconstructNameInto(packet, pos, name_buf);
+fn readQuestion(packet: []const u8, pos: *usize, name_buf: []u8, wire_len: *u8) !types.DnsQueryInfoView {
+    const name = try wire_scan.readQuestionName(packet, pos, name_buf, wire_len);
     if (pos.* + 4 > packet.len) return error.PacketTooShort;
     const tail = packet[pos.*..][0..4];
     pos.* += 4;
@@ -174,6 +175,8 @@ fn readQuestion(packet: []const u8, pos: *usize, name_buf: []u8) !types.DnsQuery
 }
 
 pub const ParsedRequestView = struct {
+    /// Zero for compressed questions, which cannot be used as borrowed cache keys.
+    wire_name_len: u8,
     opt: @import("edns/parser.zig").Summary,
     header: types.DnsHeader,
     name: []const u8,
@@ -197,7 +200,8 @@ pub fn readRequestSections(packet: []const u8, header: types.DnsHeader, name_buf
     if (header.ancount != 0 or header.nscount != 0) return error.UnsupportedQuerySection;
 
     var pos: usize = framing.HEADER_BYTES;
-    const question = try readQuestion(packet, &pos, name_buf);
+    var wire_name_len: u8 = undefined;
+    const question = try readQuestion(packet, &pos, name_buf, &wire_name_len);
     var opt: @import("edns/parser.zig").Summary = .{};
     for (0..header.arcount) |_| {
         const rr = try wire_scan.scanResourceRecord(packet, &pos);
@@ -209,6 +213,7 @@ pub fn readRequestSections(packet: []const u8, header: types.DnsHeader, name_buf
         .header = header,
         .opt = opt,
         .name = question.name,
+        .wire_name_len = wire_name_len,
         .qtype = question.qtype,
         .class = question.class,
     };

@@ -17,6 +17,12 @@ Supported formats:
 - `adguard`: AdGuard DNS rule format.
 - `zone_file`: Zone files; `$ORIGIN` and `$TTL` each accept one argument and reject extras. TXT preserves quoted whitespace, supports backslash escapes and three-digit decimal byte escapes, and concatenates text segments in order.
 
+Names are parsed after file tokenization. In `hosts`, `zone_file` and `domain_list`, `a\.b.test` and `a\046b.test` are equivalent. Escape delimiters numerically, for example `\032` for a space. Relative zone names must have complete escapes before `$ORIGIN` is appended.
+
+- In `domain_list`, only an unescaped leading `*.` denotes a wildcard. Both `a\*.test` and `a\042.test` match the literal name `a*.test`.
+- AdGuard supports escaped labels in wildcard rules. For example, `||*.a\.b.test^` matches `x.a\.b.test` and excludes `x.a.b.test`. The compact index reserves asterisks for wildcards and skips non-regex rules with escaped asterisks. Use a regex for a literal asterisk.
+- SRS v1–v5 uses the binary indexes directly and checks suffixes at label boundaries. No automatic IDNA conversion occurs. Use the Punycode spelling sent by the client, such as `xn--fiq228c.test`. Raw UTF-8 bytes for `中文.test` produce the matching text `\228\184\173\230\150\135.test`, which does not match a Unicode string stored verbatim in SRS.
+
 Unsupported SRS conditions (such as network cost state) remain indeterminate after negation and do not become matches. A definite matching OR branch or nonmatching AND branch can still determine the result; a final indeterminate result is treated as a resource miss.
 
 ---

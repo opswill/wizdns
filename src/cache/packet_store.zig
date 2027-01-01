@@ -367,7 +367,7 @@ pub const PacketStore = struct {
             _ = self.stats_atomic.expired_misses.fetchAdd(1, .monotonic);
             return null;
         }
-        if (!cache_packet.questionCanPatch(request, entry.question_patch)) {
+        if (!cache_packet.questionCanPatch(request, entry.packetBytes(), entry.question_patch)) {
             shard.lock.unlockShared(std.Options.debug_io);
             _ = self.stats_atomic.misses.fetchAdd(1, .monotonic);
             return null;

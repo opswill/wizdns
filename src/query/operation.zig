@@ -99,7 +99,7 @@ const PendingGeneration = union(enum) {
 };
 
 // A failed encoding is final for the unchanged packet during this synchronous step.
-const RequestVariant = union(enum) { pending, encoded: ?[]const u8 };
+const RequestVariant = union(enum) { pending, encoded: ?cache_key.Variant };
 
 const ForwardStepInput = struct {
     dispatcher: ?*pipeline.Dispatcher,
@@ -108,6 +108,7 @@ const ForwardStepInput = struct {
     request_id: [8]u8,
     original: ForwardState,
     lower_name: []const u8,
+    wire_name_len: u8,
     request_header: dns_packet.DnsHeader,
     opt: edns_mod.parser.Summary,
     variant: RequestVariant,
@@ -305,18 +306,16 @@ pub const Operation = struct {
 
     fn finishForwardStep(self: *Operation, input: *const ForwardStepInput, forward: ForwardState, modified: ?dns_packet.ParsedRequestView) !StepResult {
         const target = forward.target.?;
-        var normalized_name_buf: [dns_packet.name.MAX_PRESENTATION_BYTES]u8 = undefined;
         var response_key: ?[]const u8 = null;
         if (input.dispatcher) |dispatcher| {
             if (dispatcher.response_cache) |response_cache| {
-                const normalized_name = if (modified == null) dns_packet.name.withoutTrailingDot(input.lower_name) else try dns_packet.name.normalizeLowerWithoutTrailingDotInto(forward.name, &normalized_name_buf);
                 const variant = if (modified) |m|
-                    cache_key.parsedVariant(forward.packet, m.name, m.header.arcount, m.opt, input.transport_profile)
+                    cache_key.parsedVariant(forward.packet, m.wire_name_len, true, m.header.arcount, m.opt, input.transport_profile)
                 else switch (input.variant) {
-                    .pending => cache_key.parsedVariant(forward.packet, forward.name, input.request_header.arcount, input.opt, input.transport_profile),
+                    .pending => cache_key.parsedVariant(forward.packet, input.wire_name_len, input.original.name.ptr != input.lower_name.ptr, input.request_header.arcount, input.opt, input.transport_profile),
                     .encoded => |encoded| encoded,
                 };
-                if (variant) |v| response_key = cache_key.responseWithVariant(normalized_name, forward.qtype, forward.qclass, input.listener_name, target.getName(), forward.matched_rule_index, v) catch null;
+                if (variant) |v| response_key = cache_key.responseWithVariant(forward.qtype, forward.qclass, input.listener_name, target.getName(), forward.matched_rule_index, v) catch null;
                 if (!input.bypass_cache and response_key != null) {
                     if (try cache_lookup.lookup(response_cache, response_key.?, forward.packet, input.allocator)) |cached_response| {
                         var cached = cached_response;
@@ -404,7 +403,7 @@ pub const Operation = struct {
         errdefer self.finishCompletion();
 
         var lower_name_buf: [dns_packet.name.MAX_PRESENTATION_BYTES]u8 = undefined;
-        const normalized_name = if (request_match.hasUpperAscii(parsed.name))
+        const normalized_name = if (dns_packet.name.hasUpperAscii(parsed.name))
             std.ascii.lowerString(lower_name_buf[0..parsed.name.len], parsed.name)
         else
             parsed.name;
@@ -424,10 +423,9 @@ pub const Operation = struct {
         if (input.dispatcher) |dispatcher| {
             const use_packet_cache = !input.bypass_cache or input.cache_write_mode == .automatic;
             if (use_packet_cache) if (dispatcher.packet_cache) |packet_cache| {
-                const encoded = cache_key.parsedVariant(input.query_packet, parsed.name, parsed.header.arcount, parsed.opt, input.transport_profile);
+                const encoded = cache_key.parsedVariant(input.query_packet, parsed.wire_name_len, parsed.name.ptr != normalized_name.ptr, parsed.header.arcount, parsed.opt, input.transport_profile);
                 variant = .{ .encoded = encoded };
                 if (encoded) |v| packet_cache_key = cache_key.packetWithVariant(
-                    normalized_name,
                     parsed.qtype,
                     parsed.class,
                     input.listener_name,
@@ -463,6 +461,7 @@ pub const Operation = struct {
                 .qclass = parsed.class,
             },
             .lower_name = normalized_name,
+            .wire_name_len = parsed.wire_name_len,
             .request_header = parsed.header,
             .opt = parsed.opt,
             .variant = variant,
@@ -732,6 +731,7 @@ pub const Operation = struct {
             .qclass = original.qclass,
             .opt = input.opt,
             .header = input.request_header,
+            .wire_name_len = input.wire_name_len,
             .has_lower_tail = lower_tail.len != 0,
             .listener_name = input.listener_name,
             .source_addr = input.source_addr,
@@ -774,6 +774,7 @@ pub const Operation = struct {
             },
             .request_header = original.header,
             .lower_name = query_domain_lower,
+            .wire_name_len = original.wire_name_len,
             .opt = original.opt,
             .variant = .pending,
             .deadline_ns = original.deadline_ns,

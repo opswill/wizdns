@@ -444,3 +444,36 @@ test "case: packet cache bypasses rules and refreshes without response cache" {
     try waitForSingleAAnswer(listen_port, "packet-only.test", "4.5.6.7", 60, 0xD222);
     try std.testing.expect(upstream.queryCount() >= 2);
 }
+
+test "case: SRS matches DNS presentation bytes without implicit IDNA or UTF-8 conversion" {
+    const samples = @import("../../support/srs_samples.zig");
+    var tmp = tmpdir.Tmp.init();
+    defer tmp.deinit();
+    try tmpdir.writeFile(tmp.dir(), "raw.srs", samples.samples[1]);
+    try tmpdir.writeFile(tmp.dir(), "wire.srs", samples.wire);
+    const cfg =
+        \\{
+        \\  "global":{"log":{"level":"info","output":"dns.log"}},
+        \\  "listeners":[{"name":"udp-main","protocol":"udp","address":"127.0.0.1","port":0}],
+        \\  "upstreams":[{"server":{"name":"dummy","protocol":"udp","address":"127.0.0.1","port":9}}],
+        \\  "resources":[
+        \\    {"name":"raw","type":"local","format":"sing_box","source":{"path":"raw.srs"}},
+        \\    {"name":"wire","type":"local","format":"sing_box","source":{"path":"wire.srs"}}
+        \\  ],
+        \\  "rules":[{"name":"names","request":[
+        \\    {"match":{"qname":{"resource":["raw","wire"]}},"actions":[{"reject":{"rcode":"NXDOMAIN"}}]},
+        \\    {"match":{"qtype":["A"]},"actions":[{"reject":{"rcode":"REFUSED"}}]}
+        \\  ]}]
+        \\}
+    ;
+    var child = try process_runner.spawnWithConfig(&tmp, "config.json", cfg);
+    defer process_runner.cleanupChild(&child);
+    try process_runner.waitForStartup(&tmp, "dns.log");
+    const port = try process_runner.listenerPort(&tmp, "dns.log", "udp-main");
+    for ([_][]const u8{ "中文.test", "中文.wire", "XN--FIQ228C.test", "a\\.b.test", "a.b.test", "x\\.s.test" }, [_]u8{ 5, 3, 3, 3, 5, 5 }) |name, rcode| {
+        const response = try fixtures.queryDnsOverUdp(port, name, 1, 0xabcd, LOCAL_QUERY_TIMEOUT_MS, std.testing.allocator);
+        defer std.testing.allocator.free(response);
+        try std.testing.expect(response.len >= 12);
+        try std.testing.expectEqual(rcode, response[3] & 15);
+    }
+}

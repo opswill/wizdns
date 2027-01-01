@@ -13,6 +13,8 @@ Use `packet` when rule results are stable and repeated processing should be avoi
 
 Use `response` when request rules and routing must run for every query. Entries are isolated by listener, upstream and matched rule.
 
+Both caches use DNS names with label lengths and a root byte, folding only ASCII case. A dot within a label and a label separator produce distinct keys.
+
 A hit restores the current request's transaction ID and Question case, and reduces record TTLs by time spent in cache. Authenticated, unsafe-to-reuse or malformed messages bypass caching. Responses containing DNS COOKIE are also excluded to prevent sharing cookies between clients. Truncated responses, referrals, SERVFAIL and REFUSED are not cached.
 
 #### Configuration structure

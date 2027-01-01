@@ -1,7 +1,8 @@
 // Runtime LOUDS succinct set matchers for sing-box SRS domain and AdGuard rules.
 const std = @import("std");
 
-const max_name_bytes = @import("../../wire/dns/name.zig").MAX_PRESENTATION_BYTES;
+const dns_name = @import("../../wire/dns/name.zig");
+const max_name_bytes = dns_name.MAX_PRESENTATION_BYTES;
 const prefixLabel: u8 = '\r';
 const rootLabel: u8 = '\n';
 const anyLabel: u8 = '*';
@@ -28,8 +29,13 @@ fn consumeAdGuardMatchBudget(budget: *usize) bool {
 pub const DomainMatcher = struct {
     set: SuccinctSet,
 
-    pub fn match(self: *const DomainMatcher, domain: []const u8) bool {
-        if (domain.len > max_name_bytes) return false;
+    pub fn match(self: *const DomainMatcher, text: []const u8) bool {
+        if (text.len > max_name_bytes) return false;
+        if (self.set.has_utf8) return @call(.never_inline, matchUtf8, .{ self, text });
+        return self.matchBytes(text);
+    }
+
+    fn matchBytes(self: *const DomainMatcher, domain: []const u8) bool {
         var node_id: usize = 0;
         var bm_idx: usize = 0;
         var remaining = domain.len;
@@ -42,12 +48,12 @@ pub const DomainMatcher = struct {
                 }
                 const next_label = self.set.labels[bm_idx - node_id];
                 if (next_label == prefixLabel) {
-                    return true;
+                    if (remaining + 1 == domain.len or domain[remaining + 1] != '.' or dns_name.isBoundary(domain, remaining + 1)) return true;
                 }
                 if (next_label == rootLabel) {
                     const next_node_id = childNode(bm_idx, node_id);
                     const has_next = self.set.getBit(self.set.leaves, next_node_id) != 0;
-                    if (current_char == '.' and has_next) {
+                    if (has_next and dns_name.isBoundary(domain, remaining)) {
                         return true;
                     }
                 }
@@ -82,8 +88,13 @@ pub const AdGuardMatcher = struct {
     set: SuccinctSet,
 
     /// Matches reversed domain bytes; root `suffixLabel` edges already explore all suffix positions.
-    pub fn match(self: *const AdGuardMatcher, domain: []const u8) bool {
-        if (domain.len > max_name_bytes) return false;
+    pub fn match(self: *const AdGuardMatcher, text: []const u8) bool {
+        if (text.len > max_name_bytes) return false;
+        if (self.set.has_utf8) return @call(.never_inline, matchUtf8, .{ self, text });
+        return self.matchBytes(text);
+    }
+
+    fn matchBytes(self: *const AdGuardMatcher, domain: []const u8) bool {
         var budget = initialAdGuardMatchBudget(domain.len);
         return self.has(domain, 0, 0, &budget);
     }
@@ -103,17 +114,18 @@ pub const AdGuardMatcher = struct {
                 }
                 const next_label = self.set.labels[cur_bm_idx - cur_node_id];
                 if (next_label == prefixLabel) {
-                    return true;
+                    if (remaining + 1 == domain.len or domain[remaining + 1] != '.' or dns_name.isBoundary(domain, remaining + 1)) return true;
                 }
                 if (next_label == rootLabel) {
                     const next_node_id = childNode(cur_bm_idx, cur_node_id);
                     const has_next = self.set.getBit(self.set.leaves, next_node_id) != 0;
-                    if (current_char == '.' and has_next) return true;
+                    if (has_next and dns_name.isBoundary(domain, remaining)) return true;
                 }
                 if (next_label == current_char) {
                     break;
                 }
                 if (next_label == anyLabel or next_label == suffixLabel) {
+                    if (remaining + 1 < domain.len and domain[remaining + 1] == '.' and !dns_name.isBoundary(domain, remaining + 1)) continue;
                     const next_node_id = childNode(cur_bm_idx, cur_node_id);
                     const next_bm_idx = self.set.childStart(cur_node_id, cur_bm_idx, next_node_id);
                     var end = remaining + 1;
@@ -149,7 +161,27 @@ pub const AdGuardMatcher = struct {
     }
 };
 
+// Backward traversal must reverse code points while retaining the bytes of each rune.
+fn matchUtf8(matcher: anytype, text: []const u8) bool {
+    var buf: [max_name_bytes]u8 = undefined;
+    for (text, 0..) |ch, i| {
+        if (ch < 128) continue;
+        @memcpy(buf[0..i], text[0..i]);
+        const view = std.unicode.Utf8View.init(text[i..]) catch return false;
+        var iter = view.iterator();
+        var pos = i;
+        while (iter.nextCodepointSlice()) |rune| {
+            @memcpy(buf[pos..][0..rune.len], rune);
+            std.mem.reverse(u8, buf[pos..][0..rune.len]);
+            pos += rune.len;
+        }
+        return matcher.matchBytes(buf[0..text.len]);
+    }
+    return matcher.matchBytes(text);
+}
+
 pub const SuccinctSet = struct {
+    has_utf8: bool = false,
     leaves: []u64,
     label_bitmap: []u64,
     labels: []u8,
@@ -157,6 +189,10 @@ pub const SuccinctSet = struct {
     selects: []i32,
 
     pub fn init(self: *SuccinctSet, allocator: std.mem.Allocator) !void {
+        for (self.labels) |ch| if (ch >= 128) {
+            self.has_utf8 = true;
+            break;
+        };
         const result = try indexSelectSampledR64(allocator, self.label_bitmap);
         self.selects = result.selects;
         self.ranks = result.ranks;

@@ -1,6 +1,7 @@
 // AdGuard single-line rule parsing helpers.
 
 const std = @import("std");
+const dns_name = @import("../../wire/dns/name.zig");
 
 pub const ParsedLine = struct {
     rule_line: []const u8,
@@ -82,6 +83,7 @@ pub fn parseLine(
         line = line[0..dollar_idx];
     }
 
+    var name_buf: [dns_name.MAX_PRESENTATION_BYTES]u8 = undefined;
     if (line.len >= 2 and line[0] == '/' and line[line.len - 1] == '/') {
         line = line[1 .. line.len - 1];
         if (line.len == 0 or ignoreIPCIDRRegexp(line)) {
@@ -133,28 +135,55 @@ pub fn parseLine(
             return null;
         }
 
-        var domain_check = line;
-        var tmp_buf: [256]u8 = undefined;
-        if (line[0] == '.' or line[0] == '-') {
-            if (line.len + 1 > tmp_buf.len) {
+        if (std.mem.findScalar(u8, line, '\\') != null) {
+            // LOUDS reserves '*' for wildcards. Never promote an escaped byte to an operator.
+            var i: usize = 0;
+            while (i < line.len) {
+                const c = line[i];
+                i += 1;
+                if (c != '\\') continue;
+                const literal = dns_name.readEscape(line, &i) catch {
+                    skipped_invalid.* += 1;
+                    return null;
+                };
+                if (literal == '*') {
+                    skipped_invalid.* += 1;
+                    return null;
+                }
+            }
+            const canonical = dns_name.canonicalInto(line, &name_buf) catch {
+                skipped_invalid.* += 1;
+                return null;
+            };
+            if (canonical.len == 0 or std.mem.findAny(u8, canonical, "|^/$") != null) {
                 skipped_invalid.* += 1;
                 return null;
             }
-            tmp_buf[0] = 'r';
-            @memmove(tmp_buf[1 .. line.len + 1], line);
-            domain_check = tmp_buf[0 .. line.len + 1];
-        }
-        var dc_buf: [256]u8 = undefined;
-        if (domain_check.len > dc_buf.len) {
-            skipped_invalid.* += 1;
-            return null;
-        }
-        for (domain_check, 0..) |c, i| {
-            dc_buf[i] = if (c == '*') 'x' else c;
-        }
-        if (!isDomainName(dc_buf[0..domain_check.len])) {
-            skipped_invalid.* += 1;
-            return null;
+            line = canonical;
+        } else {
+            var domain_check = line;
+            var tmp_buf: [256]u8 = undefined;
+            if (line[0] == '.' or line[0] == '-') {
+                if (line.len + 1 > tmp_buf.len) {
+                    skipped_invalid.* += 1;
+                    return null;
+                }
+                tmp_buf[0] = 'r';
+                @memmove(tmp_buf[1 .. line.len + 1], line);
+                domain_check = tmp_buf[0 .. line.len + 1];
+            }
+            var dc_buf: [256]u8 = undefined;
+            if (domain_check.len > dc_buf.len) {
+                skipped_invalid.* += 1;
+                return null;
+            }
+            for (domain_check, 0..) |c, i| {
+                dc_buf[i] = if (c == '*') 'x' else c;
+            }
+            if (!isDomainName(dc_buf[0..domain_check.len])) {
+                skipped_invalid.* += 1;
+                return null;
+            }
         }
     }
 

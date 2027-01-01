@@ -295,10 +295,10 @@ fn cloneOptStringSlice(allocator: std.mem.Allocator, items: ?[]const []const u8)
 
 fn cloneDomainMatcher(allocator: std.mem.Allocator, m: types.DomainMatcher) !types.DomainMatcher {
     return .{
-        .full = try cloneOptStringSlice(allocator, m.full),
+        .full = m.full,
         .keyword = try cloneOptStringSlice(allocator, m.keyword),
-        .suffix = try cloneOptStringSlice(allocator, m.suffix),
-        .prefix = try cloneOptStringSlice(allocator, m.prefix),
+        .suffix = m.suffix,
+        .prefix = m.prefix,
         .regex = try cloneOptStringSlice(allocator, m.regex),
         .resource = try cloneOptStringSlice(allocator, m.resource),
     };

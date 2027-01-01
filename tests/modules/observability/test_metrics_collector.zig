@@ -258,3 +258,24 @@ test "metrics collector identity changes across recreation" {
     defer second.deinit();
     try std.testing.expect(!std.mem.eql(u8, &first_id, &second.instance_id));
 }
+
+test "global.metrics: top domains retain long escaped labels" {
+    const a = std.testing.allocator;
+    const collector = try metrics.MetricsCollector.init(std.testing.io, a, &.{}, &.{}, &.{});
+    defer collector.deinit();
+    var buf: [1024]u8 = undefined;
+    var len: usize = 0;
+    for (0..2) |_| {
+        for (0..63) |_| {
+            buf[len..][0..4].* = "\\255".*;
+            len += 4;
+        }
+        buf[len] = '.';
+        len += 1;
+    }
+    collector.observeDomain(buf[0..len]);
+    var snapshot = try collector.snapshot(a);
+    defer snapshot.deinit(a);
+    try std.testing.expectEqual(1, snapshot.top_domains.len);
+    try std.testing.expectEqualStrings(buf[0 .. len - 1], snapshot.top_domains[0].domain);
+}

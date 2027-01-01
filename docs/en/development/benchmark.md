@@ -16,9 +16,11 @@ Run `zig build bench` from the repository root. Zig builds the target binary and
 | `zig build bench -- upstream` | 16 groups | 7 protocols, auto H1/H2 negotiation, and 7 dual-server group strategies |
 | `zig build bench -- cache` | 14 groups | Hit ratios, working sets, eviction, negative caching, expiry, serve-stale, and contention |
 | `zig build bench -- core` | 58 items | Representative operations across 14 source modules |
-| `zig build bench -- rules` | 43 items | 100k-domain index, resource and inline CIDRs, 10k-value and multi-step domain rules, mixed suffixes and regex, repeated and distinct resources, mark chains with metrics controls, 10k-key builds, continuation, overlapping suffixes, alternating time zones and response sections, normalized hits, misses and continuation, EDNS predicates, dual cache misses and validated response matching |
-| `zig build bench -- all` | 280 items | Runs all six regular suites above |
+| `zig build bench -- rules` | 51 items | 100k-domain index, resource and inline CIDRs, 10k-value and multi-step domain rules, mixed suffixes and regex, repeated and distinct resources, mark chains with metrics controls, 10k-key builds, continuation, overlapping suffixes, alternating time zones and response sections, normalized hits, misses and continuation, EDNS predicates, dual cache misses for ordinary and escaped names, SRS suffix hits and escaped-dot misses, long-name misses against 100k values, long suffix hits, escaped names in Zone/hosts/AdGuard, and validated response matching |
+| `zig build bench -- all` | 288 items | Runs all six regular suites above |
 | `zig build bench -- pressure` | 129 groups | Overload and recovery tests (exits non-zero if samples fail) |
+
+In `rules`, `resume_10k` and `normalized_resume` resume at the last of 10,000 A-type rules through the general and normalized entry points respectively. The escaped-name Zone, hosts and AdGuard cases use a separate resource manager. These cases and the long-name cases run after the regular workloads. Use the same benchmark code and workload order when comparing source revisions.
 
 ### Common Options
 

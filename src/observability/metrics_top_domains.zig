@@ -22,7 +22,7 @@ const TOP_DOMAIN_HASH_SEEDS = [_]u64{
 };
 
 const TrackedTopDomain = struct {
-    domain: [dns_name.MAX_WIRE_BYTES]u8 = undefined,
+    domain: [dns_name.MAX_PRESENTATION_BYTES]u8 = undefined,
     domain_len: usize = 0,
     hash: u64 = 0,
     occupied: bool = false,
@@ -51,7 +51,7 @@ pub const TopDomainTracker = struct {
     }
 
     fn observeEstimate(self: *TopDomainTracker, io: std.Io, qname: []const u8, weight: u64) void {
-        var normalized_buf: [dns_name.MAX_WIRE_BYTES]u8 = undefined;
+        var normalized_buf: [dns_name.MAX_PRESENTATION_BYTES]u8 = undefined;
         const normalized = dns_name.normalizeLowerWithoutTrailingDotInto(qname, &normalized_buf) catch return;
 
         self.mutex.lockUncancelable(io);
@@ -99,7 +99,7 @@ pub const TopDomainTracker = struct {
 
     pub fn snapshot(self: *const TopDomainTracker, allocator: std.mem.Allocator, io: std.Io) ![]TopDomainEntry {
         var top: [TOP_DOMAIN_LIMIT]TopDomainEntry = undefined;
-        var domain_copies: [TOP_DOMAIN_LIMIT][dns_name.MAX_WIRE_BYTES]u8 = undefined;
+        var domain_copies: [TOP_DOMAIN_LIMIT][dns_name.MAX_PRESENTATION_BYTES]u8 = undefined;
         var top_len: usize = 0;
 
         {

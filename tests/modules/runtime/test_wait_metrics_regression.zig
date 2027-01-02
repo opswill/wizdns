@@ -61,7 +61,7 @@ test "event instances track lifetime fallback transitions and idempotent cleanup
     try std.testing.expectEqual(@as(u64, 0), metrics.snapshot().fallback_instances[@backingInt(wm.Backend.poll)]);
 }
 
-test "event metrics distinguish capability provider legacy and failure reasons" {
+test "event metrics track backend and provider fallback reasons across migration" {
     const wm = @import("wizdns").runtime.wait_metrics;
     try std.testing.expectEqual(@as(?wm.Fallback, null), wm.fallbackReason(null));
     try std.testing.expectEqual(wm.Fallback.unsupported_backend, wm.fallbackReason(error.UnsupportedEventBackend).?);

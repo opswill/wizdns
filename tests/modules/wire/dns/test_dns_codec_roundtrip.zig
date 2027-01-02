@@ -70,7 +70,7 @@ test "wire.dns: response section cache supports out-of-order access" {
     try std.testing.checkAllAllocationFailures(allocator, parseAndDeinitResponseSections, .{response});
 }
 
-test "protocol.dns: buildHostsResponse(A) roundtrip via parseResourceRecord/extractIpFromRdata" {
+test "wire.dns: buildHostsResponse(A) roundtrip via parseResourceRecord/extractIpFromRdata" {
     const allocator = std.testing.allocator;
 
     const q = try buildQuerySingle(allocator, 0x1234, "example.com", 1);
@@ -111,7 +111,7 @@ test "protocol.dns: buildHostsResponse(A) roundtrip via parseResourceRecord/extr
     try std.testing.expectEqualStrings("5.6.7.8", ip2);
 }
 
-test "protocol.dns: buildHostsResponse(AAAA) rdata bytes match" {
+test "wire.dns: buildHostsResponse(AAAA) rdata bytes match" {
     const allocator = std.testing.allocator;
 
     const q = try buildQuerySingle(allocator, 0x5678, "example.com", 28);
@@ -220,7 +220,7 @@ test "wire.dns: address query enforces DNS name limits" {
     try std.testing.expectError(error.InvalidDomainName, dns.address_query.buildQueryPacket(allocator, "a..example", 1));
 }
 
-test "protocol.dns: extractIpFromRdata(AAAA) uses compressed IPv6 text" {
+test "wire.dns: extractIpFromRdata(AAAA) uses compressed IPv6 text" {
     const allocator = std.testing.allocator;
 
     const rdata = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
@@ -238,7 +238,7 @@ fn firstAnswer(packet: []const u8, allocator: std.mem.Allocator) !dns.DnsResourc
     return dns.parseResourceRecord(packet, &pos, allocator);
 }
 
-test "protocol.dns: response_builder rejects too many records explicitly" {
+test "wire.dns: response_builder rejects too many records explicitly" {
     const allocator = std.testing.allocator;
 
     const q = try buildQuerySingle(allocator, 0x9001, "count.example", 1);
@@ -295,7 +295,7 @@ test "wire.dns: reply builder splits long TXT into character strings" {
     try std.testing.expectEqualStrings(text, decoded);
 }
 
-test "protocol.dns: response_builder rejects overlong record names" {
+test "wire.dns: response_builder rejects overlong record names" {
     const allocator = std.testing.allocator;
 
     const q = try buildQuerySingle(allocator, 0x9002, "name.example", 1);
@@ -309,7 +309,7 @@ test "protocol.dns: response_builder rejects overlong record names" {
     try std.testing.expectError(error.LabelTooLong, dns.buildReplyResponse(q, 0, .{}, answer[0..], &.{}, &.{}, allocator));
 }
 
-test "protocol.dns: modifyRdata can update IPv6 and TTL" {
+test "wire.dns: modifyRdata can update IPv6 and TTL" {
     const allocator = std.testing.allocator;
 
     const q = try buildQuerySingle(allocator, 0x9003, "v6.example", 28);
@@ -330,7 +330,7 @@ test "protocol.dns: modifyRdata can update IPv6 and TTL" {
     try std.testing.expectEqualStrings("2001:db8::42", ip_text);
 }
 
-test "protocol.dns: modifyRdata selects replacements by address family" {
+test "wire.dns: modifyRdata selects replacements by address family" {
     const allocator = std.testing.allocator;
     const q = try buildQuerySingle(allocator, 0x9003, "mixed.example", 255);
     defer allocator.free(q);
@@ -361,7 +361,7 @@ test "protocol.dns: modifyRdata selects replacements by address family" {
     try std.testing.expectEqual(@as(u32, 42), aaaa.ttl);
 }
 
-test "protocol.dns: modifyRdata can update TTL without replacing the address" {
+test "wire.dns: modifyRdata can update TTL without replacing the address" {
     const allocator = std.testing.allocator;
 
     const q = try buildQuerySingle(allocator, 0x9004, "ttl.example", 1);
@@ -378,7 +378,7 @@ test "protocol.dns: modifyRdata can update TTL without replacing the address" {
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, rr.rdata);
 }
 
-test "protocol.dns: modifyRdata rejects malformed address length" {
+test "wire.dns: modifyRdata rejects malformed address length" {
     const allocator = std.testing.allocator;
 
     const q = try buildQuerySingle(allocator, 0x9004, "invalid-address.example", 1);
@@ -393,7 +393,7 @@ test "protocol.dns: modifyRdata rejects malformed address length" {
     try std.testing.expectError(error.InvalidRdataLength, dns.builder.modifyRdata(resp, 1, null, &.{"9.9.9.9"}, null, allocator));
 }
 
-test "protocol.dns: modifyRdata honors match_addrs list" {
+test "wire.dns: modifyRdata honors match_addrs list" {
     const allocator = std.testing.allocator;
 
     const q = try buildQuerySingle(allocator, 0x9004, "match.example", 1);
@@ -424,7 +424,7 @@ test "protocol.dns: modifyRdata honors match_addrs list" {
     try std.testing.expectEqual(@as(u32, 99), rr2.ttl);
 }
 
-test "protocol.dns: modifyRdata leaves nonmatching addresses unchanged" {
+test "wire.dns: modifyRdata leaves nonmatching addresses unchanged" {
     const allocator = std.testing.allocator;
 
     const q = try buildQuerySingle(allocator, 0x9005, "nomatch.example", 1);

@@ -1,7 +1,7 @@
 // Group async contexts survive caller callbacks and reject stale cancellation during new admission.
 const std = @import("std");
 const wizdns = @import("wizdns");
-const fixtures = @import("../../support/slow_fixtures.zig");
+const fixtures = @import("../../support/upstream_fixtures.zig");
 const upstream = wizdns.upstream;
 const async_operation = upstream.async_operation;
 
@@ -70,7 +70,7 @@ const CancelPrevious = struct {
     }
 };
 
-test "upstreams.group: retained completion callbacks and stale handles do not cancel new queries" {
+test "upstream.group: retained completion callbacks and stale handles do not cancel new queries" {
     inline for (.{ upstream.Strategy.failover, upstream.Strategy.race }) |strategy| {
         const allocator = std.testing.allocator;
         var primary_driver: fixtures.FakeAsyncDriver = .{ .mode = .ok };
@@ -148,7 +148,7 @@ fn allocationRollback(allocator: std.mem.Allocator, members: []const upstream.Up
     try capture.wait();
 }
 
-test "upstreams.group: allocation failures roll back unpublished contexts and retained lifetimes" {
+test "upstream.group: allocation failures roll back unpublished contexts and retained lifetimes" {
     const allocator = std.testing.allocator;
     var first_driver: fixtures.FakeAsyncDriver = .{ .mode = .ok };
     var second_driver: fixtures.FakeAsyncDriver = .{ .mode = .ok };
@@ -171,7 +171,7 @@ test "upstreams.group: allocation failures roll back unpublished contexts and re
     }
 }
 
-test "upstreams.group: race loser retains its budget until the owner drains cancellation" {
+test "upstream.group: race loser retains its budget until the owner drains cancellation" {
     const allocator = std.testing.allocator;
     const packet = try fixtures.buildDnsQuery(allocator, 1, "lifecycle.test", 1);
     defer allocator.free(packet);

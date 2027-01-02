@@ -9,73 +9,31 @@ const upstreams = wizdns.upstream;
 const query_mod = wizdns.query;
 const dns = wizdns.wire.dns;
 const resource_types = wizdns.resources.types;
-const dns_resolve = wizdns.platform.compat.dns_resolve;
+const upstream_blocking = @import("../../support/dns/upstream_blocking.zig");
 const async_driver_mod = wizdns.internals.outbound.dns_client.async_driver;
 const ResponseBody = wizdns.runtime.response_body.ResponseBody;
 
-const buildDnsQuery = @import("../../support/dns/dns_helpers.zig").buildDnsQuery;
-
-fn encodeDomain(buf: []u8, start: usize, domain: []const u8) usize {
-    var p = start;
-    var rest = domain;
-    if (rest.len > 0 and rest[rest.len - 1] == '.') {
-        rest = rest[0 .. rest.len - 1];
-    }
-
-    var it = std.mem.splitScalar(u8, rest, '.');
-    while (it.next()) |label| {
-        if (label.len == 0) continue;
-        buf[p] = @intCast(label.len);
-        p += 1;
-        @memcpy(buf[p .. p + label.len], label);
-        p += label.len;
-    }
-    buf[p] = 0;
-    return p + 1;
-}
-
-fn calcQuestionLen(query: []const u8) !usize {
-    const hdr = try dns.parseHeader(query);
-    try std.testing.expectEqual(@as(u16, 1), hdr.qdcount);
-
-    var pos: usize = 12;
-    while (pos < query.len) {
-        const len = query[pos];
-        if (len == 0) {
-            pos += 1;
-            break;
-        }
-        pos += 1 + len;
-    }
-    if (pos + 4 > query.len) return error.Truncated;
-    pos += 4;
-    return pos - 12;
-}
+const fixtures = @import("../support/upstream_fixtures.zig");
+const buildDnsQuery = fixtures.buildDnsQuery;
+const FakeAsyncDriver = fixtures.FakeAsyncDriver;
+const makeServer = fixtures.makeServer;
 
 const AnswerSpec = struct {
-    owner: []const u8,
     ttl: u32,
     addr: [4]u8,
 };
 
 fn buildAResponse(allocator: std.mem.Allocator, query: []const u8, answer: AnswerSpec) ![]u8 {
-    const qlen = try calcQuestionLen(query);
-    const name_len = answer.owner.len + 2;
-    const resp_len = 12 + qlen + name_len + 10 + 4;
-    var resp = try allocator.alloc(u8, resp_len);
-    errdefer allocator.free(resp);
-
-    const id = std.mem.readInt(u16, query[0..2], .big);
-    std.mem.writeInt(u16, resp[0..2], id, .big);
+    const end = try dns.wire_scan.questionSectionEnd(query, 1);
+    const owner = query[12 .. end - 4];
+    const resp = try allocator.alloc(u8, end + owner.len + 14);
+    @memcpy(resp[0..end], query[0..end]);
     std.mem.writeInt(u16, resp[2..4], 0x8180, .big);
-    std.mem.writeInt(u16, resp[4..6], 1, .big);
     std.mem.writeInt(u16, resp[6..8], 1, .big);
-    std.mem.writeInt(u16, resp[8..10], 0, .big);
-    std.mem.writeInt(u16, resp[10..12], 0, .big);
-    @memcpy(resp[12 .. 12 + qlen], query[12 .. 12 + qlen]);
-
-    var pos: usize = 12 + qlen;
-    pos = encodeDomain(resp, pos, answer.owner);
+    @memset(resp[8..12], 0);
+    // Keep the answer owner uncompressed and lowercase even for mixed-case questions.
+    _ = std.ascii.lowerString(resp[end..][0..owner.len], owner);
+    var pos = end + owner.len;
     std.mem.writeInt(u16, resp[pos..][0..2], 1, .big);
     std.mem.writeInt(u16, resp[pos + 2 ..][0..2], 1, .big);
     std.mem.writeInt(u32, resp[pos + 4 ..][0..4], answer.ttl, .big);
@@ -90,201 +48,34 @@ fn ignoreQueryCompletion(_: *anyopaque, _: u64, completion: upstreams.async_oper
     owned.deinit();
 }
 
-fn requestIdArray(request_id: []const u8) [8]u8 {
-    var out = @as([8]u8, @splat(0));
-    @memcpy(out[0..@min(out.len, request_id.len)], request_id[0..@min(out.len, request_id.len)]);
-    return out;
-}
-
-fn ownedResponse(body: []u8, allocator: std.mem.Allocator) upstreams.OwnedQueryResponse {
-    return .{ .body = @import("wizdns").runtime.response_body.ResponseBody.allocatorOwned(allocator, body), .effective_rcode = 0 };
-}
-
-fn checkCanceled(cancel_flag: ?*wizdns.runtime.async_query_types.CancelFlag) !void {
-    const flag = cancel_flag orelse return;
-    if (flag.load(.acquire)) return error.Canceled;
-}
-
-fn queryBlockingAllocWithIdCancelable(
-    dispatcher: *query_mod.Dispatcher,
-    query_packet: []const u8,
-    allocator: std.mem.Allocator,
-    request_id: []const u8,
-    listener_name: ?[]const u8,
-    source_addr: ?dns_resolve.Address,
-    cancel_flag: ?*wizdns.runtime.async_query_types.CancelFlag,
-) !?upstreams.OwnedQueryResponse {
+fn runQuery(dispatcher: *query_mod.Dispatcher, packet: []const u8) !ResponseBody {
     var op = query_mod.operation.Operation.init();
     defer op.deinit();
-
+    var wait = upstream_blocking.WaitState{ .io = std.testing.io };
+    try upstream_blocking.prepare(dispatcher.upstream);
     var step = try op.startForwardOnly(.{
         .dispatcher = dispatcher,
         .target = dispatcher.upstream,
-        .query_packet = query_packet,
-        .request_id = requestIdArray(request_id),
-        .listener_name = listener_name,
-        .source_addr = source_addr,
-        .allocator = allocator,
-        .completion_ctx = dispatcher,
-        .completion_fn = ignoreQueryCompletion,
+        .query_packet = packet,
+        .request_id = "PIPELINE".*,
+        .listener_name = "udp",
+        .allocator = dispatcher.allocator,
+        .completion_ctx = &wait,
+        .completion_fn = upstream_blocking.WaitState.complete,
     });
-
-    while (true) {
-        checkCanceled(cancel_flag) catch |err| {
-            step.deinit();
-            return err;
-        };
-        switch (step) {
-            .final_response => |*resp| {
-                const body = allocator.dupe(u8, resp.body.slice()) catch |err| {
-                    step.deinit();
-                    return err;
-                };
-                step.deinit();
-                return ownedResponse(body, allocator);
-            },
-            .drop => {
-                step.deinit();
-                return null;
-            },
-            .failed => |err| {
-                step.deinit();
-                return err;
-            },
-            .pending_upstream => |pending| {
-                const upstream_blocking = @import("../../support/dns/upstream_blocking.zig");
-                var upstream_resp = upstream_blocking.queryBlocking(
-                    pending.target,
-                    pending.request.name,
-                    pending.request.qtype,
-                    pending.request.query_packet,
-                    request_id,
-                    cancel_flag,
-                ) catch |err| {
-                    step.deinit();
-                    return err;
-                };
-                const generation = pending.request.generation;
-                step.deinit();
-                const body = query_mod.operation.ResponseBody.moveFrom(&upstream_resp.body);
-                step = op.resumeUpstream(generation, .{ .ok = .{ .body = body, .effective_rcode = upstream_resp.effective_rcode } });
-            },
-        }
+    defer step.deinit();
+    while (step == .pending_upstream) {
+        const pending = step.pending_upstream;
+        try op.submitPendingUpstream(pending);
+        wait.done.waitUncancelable(wait.io);
+        wait.done.reset();
+        step.deinit();
+        step = op.resumeUpstream(wait.generation, wait.completion);
     }
-}
-
-const FakeAsyncDriver = struct {
-    mode: Mode,
-    rcode: u8 = 0,
-    raw_body: []const u8 = &.{},
-    submit_count: usize = 0,
-    pending_token: ?async_driver_mod.QueryToken = null,
-    pending_query: []const u8 = &.{},
-
-    const Mode = enum {
-        reject,
-        raw,
-    };
-
-    fn submit(ptr: *anyopaque, req: async_driver_mod.QueryRequest, allocator: std.mem.Allocator) anyerror!void {
-        _ = allocator;
-        const self: *FakeAsyncDriver = @ptrCast(@alignCast(ptr));
-        self.submit_count += 1;
-        self.pending_token = req.token;
-        self.pending_query = req.dns_query;
-    }
-
-    fn cancel(ptr: *anyopaque, token: async_driver_mod.QueryToken) void {
-        const self: *FakeAsyncDriver = @ptrCast(@alignCast(ptr));
-        if (self.pending_token == token) {
-            self.pending_token = null;
-            self.pending_query = &.{};
-        }
-    }
-
-    fn nextDeadlineNs(ptr: *anyopaque) ?u64 {
-        _ = ptr;
-        return null;
-    }
-
-    fn pollFd(ptr: *anyopaque) ?async_driver_mod.DriverFd {
-        _ = ptr;
-        return null;
-    }
-
-    fn emit(self: *FakeAsyncDriver, allocator: std.mem.Allocator) ![]u8 {
-        return switch (self.mode) {
-            .reject => dns.buildRejectResponse(self.pending_query, self.rcode, allocator),
-            .raw => allocator.dupe(u8, self.raw_body),
-        };
-    }
-
-    fn onEvent(
-        ptr: *anyopaque,
-        now_ns: u64,
-        _: async_driver_mod.DriverReady,
-        allocator: std.mem.Allocator,
-        out: *std.ArrayList(async_driver_mod.QueryResponse),
-    ) anyerror!void {
-        _ = now_ns;
-        const self: *FakeAsyncDriver = @ptrCast(@alignCast(ptr));
-        const token = self.pending_token orelse return;
-        self.pending_token = null;
-        const body = try self.emit(allocator);
-        try out.append(allocator, .{
-            .token = token,
-            .body = @import("wizdns").runtime.response_body.ResponseBody.allocatorOwned(allocator, body),
-        });
-        return;
-    }
-
-    fn onTimeout(
-        ptr: *anyopaque,
-        now_ns: u64,
-        allocator: std.mem.Allocator,
-        out: *std.ArrayList(async_driver_mod.QueryResponse),
-    ) anyerror!void {
-        return onEvent(ptr, now_ns, .{}, allocator, out);
-    }
-
-    fn metrics(ptr: *anyopaque) async_driver_mod.DriverMetricsSnapshot {
-        _ = ptr;
-        return .{};
-    }
-
-    fn deinit(ptr: *anyopaque) void {
-        _ = ptr;
-    }
-
-    const vtable = async_driver_mod.AsyncDriver.VTable{
-        .submit = submit,
-        .cancel = cancel,
-        .next_deadline_ns = nextDeadlineNs,
-        .poll_fd = pollFd,
-        .on_event = onEvent,
-        .on_timeout = onTimeout,
-        .metrics = metrics,
-        .deinit = deinit,
-    };
-
-    fn asDriver(self: *FakeAsyncDriver) async_driver_mod.AsyncDriver {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-};
-
-fn makeServer(name: []const u8, allocator: std.mem.Allocator, drivers: []async_driver_mod.AsyncDriver) upstreams.Server {
-    return .{
-        .name = name,
-        .allocator = allocator,
-        .resolver = .{
-            .workers = 1,
-            .name = name,
-            .allocator = allocator,
-            .async_drivers = drivers,
-            .owns_async_drivers = false,
-            .query_limit = wizdns.runtime.limits.DEFAULT_UPSTREAM_QUERY_CONCURRENCY,
-            .protocol_type = .udp,
-        },
+    return switch (step) {
+        .final_response => |*resp| ResponseBody.moveFrom(&resp.body),
+        .failed => |err| err,
+        else => error.TestExpectedResponse,
     };
 }
 
@@ -298,7 +89,7 @@ fn makeDispatcher(allocator: std.mem.Allocator, server: *upstreams.Server) !quer
 
 test "query.operation: request rule error fails fast" {
     const allocator = std.testing.allocator;
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver = FakeAsyncDriver{ .mode = .ok };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u-operation-request-rule-error", allocator, drivers[0..]);
     defer server.deinit();
@@ -337,7 +128,7 @@ test "query.operation: request rule error fails fast" {
 
 test "query.operation: response rule error fails fast" {
     const allocator = std.testing.allocator;
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver = FakeAsyncDriver{ .mode = .ok };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u-operation-response-rule-error", allocator, drivers[0..]);
     defer server.deinit();
@@ -386,7 +177,6 @@ test "query.operation: response rule error fails fast" {
     start.deinit();
 
     const upstream_response = try buildAResponse(allocator, query, .{
-        .owner = "bad-response.operation.test",
         .ttl = 60,
         .addr = .{ 1, 1, 1, 1 },
     });
@@ -418,7 +208,7 @@ test "query.operation: request reject/drop/reply finish before upstream" {
     };
 
     for (cases) |case| {
-        var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 5 };
+        var driver = FakeAsyncDriver{ .mode = .ok, .rcode = 5 };
         var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
         var server = makeServer(case.name, allocator, drivers[0..]);
         defer server.deinit();
@@ -467,8 +257,8 @@ test "query.operation: request reject/drop/reply finish before upstream" {
 test "query.operation: request forward can select named upstream" {
     const allocator = std.testing.allocator;
 
-    var driver1 = FakeAsyncDriver{ .mode = .reject, .rcode = 5 };
-    var driver2 = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver1 = FakeAsyncDriver{ .mode = .ok, .rcode = 5 };
+    var driver2 = FakeAsyncDriver{ .mode = .ok };
     var drivers1 = [_]async_driver_mod.AsyncDriver{driver1.asDriver()};
     var drivers2 = [_]async_driver_mod.AsyncDriver{driver2.asDriver()};
     var server1 = makeServer("u-operation-default", allocator, drivers1[0..]);
@@ -523,7 +313,7 @@ test "query.operation: request forward can select named upstream" {
 test "query.operation: unresolved request forward finishes operation" {
     const allocator = std.testing.allocator;
 
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver = FakeAsyncDriver{ .mode = .ok };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u-operation-default", allocator, drivers[0..]);
     defer server.deinit();
@@ -580,8 +370,8 @@ test "query.operation: request modify forward keeps owned pending query" {
     const allocator = std.testing.allocator;
     const engine_allocator = std.heap.page_allocator;
 
-    var driver1 = FakeAsyncDriver{ .mode = .reject, .rcode = 5 };
-    var driver2 = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver1 = FakeAsyncDriver{ .mode = .ok, .rcode = 5 };
+    var driver2 = FakeAsyncDriver{ .mode = .ok };
     var drivers1 = [_]async_driver_mod.AsyncDriver{driver1.asDriver()};
     var drivers2 = [_]async_driver_mod.AsyncDriver{driver2.asDriver()};
     var server1 = makeServer("u-operation-modify-default", allocator, drivers1[0..]);
@@ -645,8 +435,8 @@ test "query.operation: request modify forward keeps owned pending query" {
 test "query.operation: request forward to group returns pending upstream" {
     const allocator = std.testing.allocator;
 
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
-    var driver2 = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver = FakeAsyncDriver{ .mode = .ok };
+    var driver2 = FakeAsyncDriver{ .mode = .ok };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var drivers2 = [_]async_driver_mod.AsyncDriver{driver2.asDriver()};
     var server = makeServer("u-operation-group-member", allocator, drivers[0..]);
@@ -702,7 +492,7 @@ test "query.operation: request forward to group returns pending upstream" {
 
 test "query.operation: response accept rule completes direct operation" {
     const allocator = std.testing.allocator;
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver = FakeAsyncDriver{ .mode = .ok };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u-operation-response-rule", allocator, drivers[0..]);
     defer server.deinit();
@@ -754,7 +544,6 @@ test "query.operation: response accept rule completes direct operation" {
     result.deinit();
 
     const upstream_response = try buildAResponse(allocator, query, .{
-        .owner = "response-fallback.operation.test",
         .ttl = 60,
         .addr = .{ 4, 3, 2, 1 },
     });
@@ -787,7 +576,7 @@ test "query.operation: response reject and drop rules complete direct operation"
     };
 
     for (cases) |case| {
-        var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+        var driver = FakeAsyncDriver{ .mode = .ok };
         var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
         var server = makeServer(case.name, allocator, drivers[0..]);
         defer server.deinit();
@@ -837,7 +626,6 @@ test "query.operation: response reject and drop rules complete direct operation"
         start.deinit();
 
         const upstream_response = try buildAResponse(allocator, query, .{
-            .owner = case.name,
             .ttl = 60,
             .addr = .{ 7, 7, 7, 7 },
         });
@@ -858,7 +646,7 @@ test "query.operation: response reject and drop rules complete direct operation"
 test "query.operation: response reply rule completes direct operation" {
     const allocator = std.testing.allocator;
 
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver = FakeAsyncDriver{ .mode = .ok };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u-operation-response-reply", allocator, drivers[0..]);
     defer server.deinit();
@@ -908,7 +696,6 @@ test "query.operation: response reply rule completes direct operation" {
     start.deinit();
 
     const upstream_response = try buildAResponse(allocator, query, .{
-        .owner = "response-reply.operation.test",
         .ttl = 60,
         .addr = .{ 8, 8, 8, 8 },
     });
@@ -932,7 +719,7 @@ test "query.operation: response modify accept completes direct operation" {
     const allocator = std.testing.allocator;
     const engine_allocator = std.heap.page_allocator;
 
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver = FakeAsyncDriver{ .mode = .ok };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u-operation-response-modify", allocator, drivers[0..]);
     defer server.deinit();
@@ -985,7 +772,6 @@ test "query.operation: response modify accept completes direct operation" {
     start.deinit();
 
     const upstream_response = try buildAResponse(allocator, query, .{
-        .owner = "response-modify.operation.test",
         .ttl = 60,
         .addr = .{ 8, 8, 8, 8 },
     });
@@ -1006,7 +792,7 @@ test "query.operation: response modify accept completes direct operation" {
 
 test "query.operation: response continue re-enters request phase with mark" {
     const allocator = std.testing.allocator;
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver = FakeAsyncDriver{ .mode = .ok };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u-operation-response-continue", allocator, drivers[0..]);
     defer server.deinit();
@@ -1065,7 +851,6 @@ test "query.operation: response continue re-enters request phase with mark" {
     start.deinit();
 
     const upstream_response = try buildAResponse(allocator, query, .{
-        .owner = "response-continue.operation.test",
         .ttl = 60,
         .addr = .{ 8, 8, 4, 4 },
     });
@@ -1093,8 +878,8 @@ test "query.operation: response continue can return second pending upstream" {
 fn checkSecondPending(mode: enum { plain, cached, modified }) !void {
     const allocator = std.testing.allocator;
 
-    var first_driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
-    var next_driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var first_driver = FakeAsyncDriver{ .mode = .ok };
+    var next_driver = FakeAsyncDriver{ .mode = .ok };
     var first_drivers = [_]async_driver_mod.AsyncDriver{first_driver.asDriver()};
     var next_drivers = [_]async_driver_mod.AsyncDriver{next_driver.asDriver()};
     var first_server = makeServer("u-operation-response-continue-first", allocator, first_drivers[0..]);
@@ -1169,7 +954,6 @@ fn checkSecondPending(mode: enum { plain, cached, modified }) !void {
     start.deinit();
 
     const first_response = try buildAResponse(allocator, query, .{
-        .owner = "response-continue-forward.operation.test",
         .ttl = 60,
         .addr = .{ 1, 1, 1, 1 },
     });
@@ -1199,7 +983,6 @@ fn checkSecondPending(mode: enum { plain, cached, modified }) !void {
     continued.deinit();
 
     const second_response = try buildAResponse(allocator, query, .{
-        .owner = "response-continue-forward.operation.test",
         .ttl = 60,
         .addr = .{ 2, 2, 2, 2 },
     });
@@ -1229,7 +1012,7 @@ fn checkSecondPending(mode: enum { plain, cached, modified }) !void {
 
 test "query.pipeline: forwards request directly when neither rules nor cache are configured" {
     const allocator = std.testing.allocator;
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 5 };
+    var driver = FakeAsyncDriver{ .mode = .ok, .rcode = 5 };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u1", allocator, drivers[0..]);
     defer server.deinit();
@@ -1239,20 +1022,17 @@ test "query.pipeline: forwards request directly when neither rules nor cache are
     const query = try buildDnsQuery(allocator, 0x1234, "dispatcher.unit.test", 1);
     defer allocator.free(query);
 
-    const response = (try queryBlockingAllocWithIdCancelable(&dispatcher, query, allocator, "req-1", "udp", null, null)) orelse return error.TestExpectedHit;
-    defer {
-        var owned_response = response;
-        owned_response.deinit();
-    }
+    var response = try runQuery(&dispatcher, query);
+    defer response.deinit();
 
-    const header = try dns.parseHeader(response.body.slice());
+    const header = try dns.parseHeader(response.slice());
     try std.testing.expectEqual(@as(u4, 5), header.rcode);
     try std.testing.expectEqual(@as(usize, 1), driver.submit_count);
 }
 
 test "query.pipeline: canceled request does not reach upstream" {
     const allocator = std.testing.allocator;
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 5 };
+    var driver = FakeAsyncDriver{ .mode = .ok, .rcode = 5 };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u-cancel", allocator, drivers[0..]);
     defer server.deinit();
@@ -1262,11 +1042,23 @@ test "query.pipeline: canceled request does not reach upstream" {
     const query = try buildDnsQuery(allocator, 0x1234, "cancel.unit.test", 1);
     defer allocator.free(query);
 
-    var cancel_flag = wizdns.runtime.async_query_types.CancelFlag.init(true);
-    try std.testing.expectError(
-        error.Canceled,
-        queryBlockingAllocWithIdCancelable(&dispatcher, query, allocator, "req-cancel", "udp", null, &cancel_flag),
-    );
+    try upstream_blocking.prepare(&server);
+    var op = query_mod.operation.Operation.init();
+    defer op.deinit();
+    var step = try op.startForwardOnly(.{
+        .dispatcher = &dispatcher,
+        .target = dispatcher.upstream,
+        .query_packet = query,
+        .request_id = "CANCEL01".*,
+        .listener_name = "udp",
+        .allocator = allocator,
+        .completion_ctx = &dispatcher,
+        .completion_fn = ignoreQueryCompletion,
+    });
+    defer step.deinit();
+    try std.testing.expect(step == .pending_upstream);
+    op.cancel();
+    try std.testing.expectError(error.Canceled, op.submitPendingUpstream(step.pending_upstream));
     try std.testing.expectEqual(@as(usize, 0), driver.submit_count);
 }
 
@@ -1282,7 +1074,7 @@ test "query.pipeline: invalid upstream response is rejected" {
     const query = try buildDnsQuery(allocator, 0x2345, "invalid.dispatcher.test", 1);
     defer allocator.free(query);
 
-    try std.testing.expectError(error.InvalidUpstreamResponse, queryBlockingAllocWithIdCancelable(&dispatcher, query, allocator, "req-2", "udp", null, null));
+    try std.testing.expectError(error.InvalidUpstreamResponse, runQuery(&dispatcher, query));
     try std.testing.expectEqual(@as(usize, 1), driver.submit_count);
 }
 
@@ -1304,7 +1096,7 @@ test "query.pipeline: upstream response with mismatched question is rejected" {
     var dispatcher = try makeDispatcher(allocator, &server);
     defer dispatcher.refresh_queue.deinit();
 
-    try std.testing.expectError(error.InvalidUpstreamResponse, queryBlockingAllocWithIdCancelable(&dispatcher, query, allocator, "req-2b", "udp", null, null));
+    try std.testing.expectError(error.InvalidUpstreamResponse, runQuery(&dispatcher, query));
     try std.testing.expectEqual(@as(usize, 1), driver.submit_count);
 }
 
@@ -1324,14 +1116,14 @@ test "query.pipeline: upstream response with mismatched id is rejected" {
     var dispatcher = try makeDispatcher(allocator, &server);
     defer dispatcher.refresh_queue.deinit();
 
-    try std.testing.expectError(error.InvalidUpstreamResponse, queryBlockingAllocWithIdCancelable(&dispatcher, query, allocator, "req-id-mismatch", "udp", null, null));
+    try std.testing.expectError(error.InvalidUpstreamResponse, runQuery(&dispatcher, query));
     try std.testing.expectEqual(@as(usize, 1), driver.submit_count);
 }
 
 test "query.pipeline: response reject_rcode overrides upstream response" {
     const allocator = std.testing.allocator;
 
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver = FakeAsyncDriver{ .mode = .ok };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u1", allocator, drivers[0..]);
     defer server.deinit();
@@ -1362,13 +1154,10 @@ test "query.pipeline: response reject_rcode overrides upstream response" {
     const query = try buildDnsQuery(allocator, 0x4001, "override.dispatcher.test", 1);
     defer allocator.free(query);
 
-    const response = (try queryBlockingAllocWithIdCancelable(&dispatcher, query, allocator, "req-override", "udp", null, null)) orelse return error.TestExpectedResponse;
-    defer {
-        var owned_response = response;
-        owned_response.deinit();
-    }
+    var response = try runQuery(&dispatcher, query);
+    defer response.deinit();
 
-    const hdr = try dns.parseHeader(response.body.slice());
+    const hdr = try dns.parseHeader(response.slice());
     try std.testing.expectEqual(@as(u4, 3), hdr.rcode);
     try std.testing.expectEqual(@as(usize, 1), driver.submit_count);
 }
@@ -1377,7 +1166,7 @@ test "query.pipeline: response modify packet is owned by query allocator" {
     const allocator = std.testing.allocator;
     const engine_allocator = std.heap.page_allocator;
 
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver = FakeAsyncDriver{ .mode = .ok };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u1", allocator, drivers[0..]);
     defer server.deinit();
@@ -1411,20 +1200,20 @@ test "query.pipeline: response modify packet is owned by query allocator" {
     const query = try buildDnsQuery(allocator, 0x4004, "modify.dispatcher.test", 1);
     defer allocator.free(query);
 
-    const response = (try queryBlockingAllocWithIdCancelable(&dispatcher, query, allocator, "req-modify-owner", "udp", null, null)) orelse return error.TestExpectedResponse;
-    defer {
-        var owned_response = response;
-        owned_response.deinit();
-    }
+    var response = try runQuery(&dispatcher, query);
+    defer response.deinit();
 
-    const hdr = try dns.parseHeader(response.body.slice());
+    try std.testing.expect(response == .owned_allocator);
+    try std.testing.expectEqual(allocator.ptr, response.owned_allocator.allocator.ptr);
+    try std.testing.expectEqual(allocator.vtable, response.owned_allocator.allocator.vtable);
+    const hdr = try dns.parseHeader(response.slice());
     try std.testing.expectEqual(@as(u16, 1), hdr.arcount);
 }
 
 test "query.pipeline: response modify then reject does not double free modified packet" {
     const allocator = std.testing.allocator;
 
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver = FakeAsyncDriver{ .mode = .ok };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u1", allocator, drivers[0..]);
     defer server.deinit();
@@ -1458,20 +1247,17 @@ test "query.pipeline: response modify then reject does not double free modified 
     const query = try buildDnsQuery(allocator, 0x4005, "modify-reject.dispatcher.test", 1);
     defer allocator.free(query);
 
-    const response = (try queryBlockingAllocWithIdCancelable(&dispatcher, query, allocator, "req-modify-reject", "udp", null, null)) orelse return error.TestExpectedResponse;
-    defer {
-        var owned_response = response;
-        owned_response.deinit();
-    }
+    var response = try runQuery(&dispatcher, query);
+    defer response.deinit();
 
-    const hdr = try dns.parseHeader(response.body.slice());
+    const hdr = try dns.parseHeader(response.slice());
     try std.testing.expectEqual(@as(u4, 3), hdr.rcode);
 }
 
 test "query.pipeline: response continue re-enters request phase with mark" {
     const allocator = std.testing.allocator;
 
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 0 };
+    var driver = FakeAsyncDriver{ .mode = .ok };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("u1", allocator, drivers[0..]);
     defer server.deinit();
@@ -1514,20 +1300,17 @@ test "query.pipeline: response continue re-enters request phase with mark" {
     const query = try buildDnsQuery(allocator, 0x4003, "CoNtInUe.DiSpAtChEr.TeSt", 1);
     defer allocator.free(query);
 
-    const response = (try queryBlockingAllocWithIdCancelable(&dispatcher, query, allocator, "req-continue", "udp", null, null)) orelse return error.TestExpectedResponse;
-    defer {
-        var owned_response = response;
-        owned_response.deinit();
-    }
+    var response = try runQuery(&dispatcher, query);
+    defer response.deinit();
 
-    const hdr = try dns.parseHeader(response.body.slice());
+    const hdr = try dns.parseHeader(response.slice());
     try std.testing.expectEqual(@as(u4, 3), hdr.rcode);
     try std.testing.expectEqual(@as(usize, 1), driver.submit_count);
 }
 
 test "query.operation: unchanged original request shares pending storage without another allocation" {
     const allocator = std.testing.allocator;
-    var driver = FakeAsyncDriver{ .mode = .reject, .rcode = 5 };
+    var driver = FakeAsyncDriver{ .mode = .ok, .rcode = 5 };
     var drivers = [_]async_driver_mod.AsyncDriver{driver.asDriver()};
     var server = makeServer("rollback", allocator, drivers[0..]);
     defer server.deinit();

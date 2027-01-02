@@ -38,6 +38,7 @@ test "test deadline: completes normally and rejects a stalled test" {
         \\    module.addAnonymousImport("process_scope", .{ .root_source_file = b.path("tests/support/platform/process_scope.zig"), .link_libc = true });
         \\    const tests = b.addTest(.{ .root_module = module, .test_runner = .{ .path = b.path("tests/support/core/runner.zig"), .mode = .simple } });
         \\    const run = b.addRunArtifact(tests);
+        \\    run.addPassthruArgs();
         \\    run.stdio = .inherit;
         \\    run.has_side_effects = true;
         \\    b.step("test", "Run fixture").dependOn(&run.step);
@@ -45,6 +46,10 @@ test "test deadline: completes normally and rejects a stalled test" {
     );
     try f.write("sample.zig", "// Successful test fixture.\ntest \"normal completion\" {}\n");
     _ = try f.success(&.{ paths.zig, "build", "test" });
+    const empty = try f.run(&.{ paths.zig, "build", "test", "--", "--filter=missing" });
+    try support.failed(empty);
+    try support.contains(empty.stderr, "0 tests matched");
+    _ = try f.success(&.{ paths.zig, "build", "test", "--", "--filter=missing", "--prior-match=1", "--prior-match=0" });
 
     try f.write("sample.zig",
         \\// Deliberately outlives the fixture deadline.
@@ -99,6 +104,7 @@ test "test process scope: normal reexec skip errors and deadline close live desc
             try support.failed(result);
             const diagnostic = if (std.mem.eql(u8, mode, "error")) "returning ScopedChildFailure\n" else if (std.mem.eql(u8, mode, "panic")) "scoped child panic" else if (std.mem.eql(u8, mode, "leak")) "leaked" else if (std.mem.eql(u8, mode, "log_error")) "ScopedChildLogError" else if (std.mem.eql(u8, mode, "capture_error")) "stderr capture reset failed" else "test suite exceeded 3s deadline";
             try support.contains(result.stderr, diagnostic);
+            if (std.mem.eql(u8, mode, "log_error")) try support.contains(result.stderr, "2 logged errors");
             try support.contains(result.stderr, "scoped child noise");
             try support.contains(result.stderr, "scoped direct stderr noise");
         }

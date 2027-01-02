@@ -215,7 +215,7 @@ test "resources.remote: header ending after limit is rejected" {
     ));
 }
 
-test "resources.remote: partial response header allocation is rolled back" {
+fn readResponseWithHeaders(allocator: std.mem.Allocator) !void {
     const response =
         "HTTP/1.1 200 OK\r\n" ++
         "Location: /next\r\n" ++
@@ -223,13 +223,19 @@ test "resources.remote: partial response header allocation is rolled back" {
         "Last-Modified: Tue, 15 Apr 2026 12:00:00 GMT\r\n" ++
         "Content-Length: 0\r\n\r\n";
     var reader = SliceReader{ .data = response };
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 3 });
-
-    try std.testing.expectError(error.OutOfMemory, remote_http_response.read(
-        failing.allocator(),
+    var parsed = try remote_http_response.read(
+        allocator,
         .{ .ctx = &reader, .read_fn = SliceReader.read },
         TEST_TIMEOUT_MS,
-    ));
+    );
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqualStrings("/next", parsed.location.?);
+    try std.testing.expectEqualStrings("\"v1\"", parsed.etag.?);
+    try std.testing.expectEqualStrings("Tue, 15 Apr 2026 12:00:00 GMT", parsed.last_modified.?);
+}
+
+test "resources.remote: partial response header allocation is rolled back" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, readResponseWithHeaders, .{});
 }
 
 test "resources.remote: response reader enforces total timeout while data arrives" {

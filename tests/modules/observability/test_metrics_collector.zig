@@ -28,11 +28,11 @@ fn initCollectorWithAllocationFailures(allocator: std.mem.Allocator) !void {
     try std.testing.expectEqual(@as(usize, 0), collector.upstream_action_index.get("resolver").?);
 }
 
-test "global.metrics: initialization allocation failures release resources once" {
+test "observability.metrics: initialization allocation failures release resources once" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, initCollectorWithAllocationFailures, .{});
 }
 
-test "global.metrics: process sampler records samples and reset clears history" {
+test "observability.metrics: process sampler records samples and reset clears history" {
     const collector = try metrics.MetricsCollector.init(std.testing.io, std.testing.allocator, &.{}, &.{}, &.{});
     defer collector.deinit();
     try std.testing.expectEqual(@as(usize, 1), collector.process_sampler.cpu_samples_len);
@@ -43,7 +43,7 @@ test "global.metrics: process sampler records samples and reset clears history" 
     collector.process_sampler.reset();
 }
 
-test "global.metrics: top domain tracker keeps strongest candidates" {
+test "observability.metrics: top domain tracker keeps strongest candidates" {
     const allocator = std.testing.allocator;
     const listeners = [_]config_types.Listener{};
     const rules = [_]config_types.Rule{};
@@ -67,7 +67,7 @@ test "global.metrics: top domain tracker keeps strongest candidates" {
     try std.testing.expect(snapshot.top_domains[0].queries >= snapshot.top_domains[1].queries);
 }
 
-test "global.metrics: top domains canonicalize DNS name spelling" {
+test "observability.metrics: top domains canonicalize DNS name spelling" {
     const allocator = std.testing.allocator;
     const collector = try metrics.MetricsCollector.init(std.testing.io, allocator, &.{}, &.{}, &.{});
     defer collector.deinit();
@@ -83,7 +83,7 @@ test "global.metrics: top domains canonicalize DNS name spelling" {
     try std.testing.expectEqual(@as(u64, 2), snapshot.top_domains[0].queries);
 }
 
-test "global.metrics: sampled top domains do not alias periodic query order" {
+test "observability.metrics: sampled top domains do not alias periodic query order" {
     const allocator = std.testing.allocator;
     const collector = try metrics.MetricsCollector.init(std.testing.io, allocator, &.{}, &.{}, &.{});
     defer collector.deinit();
@@ -105,7 +105,7 @@ test "global.metrics: sampled top domains do not alias periodic query order" {
     try std.testing.expectEqual(domains.len, snapshot.top_domains.len);
 }
 
-test "global.metrics: top domain estimates exceed 32-bit request counts" {
+test "observability.metrics: top domain estimates exceed 32-bit request counts" {
     const allocator = std.testing.allocator;
     const collector = try metrics.MetricsCollector.init(std.testing.io, allocator, &.{}, &.{}, &.{});
     defer collector.deinit();
@@ -121,13 +121,13 @@ test "global.metrics: top domain estimates exceed 32-bit request counts" {
     try std.testing.expectEqual(previous + 1, snapshot.top_domains[0].queries);
 }
 
-test "global.metrics: listener close reason mapping" {
+test "observability.metrics: listener close reason mapping" {
     try std.testing.expectEqual(metrics.ListenerCloseReason.timeout, metrics.ListenerCloseReason.fromStreamReason(.timeout));
     try std.testing.expectEqual(metrics.ListenerCloseReason.queue_full, metrics.ListenerCloseReason.fromStreamReason(.queue_full));
     try std.testing.expectEqual(metrics.ListenerCloseReason.completed, metrics.ListenerCloseReason.fromStreamReason(.completed));
 }
 
-test "global.metrics: listener buckets snapshot per listener" {
+test "observability.metrics: listener buckets snapshot per listener" {
     const allocator = std.testing.allocator;
     const listeners = [_]config_types.Listener{.{
         .name = "udp-main",
@@ -161,7 +161,7 @@ test "global.metrics: listener buckets snapshot per listener" {
     try std.testing.expectEqual(@as(u64, 1), snapshot.dns.response_size.count);
 }
 
-test "global.metrics: listener snapshot merges both DoH runtimes" {
+test "observability.metrics: listener snapshot merges both DoH runtimes" {
     const allocator = std.testing.allocator;
     const listeners = [_]config_types.Listener{.{
         .name = "doh-main",
@@ -210,7 +210,7 @@ test "global.metrics: listener snapshot merges both DoH runtimes" {
     try std.testing.expectEqual(@as(u64, 5), replaced.listeners[0].runtime_generation);
 }
 
-test "global.metrics: upstream group snapshot rollback stays balanced on error" {
+test "observability.metrics: upstream group snapshot rollback stays balanced on error" {
     const allocator = std.testing.allocator;
     const listeners = [_]config_types.Listener{};
     const rules = [_]config_types.Rule{};
@@ -259,7 +259,7 @@ test "metrics collector identity changes across recreation" {
     try std.testing.expect(!std.mem.eql(u8, &first_id, &second.instance_id));
 }
 
-test "global.metrics: top domains retain long escaped labels" {
+test "observability.metrics: top domains retain long escaped labels" {
     const a = std.testing.allocator;
     const collector = try metrics.MetricsCollector.init(std.testing.io, a, &.{}, &.{}, &.{});
     defer collector.deinit();

@@ -81,10 +81,16 @@ test "config.parser: parseModifyAction and parseActions preserve action semantic
     try std.testing.expectEqual(@as(?u32, 30), actions[3].modify.set.?.rdata.?.ttl);
 }
 
-test "config.parser: parseModifyAction rejects unknown set field and duplicate remove path" {
+test "config.parser: parseModifyAction rejects unknown fields and duplicate remove paths" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
+
+    var unknown_field = try parseJsonValue(allocator,
+        \\{"remove":["edns.ecs"],"sett":{}}
+    );
+    defer unknown_field.deinit();
+    try std.testing.expectError(error.UnknownConfigField, parser.parseModifyAction(unknown_field.value, allocator, "modify"));
 
     var unknown_set_field = try parseJsonValue(allocator,
         \\{

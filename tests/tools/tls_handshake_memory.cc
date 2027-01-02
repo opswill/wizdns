@@ -301,7 +301,7 @@ static size_t client_contexts(bool shared) {
   const size_t base = tls_live();
   UniquePtr<SSL_CTX> clients[64];
   for (auto &ctx : clients) {
-    ctx.reset(SSL_CTX_new(TLS_client_method()));
+    ctx.reset(SSL_CTX_new(TLS_method()));
     assert(ctx);
     if (shared && ctx != clients[0]) {
       SSL_CTX_set_cert_store(ctx.get(), X509_STORE_dup_ref(SSL_CTX_get_cert_store(clients[0].get())));

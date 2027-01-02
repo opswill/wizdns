@@ -1,4 +1,4 @@
-// Test support for slow fixtures.
+// Shared upstream drivers, servers and query fixtures.
 
 const std = @import("std");
 const wizdns = @import("wizdns");

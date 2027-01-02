@@ -1,5 +1,7 @@
 // tests/internals/root.zig - centralized test-only imports for internal source entry points.
 
+pub const build_version = @import("build_options").version;
+
 pub const outbound = struct {
     pub const dns_client = struct {
         pub const protocol = @import("src/outbound/dns_client/protocol.zig");

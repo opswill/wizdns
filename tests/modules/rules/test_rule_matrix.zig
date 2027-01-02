@@ -1,8 +1,8 @@
-// Rules rule matrix slow tests.
+// Request and response rule matrix tests.
 
 const std = @import("std");
 const ti = @import("wizdns").internals;
-const slow = @import("../support/slow_fixtures.zig");
+const fixtures = @import("../support/upstream_fixtures.zig");
 
 const config_types = @import("wizdns").config.types;
 const resources_mod = @import("wizdns").resources;
@@ -29,7 +29,7 @@ fn extractSingleAnswerIp(packet: []const u8, allocator: std.mem.Allocator) ![]u8
     return (try dns.extractIpFromRdata(rr.rtype, rr.rdata, allocator)) orelse error.TestUnexpectedResult;
 }
 
-test "slow: request rule matrix keeps complex matches and action chains stable" {
+test "rules: request rule matrix keeps complex matches and action chains stable" {
     const allocator = std.testing.allocator;
 
     var domain_resource_mgr = try resources_mod.ResourceManager.init(std.testing.io, allocator, null);
@@ -72,7 +72,7 @@ test "slow: request rule matrix keeps complex matches and action chains stable" 
     for (0..16) |_| {
         var edns_opt = try buildDnssecOkEdns(allocator);
         defer edns_opt.deinitOwned(allocator);
-        const complex_query = try slow.buildDnsQuery(allocator, 0x8001, "complex.slow.test", 1);
+        const complex_query = try fixtures.buildDnsQuery(allocator, 0x8001, "complex.slow.test", 1);
         defer allocator.free(complex_query);
 
         var marks: rules_mod.request_match.MarkList = .empty;
@@ -98,7 +98,7 @@ test "slow: request rule matrix keeps complex matches and action chains stable" 
             else => return error.UnexpectedActionResult,
         }
 
-        const blocked_query = try slow.buildDnsQuery(allocator, 0x8002, "blocked.slow.test", 1);
+        const blocked_query = try fixtures.buildDnsQuery(allocator, 0x8002, "blocked.slow.test", 1);
         defer allocator.free(blocked_query);
         var blocked_result = try engine.evaluateRequest(&.{
             .request_id = "rq-blocked",
@@ -115,7 +115,7 @@ test "slow: request rule matrix keeps complex matches and action chains stable" 
             else => return error.UnexpectedActionResult,
         }
 
-        const v6_query = try slow.buildDnsQuery(allocator, 0x8003, "mark.slow.test", 28);
+        const v6_query = try fixtures.buildDnsQuery(allocator, 0x8003, "mark.slow.test", 28);
         defer allocator.free(v6_query);
         var v6_marks: rules_mod.request_match.MarkList = .empty;
         defer v6_marks.deinit(allocator);
@@ -139,7 +139,7 @@ test "slow: request rule matrix keeps complex matches and action chains stable" 
             else => return error.UnexpectedActionResult,
         }
 
-        const reply_query = try slow.buildDnsQuery(allocator, 0x8004, "reply.slow.test", 1);
+        const reply_query = try fixtures.buildDnsQuery(allocator, 0x8004, "reply.slow.test", 1);
         defer allocator.free(reply_query);
         var reply_result = try engine.evaluateRequest(&.{
             .request_id = "rq-reply",
@@ -158,7 +158,7 @@ test "slow: request rule matrix keeps complex matches and action chains stable" 
             else => return error.UnexpectedActionResult,
         }
 
-        const drop_query = try slow.buildDnsQuery(allocator, 0x8005, "drop.slow.test", 1);
+        const drop_query = try fixtures.buildDnsQuery(allocator, 0x8005, "drop.slow.test", 1);
         defer allocator.free(drop_query);
         var drop_result = try engine.evaluateRequest(&.{
             .request_id = "rq-drop",
@@ -176,7 +176,7 @@ test "slow: request rule matrix keeps complex matches and action chains stable" 
     }
 }
 
-test "slow: response rule matrix preserves modify accept continue and drop semantics" {
+test "rules: response rule matrix preserves modify accept continue and drop semantics" {
     const allocator = std.testing.allocator;
 
     const modify_actions = &[_]config_types.Action{
@@ -210,7 +210,7 @@ test "slow: response rule matrix preserves modify accept continue and drop seman
     var engine = try RuleEngine.init(rules[0..], null, allocator);
     defer engine.deinit();
 
-    const query = try slow.buildDnsQuery(allocator, 0x8100, "resp.slow.test", 1);
+    const query = try fixtures.buildDnsQuery(allocator, 0x8100, "resp.slow.test", 1);
     defer allocator.free(query);
     const response = try dns.buildHostsResponse(query, &[_][]const u8{"1.2.3.4"}, 1, allocator);
     defer allocator.free(response);

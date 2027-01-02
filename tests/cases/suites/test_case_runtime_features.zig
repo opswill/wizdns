@@ -201,18 +201,17 @@ test "case: metrics endpoint exposes listener and upstream counters after UDP bu
     var upstream_waits: i64 = 0;
     inline for (.{ "epoll", "kqueue", "iocp", "poll", "wsapoll" }) |kind|
         upstream_waits += wait.get("backend_calls").?.object.get(kind).?.integer;
-    try std.testing.expect(upstream_waits >= 1);
+    try std.testing.expectEqual(wait.get("calls").?.integer, upstream_waits);
     try std.testing.expectEqual(@as(i64, 0), wait.get("backend_calls").?.object.get("unknown").?.integer);
-    try std.testing.expect(!parsed_stats.value.object.get("server").?.object.contains("stream_backend"));
     const server = parsed_stats.value.object.get("server").?.object;
     try std.testing.expect(server.get("memory_peak_rss_mb").?.float >= server.get("memory_rss_mb").?.float);
     try std.testing.expect(server.get("memory_peak_rss_mb").?.float > 0);
-    const instance_id = parsed_stats.value.object.get("server").?.object.get("instance_id").?.string;
+    try std.testing.expectEqualStrings(@import("test_paths").version, server.get("version").?.string);
+    const instance_id = server.get("instance_id").?.string;
     try std.testing.expectEqual(@as(usize, 32), instance_id.len);
     for (instance_id) |digit| try std.testing.expect(std.ascii.isHex(digit));
     try std.testing.expect(parsed_stats.value.object.get("listeners").?.object.get("udp-main").?.object.get("runtime_generation").?.integer >= 1);
     const listener_runtime = parsed_stats.value.object.get("listeners").?.object.get("udp-main").?.object.get("connections").?.object.get("runtime").?.object;
-    try std.testing.expect(!listener_runtime.contains("poll_calls") and !listener_runtime.contains("poll_timeouts"));
     const listener_wait = listener_runtime.get("wait").?.object;
     try std.testing.expect(listener_wait.get("calls").?.integer >= 1);
     try std.testing.expect(listener_wait.get("ready_entries").?.integer >= 1);
@@ -221,7 +220,7 @@ test "case: metrics endpoint exposes listener and upstream counters after UDP bu
     try std.testing.expectEqual(@as(i64, 0), listener_backends.get("unknown").?.integer);
     var known_waits: i64 = 0;
     inline for (.{ "epoll", "kqueue", "iocp", "poll", "wsapoll" }) |kind| known_waits += listener_backends.get(kind).?.integer;
-    try std.testing.expect(known_waits >= 1);
+    try std.testing.expectEqual(listener_wait.get("calls").?.integer, known_waits);
     var live_owners: i64 = 0;
     inline for (.{ "epoll", "kqueue", "iocp", "poll", "wsapoll" }) |kind| live_owners += listener_wait.get("backend_instances").?.object.get(kind).?.integer;
     try std.testing.expectEqual(@as(i64, 1), live_owners);

@@ -3,25 +3,12 @@
 const std = @import("std");
 const wizdns = @import("wizdns");
 
-const buildDnsQuery = @import("../../support/dns/dns_helpers.zig").buildDnsQuery;
+const dns_helpers = @import("../../support/dns/dns_helpers.zig");
+const buildDnsQuery = dns_helpers.buildDnsQuery;
+const buildAResponse = dns_helpers.buildAResponse;
 const cacheOptions = @import("../../support/cache_options.zig").make;
 
-fn buildAResponse(allocator: std.mem.Allocator, query: []const u8, ttl: u32) ![]u8 {
-    var response = try allocator.alloc(u8, query.len + 16);
-    @memcpy(response[0..query.len], query);
-    std.mem.writeInt(u16, response[2..4], 0x8180, .big);
-    std.mem.writeInt(u16, response[6..8], 1, .big);
-    response[query.len] = 0xc0;
-    response[query.len + 1] = 0x0c;
-    std.mem.writeInt(u16, response[query.len + 2 ..][0..2], 1, .big);
-    std.mem.writeInt(u16, response[query.len + 4 ..][0..2], 1, .big);
-    std.mem.writeInt(u32, response[query.len + 6 ..][0..4], ttl, .big);
-    std.mem.writeInt(u16, response[query.len + 10 ..][0..2], 4, .big);
-    response[query.len + 12 ..][0..4].* = .{ 1, 2, 3, 4 };
-    return response;
-}
-
-test "cache.packet: hit patches id question case and TTL metadata" {
+test "cache.packet_store: hit patches id question case and TTL metadata" {
     const allocator = std.testing.allocator;
     var options = cacheOptions(16, 1024 * 1024);
     options.max_ttl = 30;
@@ -46,7 +33,7 @@ test "cache.packet: hit patches id question case and TTL metadata" {
     try std.testing.expect(try cache.lookup("packet-key", upper_query, 0, allocator) == null);
 }
 
-test "cache.packet: incomplete replies and high-bit TTLs cannot replace complete answers" {
+test "cache.packet_store: incomplete replies and high-bit TTLs cannot replace complete answers" {
     const allocator = std.testing.allocator;
     const cache = try wizdns.cache.packet_store.PacketStore.init(allocator, cacheOptions(4, 1024 * 1024));
     defer cache.deinit();
@@ -77,7 +64,7 @@ test "cache.packet: incomplete replies and high-bit TTLs cannot replace complete
     try std.testing.expect(try cache.store("max-valid", response, 1, .{ .policy_epoch = wizdns.cache.policy_epoch.current() }));
 }
 
-test "cache.packet: requires one capacity and accepts an entry-only limit" {
+test "cache.packet_store: requires one capacity and accepts an entry-only limit" {
     const allocator = std.testing.allocator;
     var options = cacheOptions(1, 1);
     options.max_entries = null;
@@ -99,7 +86,7 @@ test "cache.packet: requires one capacity and accepts an entry-only limit" {
     try std.testing.expectEqual(@as(u64, 0), cache.stats().evictions);
 }
 
-test "cache.key: response keys isolate matched rule" {
+test "cache.key: matched rule IDs distinguish routes" {
     var a_buf: [256]u8 = undefined;
     var b_buf: [256]u8 = undefined;
     const base = wizdns.cache.key.Input{
@@ -124,7 +111,7 @@ test "cache.key: response keys isolate matched rule" {
     for (0..a.len) |size| try std.testing.expectError(error.WriteFailed, wizdns.cache.key.encode(base, b_buf[0..size]));
 }
 
-test "cache.packet: full keys isolate response contexts and CLOCK respects capacity" {
+test "cache.packet_store: full keys isolate response contexts and CLOCK respects capacity" {
     const allocator = std.testing.allocator;
     const cache = try wizdns.cache.packet_store.PacketStore.init(allocator, cacheOptions(1, 1024 * 1024));
     defer cache.deinit();
@@ -142,7 +129,7 @@ test "cache.packet: full keys isolate response contexts and CLOCK respects capac
     try std.testing.expectEqual(@as(usize, 1), cache.stats().entries);
 }
 
-test "cache.packet: keys sharing low hash bits spread across shards and survive map growth" {
+test "cache.packet_store: keys sharing low hash bits spread across shards and survive map growth" {
     const a = std.testing.allocator;
     const cache = try wizdns.cache.packet_store.PacketStore.init(a, cacheOptions(512, 16 * 1024 * 1024));
     defer cache.deinit();
@@ -170,7 +157,7 @@ test "cache.packet: keys sharing low hash bits spread across shards and survive 
     }
 }
 
-test "cache.packet: hit copy reports allocation failure" {
+test "cache.packet_store: hit copy reports allocation failure" {
     const allocator = std.testing.allocator;
     const cache = try wizdns.cache.packet_store.PacketStore.init(allocator, cacheOptions(4, 1024 * 1024));
     defer cache.deinit();
@@ -186,7 +173,7 @@ test "cache.packet: hit copy reports allocation failure" {
     try std.testing.expectEqual(@as(usize, 1), cache.stats().entries);
 }
 
-test "cache.packet: replacement and full-cache eviction reuse existing map capacity" {
+test "cache.packet_store: replacement and full-cache eviction reuse existing map capacity" {
     const allocator = std.testing.allocator;
     inline for (.{ false, true }) |byte_limit_only| {
         var failing = std.testing.FailingAllocator.init(allocator, .{});
@@ -250,7 +237,7 @@ test "cache.packet: replacement and full-cache eviction reuse existing map capac
     }
 }
 
-test "cache.packet: byte budget rejects oversized owned entry before insertion" {
+test "cache.packet_store: byte budget rejects oversized owned entry before insertion" {
     const allocator = std.testing.allocator;
     var options = cacheOptions(16, 512);
     options.max_entry_size = 64;
@@ -270,7 +257,7 @@ test "cache.packet: byte budget rejects oversized owned entry before insertion" 
     try std.testing.expectEqual(@as(usize, 0), cache.stats().entries);
 }
 
-test "cache.packet: shard count adapts to configured maximum packet size" {
+test "cache.packet_store: shard count adapts to configured maximum packet size" {
     var options = cacheOptions(1024, 1024 * 1024);
     const cache = try wizdns.cache.packet_store.PacketStore.init(std.testing.allocator, options);
     defer cache.deinit();

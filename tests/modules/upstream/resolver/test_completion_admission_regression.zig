@@ -1,7 +1,7 @@
 // Terminal delivery releases operation storage and business admission before a callback can submit again.
 const std = @import("std");
 const wizdns = @import("wizdns");
-const Fake = @import("../../support/slow_fixtures.zig").FakeAsyncDriver;
+const Fake = @import("../../support/upstream_fixtures.zig").FakeAsyncDriver;
 const buildQuery = @import("../../../support/dns/dns_helpers.zig").buildDnsQuery;
 const Completion = wizdns.upstream.async_operation.UpstreamCompletion;
 

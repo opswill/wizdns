@@ -133,20 +133,14 @@ pub fn register(
         .filters = filters,
         .test_runner = compilation.configureTestRunner(b, build_module, "test-build-system", timeout, false),
     });
-    const build_run = addSuiteRun(b, build_compile, "run host build-system tests", true, foreign_reason);
-    build_test_step.dependOn(&build_run.step);
 
     // 2. Dependency-free event tests (selected target, Debug)
     const events_compile = compiler.createEventTestExecutable(generated_runners.events, timeout, filters);
-    const events_run = addSuiteRun(b, events_compile, "run event tests", can_run_selected, foreign_reason);
     const events_step = b.step("test-events", "Compile and run selected-target event/owner tests (debug; no protocol libraries)");
-    events_step.dependOn(&events_run.step);
 
     // 3. Module tests and source checks (selected target, selected optimize)
     const modules_compile = compiler.createTestExecutable("test-modules", generated_runners.modules, compiler.selected_optimize, timeout, filters);
-    const modules_run = addSuiteRun(b, modules_compile, "run module tests", can_run_selected, foreign_reason);
     const test_step = b.step("test", "Run selected-target module tests and source checks (requires dependencies; no public network)");
-    test_step.dependOn(&modules_run.step);
 
     // 4. Local process integration & public-network canaries (Debug harness + selected binary)
     const cases_step = b.step("test-integration", "Build selected binary and run local process integration tests (debug harness; no public network)");
@@ -155,20 +149,45 @@ pub fn register(
     process_paths.addOptionPathUntracked("binary", selected_bin_path);
     process_paths.addOption([]const u8, "version", compiler.config.version);
 
-    for ([_]struct {
+    const cases_compile = compiler.createTestExecutable("test-integration", generated_runners.cases, .debug, timeout, filters);
+    const network_compile = compiler.createTestExecutable("test-network", generated_runners.network, .debug, timeout, filters);
+    const suites = [_]struct {
         step: *std.Build.Step,
+        compile: *std.Build.Step.Compile,
         name: []const u8,
-        runner: std.Build.LazyPath,
-        run_name: []const u8,
     }{
-        .{ .step = cases_step, .name = "test-integration", .runner = generated_runners.cases, .run_name = "run integration tests" },
-        .{ .step = network_step, .name = "test-network", .runner = generated_runners.network, .run_name = "run network tests" },
-    }) |suite| {
-        const compile = compiler.createTestExecutable(suite.name, suite.runner, .debug, timeout, filters);
-        compile.root_module.addOptions("test_paths", process_paths);
-        const run = addSuiteRun(b, compile, suite.run_name, can_run_selected, foreign_reason);
-        run.step.dependOn(selected_install_step);
+        .{ .step = build_test_step, .compile = build_compile, .name = "run host build-system tests" },
+        .{ .step = events_step, .compile = events_compile, .name = "run event tests" },
+        .{ .step = test_step, .compile = modules_compile, .name = "run module tests" },
+        .{ .step = cases_step, .compile = cases_compile, .name = "run integration tests" },
+        .{ .step = network_step, .compile = network_compile, .name = "run network tests" },
+    };
+    const all_step = b.step("test-all", "Run all five test suites (requires internet for test-network)");
+    // Concurrent filtered builds can share the same local cache.
+    var filter_id: u64 = 0;
+    for (filters) |filter| filter_id = std.hash.Wyhash.hash(filter_id, filter);
+    var reports: [suites.len - 1]std.Build.LazyPath = undefined;
+    for (suites, 0..) |suite, i| {
+        const needs_binary = suite.step == cases_step or suite.step == network_step;
+        const can_run = suite.step == build_test_step or can_run_selected;
+        if (needs_binary) suite.compile.root_module.addOptions("test_paths", process_paths);
+        const run = addSuiteRun(b, suite.compile, suite.name, can_run, foreign_reason);
+        if (needs_binary) run.step.dependOn(selected_install_step);
         suite.step.dependOn(&run.step);
+        if (filters.len == 0) {
+            all_step.dependOn(suite.step);
+            continue;
+        }
+
+        // Only the final suite decides whether a filter missed the entire aggregate.
+        const aggregate = addSuiteRun(b, suite.compile, suite.compile.name, can_run, foreign_reason);
+        if (needs_binary) aggregate.step.dependOn(selected_install_step);
+        if (i < reports.len) {
+            reports[i] = aggregate.addPrefixedOutputFileArg("--match-report=", b.fmt("{s}-{x}.matched", .{ suite.compile.name, filter_id }));
+        } else {
+            for (reports) |report| aggregate.addPrefixedFileContentArg("--prior-match=", report);
+            all_step.dependOn(&aggregate.step);
+        }
     }
 
     const benchmark = compiler.createTestExecutable("bench", generated_runners.benchmark, compiler.selected_optimize, timeout, &.{"benchmark:"});
@@ -189,13 +208,14 @@ pub fn register(
     if (!can_run_selected) run.step.dependOn(&b.addFail(foreign_reason).step);
     measure.dependOn(&run.step);
 
-    // 5. Full aggregate of all suites for the selected configuration (requires internet for test-network)
-    const all_step = b.step("test-all", "Run all test suites for this configuration (build-system, events, modules, integration, network; requires internet)");
-    all_step.dependOn(build_test_step);
-    all_step.dependOn(events_step);
-    all_step.dependOn(test_step);
-    all_step.dependOn(cases_step);
-    all_step.dependOn(network_step);
+    // Only the listener ledger runs an instrumented executable.
+    const probe_paths = b.addOptions();
+    probe_paths.addOption([]const u8, "version", compiler.config.version);
+    probe_paths.addOption([]const u8, "binary_env", "WIZDNS_LISTENER_PROBE_BIN");
+    const probe = compiler.createTestExecutable("probe-listener", generated_runners.cases, .debug, timeout, filters);
+    probe.root_module.addOptions("test_paths", probe_paths);
+    const probe_run = addSuiteRun(b, probe, "measure instrumented listener", can_run_selected, foreign_reason);
+    b.step("probe-listener", "Run listener_memory_ledger.py instrumentation").dependOn(&probe_run.step);
 }
 
 fn addSuiteRun(

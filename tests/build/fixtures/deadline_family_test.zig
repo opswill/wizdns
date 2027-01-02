@@ -1,6 +1,10 @@
 // Leaves a ready child to exercise scope disposal after every runner termination mode.
 const std = @import("std");
 const options = @import("options");
+fn logError() void {
+    std.log.err("ScopedChildLogError", .{});
+}
+
 test "runner with a live child" {
     try std.testing.expect(!try std.testing.environ.contains(std.testing.allocator, "WIZDNS_TEST_RUNNER_CHILD"));
     try std.testing.expect(!try std.testing.environ.contains(std.testing.allocator, "WIZDNS_TEST_RUNNER_OWNER_FD"));
@@ -54,7 +58,11 @@ test "runner with a live child" {
     }
     if (std.mem.eql(u8, mode, "skip")) return error.SkipZigTest;
     if (std.mem.eql(u8, mode, "leak")) _ = try std.testing.allocator.alloc(u8, 1);
-    if (std.mem.eql(u8, mode, "log_error")) std.log.err("ScopedChildLogError", .{});
+    if (std.mem.eql(u8, mode, "log_error")) {
+        const worker = try std.Thread.spawn(.{}, logError, .{});
+        logError();
+        worker.join();
+    }
     if (std.mem.eql(u8, mode, "panic")) @panic("scoped child panic");
     if (std.mem.eql(u8, mode, "error")) {
         // The server runner reports failure status; error names in source excerpts are not portable.

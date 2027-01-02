@@ -19,7 +19,7 @@ def main():
     parser.add_argument("--test-filter", required=True, help="existing integration test selector; tests retain their assertions")
     args = parser.parse_args()
     output = args.output.resolve()
-    env, command = prepare(parser, output, "test-integration", "wizdns")
+    env, command = prepare(parser, output, "build", "wizdns")
     with tempfile.TemporaryDirectory(prefix="wizdns-listener-memory-", dir=ROOT / ".zig-cache") as temporary:
         temporary = Path(temporary)
         shutil.copytree(ROOT / "src", temporary / "src")
@@ -86,8 +86,8 @@ def main():
         metadata = {"kind": "metadata", "test_filter": args.test_filter, "target": "x86_64-linux-gnu", "optimize": "Debug", "zig": subprocess.check_output(["zig", "version"], text=True).strip(), "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "native_archive_sha256": native_hashes, "src_tree_sha256": tree_hashes["src"], "test_zig_tree_sha256": tree_hashes["tests"], "tool_sha256": tool_hashes, "classification": {"application": "application allocator including custom ngtcp2/nghttp3 allocations and native quota headers", "tls": "BoringSSL OPENSSL_memory allocator", "tls_buffer": "SSLBuffer malloc/free references in a temporary ssl_buffer.cc.o copy only", "quic": "default ngtcp2 allocator only", "h2_h3": "default nghttp2/nghttp3 allocators", "regex": "PCRE2 default malloc/free in a temporary pcre2_context.c.o copy; production uses no JIT or custom contexts"}, "self_checks": "Zig allocation/resize/remap/free including failures; native allocator overlap/realloc/failure/free; TLS record buffer overlap/failure/free; PCRE2 empty batch and anchored prefix misses without allocation, no additional allocation on a last hit with reused scratch, code/match scratch allocation/free and every compile allocation failure for parsed pattern, named groups, lookbehind, Unicode class, scan substring and recurse arguments; counters reset before application", "scope": "process-lifetime requested application allocator + BoringSSL OPENSSL_memory and SSLBuffer + default ngtcp2/nghttp2/nghttp3 and production PCRE2 allocators; excludes std.Io infrastructure, other direct libc allocations/kernel, stacks, allocator overhead and RSS"}
         metadata["snapshots"] = "all accounting updates serialized for coherent component bytes at joint and regex peaks; diagnostic locking changes scheduling, not a performance measurement"
         output.write_text(json.dumps(metadata) + "\n")
-        env.update(WIZDNS_TEST_BIN=str(binary), WIZDNS_MEMORY_REPORT=str(output))
-        run_logged(["zig", "build", "test-integration", "-Dtest-filter=" + args.test_filter], env, output, "run")
+        env.update(WIZDNS_LISTENER_PROBE_BIN=str(binary), WIZDNS_MEMORY_REPORT=str(output))
+        run_logged(["zig", "build", "probe-listener", "-Dtest-filter=" + args.test_filter], env, output, "run")
         for library, expected in native_hashes.items():
             original_archive = install / "lib" / ("lib" + library + ".a")
             assert hashlib.sha256(original_archive.read_bytes()).hexdigest() == expected

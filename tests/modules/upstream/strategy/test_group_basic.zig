@@ -12,7 +12,7 @@ const upstream_blocking = @import("../../../support/dns/upstream_blocking.zig");
 
 const async_driver_mod = wizdns.internals.outbound.dns_client.async_driver;
 
-test "upstreams.group: every strategy rejects nested members before allocation" {
+test "upstream.group: every strategy rejects nested members before allocation" {
     var nested: upstreams.Group = undefined;
     const members = [_]upstreams.Upstream{ .{ .group = &nested }, .{ .group = &nested } };
     inline for (std.meta.tags(upstreams.Strategy)) |strategy| {
@@ -22,7 +22,7 @@ test "upstreams.group: every strategy rejects nested members before allocation" 
     }
 }
 
-const FakeAsyncDriver = @import("../../support/slow_fixtures.zig").FakeAsyncDriver;
+const FakeAsyncDriver = @import("../../support/upstream_fixtures.zig").FakeAsyncDriver;
 
 /// The caller must keep the driver array alive.
 fn makeServer(name: []const u8, allocator: std.mem.Allocator, driver_arr: []async_driver_mod.AsyncDriver) upstreams.Server {
@@ -70,7 +70,7 @@ const AsyncCapture = struct {
     }
 };
 
-test "upstreams.strategy/group: round_robin alternates members" {
+test "upstream.group: round_robin alternates members" {
     const allocator = std.testing.allocator;
 
     var h1 = FakeAsyncDriver{ .mode = .ok, .rcode = 2 };
@@ -91,14 +91,14 @@ test "upstreams.strategy/group: round_robin alternates members" {
     const q = try buildDnsQuery(allocator, 0x1234, "rr.unit.test", 1);
     defer allocator.free(q);
 
-    const r1 = try upstream_blocking.queryBlocking(&g, "rr.unit.test", 1, q, "t1", null);
+    const r1 = try upstream_blocking.queryBlocking(&g, "rr.unit.test", 1, q, "t1");
     defer {
         var owned_response = r1;
         owned_response.deinit();
     }
     const h_r1 = try dns.parseHeader(r1.body.slice());
 
-    const r2 = try upstream_blocking.queryBlocking(&g, "rr.unit.test", 1, q, "t2", null);
+    const r2 = try upstream_blocking.queryBlocking(&g, "rr.unit.test", 1, q, "t2");
     defer {
         var owned_response = r2;
         owned_response.deinit();
@@ -114,7 +114,7 @@ test "upstreams.strategy/group: round_robin alternates members" {
     try std.testing.expectEqual(@as(u64, 1), snapshot.members[1].selected_total);
 }
 
-test "upstreams.strategy/group: failover skips failed member" {
+test "upstream.group: failover skips failed member" {
     const allocator = std.testing.allocator;
 
     var h1 = FakeAsyncDriver{ .mode = .fail, .rcode = 0 };
@@ -135,7 +135,7 @@ test "upstreams.strategy/group: failover skips failed member" {
     const q = try buildDnsQuery(allocator, 0x2345, "fo.unit.test", 1);
     defer allocator.free(q);
 
-    const resp = try upstream_blocking.queryBlocking(&g, "fo.unit.test", 1, q, "t3", null);
+    const resp = try upstream_blocking.queryBlocking(&g, "fo.unit.test", 1, q, "t3");
     defer {
         var owned_response = resp;
         owned_response.deinit();
@@ -145,7 +145,7 @@ test "upstreams.strategy/group: failover skips failed member" {
     try std.testing.expectEqual(@as(u4, 3), hdr.rcode);
 }
 
-test "upstreams.strategy/group: failover stops on canceled request" {
+test "upstream.group: failover stops on canceled request" {
     const allocator = std.testing.allocator;
 
     var h1 = FakeAsyncDriver{ .mode = .ok, .rcode = 2, .delay_ns = 200 * std.time.ns_per_ms };
@@ -191,7 +191,7 @@ test "upstreams.strategy/group: failover stops on canceled request" {
     try std.testing.expectEqual(@as(u64, 0), snapshot.members[1].selected_total);
 }
 
-test "upstreams.strategy/group: qname_hash selects same member for same domain" {
+test "upstream.group: qname_hash selects same member for same domain" {
     const allocator = std.testing.allocator;
 
     var h1 = FakeAsyncDriver{ .mode = .ok, .rcode = 1 };
@@ -213,14 +213,14 @@ test "upstreams.strategy/group: qname_hash selects same member for same domain" 
     const q = try buildDnsQuery(allocator, 0x3001, qname, 1);
     defer allocator.free(q);
 
-    const r1 = try upstream_blocking.queryBlocking(&g, qname, 1, q, "t5", null);
+    const r1 = try upstream_blocking.queryBlocking(&g, qname, 1, q, "t5");
     defer {
         var owned_response = r1;
         owned_response.deinit();
     }
     const h_r1 = try dns.parseHeader(r1.body.slice());
 
-    const r2 = try upstream_blocking.queryBlocking(&g, qname, 1, q, "t6", null);
+    const r2 = try upstream_blocking.queryBlocking(&g, qname, 1, q, "t6");
     defer {
         var owned_response = r2;
         owned_response.deinit();
@@ -230,7 +230,7 @@ test "upstreams.strategy/group: qname_hash selects same member for same domain" 
     try std.testing.expectEqual(h_r1.rcode, h_r2.rcode);
 }
 
-test "upstreams.strategy/group: qname_hash normalizes case and trailing dot" {
+test "upstream.group: qname_hash normalizes case and trailing dot" {
     const allocator = std.testing.allocator;
 
     var h1 = FakeAsyncDriver{ .mode = .ok, .rcode = 1 };
@@ -262,12 +262,12 @@ test "upstreams.strategy/group: qname_hash normalizes case and trailing dot" {
     const q2 = try buildDnsQuery(allocator, 0x3005, mixed, 1);
     defer allocator.free(q2);
 
-    const r1 = try upstream_blocking.queryBlocking(&g, lower, 1, q1, "t5a", null);
+    const r1 = try upstream_blocking.queryBlocking(&g, lower, 1, q1, "t5a");
     defer {
         var owned_response = r1;
         owned_response.deinit();
     }
-    const r2 = try upstream_blocking.queryBlocking(&g, mixed, 1, q2, "t5b", null);
+    const r2 = try upstream_blocking.queryBlocking(&g, mixed, 1, q2, "t5b");
     defer {
         var owned_response = r2;
         owned_response.deinit();
@@ -276,7 +276,7 @@ test "upstreams.strategy/group: qname_hash normalizes case and trailing dot" {
     try std.testing.expectEqual((try dns.parseHeader(r1.body.slice())).rcode, (try dns.parseHeader(r2.body.slice())).rcode);
 }
 
-test "upstreams.strategy/group: least_inflight picks lowest counter" {
+test "upstream.group: least_inflight picks lowest counter" {
     const allocator = std.testing.allocator;
 
     var h1 = FakeAsyncDriver{ .mode = .ok, .rcode = 7 };
@@ -301,7 +301,7 @@ test "upstreams.strategy/group: least_inflight picks lowest counter" {
     const q = try buildDnsQuery(allocator, 0x3002, qname, 1);
     defer allocator.free(q);
 
-    const resp = try upstream_blocking.queryBlocking(&g, qname, 1, q, "t7", null);
+    const resp = try upstream_blocking.queryBlocking(&g, qname, 1, q, "t7");
     defer {
         var owned_response = resp;
         owned_response.deinit();
@@ -311,7 +311,7 @@ test "upstreams.strategy/group: least_inflight picks lowest counter" {
     try std.testing.expectEqual(@as(u4, 9), hdr.rcode);
 }
 
-test "upstreams.strategy/group: adaptive_score picks lowest score" {
+test "upstream.group: adaptive_score picks lowest score" {
     const allocator = std.testing.allocator;
 
     var h1 = FakeAsyncDriver{ .mode = .ok, .rcode = 6 };
@@ -344,7 +344,7 @@ test "upstreams.strategy/group: adaptive_score picks lowest score" {
     const q = try buildDnsQuery(allocator, 0x3003, qname, 1);
     defer allocator.free(q);
 
-    const resp = try upstream_blocking.queryBlocking(&g, qname, 1, q, "t8", null);
+    const resp = try upstream_blocking.queryBlocking(&g, qname, 1, q, "t8");
     defer {
         var owned_response = resp;
         owned_response.deinit();
@@ -368,7 +368,7 @@ test "upstreams.strategy/group: adaptive_score picks lowest score" {
     }
 }
 
-test "upstreams.group: single member is invalid" {
+test "upstream.group: single member is invalid" {
     const allocator = std.testing.allocator;
 
     var h1 = FakeAsyncDriver{ .mode = .ok, .rcode = 12 };
@@ -381,7 +381,7 @@ test "upstreams.group: single member is invalid" {
     try std.testing.expectError(error.InvalidGroupMembers, upstreams.Group.init(std.testing.io, "g", allocator, members[0..], .race));
 }
 
-test "upstreams.strategy/group: race picks only successful member" {
+test "upstream.group: race picks only successful member" {
     const allocator = std.testing.allocator;
 
     var h1 = FakeAsyncDriver{ .mode = .ok, .rcode = 10 };
@@ -403,7 +403,7 @@ test "upstreams.strategy/group: race picks only successful member" {
     const q = try buildDnsQuery(allocator, 0x4002, qname, 1);
     defer allocator.free(q);
 
-    const resp = try upstream_blocking.queryBlocking(&g, qname, 1, q, "t10", null);
+    const resp = try upstream_blocking.queryBlocking(&g, qname, 1, q, "t10");
     defer {
         var owned_response = resp;
         owned_response.deinit();
@@ -413,7 +413,7 @@ test "upstreams.strategy/group: race picks only successful member" {
     try std.testing.expectEqual(@as(u4, 10), hdr.rcode);
 }
 
-test "upstreams.strategy/group: race returns error when all members fail" {
+test "upstream.group: race returns error when all members fail" {
     const allocator = std.testing.allocator;
 
     var h1 = FakeAsyncDriver{ .mode = .fail, .rcode = 0 };
@@ -435,10 +435,10 @@ test "upstreams.strategy/group: race returns error when all members fail" {
     const q = try buildDnsQuery(allocator, 0x4003, qname, 1);
     defer allocator.free(q);
 
-    try std.testing.expectError(error.AllUpstreamsFailed, upstream_blocking.queryBlocking(&g, qname, 1, q, "t11", null));
+    try std.testing.expectError(error.AllUpstreamsFailed, upstream_blocking.queryBlocking(&g, qname, 1, q, "t11"));
 }
 
-test "upstreams.strategy/group: race fanout uses member budgets without a derived worker limit" {
+test "upstream.group: race fanout uses member budgets without a derived worker limit" {
     const allocator = std.testing.allocator;
 
     var active = std.atomic.Value(u32).init(0);
@@ -479,7 +479,7 @@ test "upstreams.strategy/group: race fanout uses member budgets without a derive
     const q = try buildDnsQuery(allocator, 0x4004, qname, 1);
     defer allocator.free(q);
 
-    try std.testing.expectError(error.AllUpstreamsFailed, upstream_blocking.queryBlocking(&g, qname, 1, q, "t12", null));
+    try std.testing.expectError(error.AllUpstreamsFailed, upstream_blocking.queryBlocking(&g, qname, 1, q, "t12"));
 
     const observed_peak = peak.load(.acquire);
     try std.testing.expect(observed_peak != 0);
@@ -491,13 +491,13 @@ test "upstreams.strategy/group: race fanout uses member budgets without a derive
     for (snapshot.members) |member| try std.testing.expectEqual(@as(u64, 1), member.selected_total);
 }
 
-test "upstreams.group: empty members are invalid" {
+test "upstream.group: empty members are invalid" {
     const allocator = std.testing.allocator;
 
     try std.testing.expectError(error.InvalidGroupMembers, upstreams.Group.init(std.testing.io, "g", allocator, &.{}, .round_robin));
 }
 
-test "upstreams.group: deinit wakes when active queries drain" {
+test "upstream.group: deinit wakes when active queries drain" {
     const allocator = std.testing.allocator;
 
     var h1 = FakeAsyncDriver{ .mode = .ok, .rcode = 2 };
@@ -524,7 +524,7 @@ test "upstreams.group: deinit wakes when active queries drain" {
     try std.testing.expectEqual(@as(usize, 0), group.members.len);
 }
 
-test "upstreams.group: exclusive async failure does not advance round robin" {
+test "upstream.group: exclusive async failure does not advance round robin" {
     const allocator = std.testing.allocator;
 
     var driver = FakeAsyncDriver{ .mode = .ok, .rcode = 0 };
@@ -590,7 +590,7 @@ test "upstreams.group: exclusive async failure does not advance round robin" {
     try std.testing.expectEqual(@as(usize, 1), g.strategy_ctx.round_robin.current.load(.acquire));
 }
 
-test "upstreams.group: startup fails before admission when a backup cannot initialize" {
+test "upstream.group: startup fails before admission when a backup cannot initialize" {
     const allocator = std.testing.allocator;
 
     var driver = FakeAsyncDriver{ .mode = .ok, .rcode = 0 };

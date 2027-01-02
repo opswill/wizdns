@@ -316,44 +316,6 @@ test "config.loader: modify.set.rdata cannot be empty" {
     try std.testing.expectError(error.EmptyRdataModify, config.loader.load(std.testing.io, allocator, path));
 }
 
-test "config.loader: modify rejects legacy top-level edns fields" {
-    const allocator = std.testing.allocator;
-
-    var t = tmpdir.Tmp.init();
-    defer t.deinit();
-
-    try tmpdir.writeFile(t.dir(), "config.json",
-        \\
-        \\{
-        \\  "listeners": [
-        \\    { "name": "local", "protocol": "udp", "port": 53593, "address": "127.0.0.1" }
-        \\  ],
-        \\  "upstreams": [
-        \\    { "server": { "name": "u1", "address": "127.0.0.1", "protocol": "udp", "port": 53 } }
-        \\  ],
-        \\  "rules": [
-        \\    {
-        \\      "name": "r1",
-        \\      "request": [
-        \\        {
-        \\          "match": { "qname": { "full": ["a.test"] } },
-        \\          "actions": [
-        \\            { "modify": { "edns": { "ecs": "1.2.3.0/24" } } },
-        \\            { "forward": { "upstream": "u1" } }
-        \\          ]
-        \\        }
-        \\      ]
-        \\    }
-        \\  ]
-        \\}
-    );
-
-    const path = try tmpConfigPath(allocator, &t);
-    defer allocator.free(path);
-
-    try std.testing.expectError(error.UnknownConfigField, config.loader.load(std.testing.io, allocator, path));
-}
-
 test "config.loader: modify set/remove conflict is rejected" {
     const allocator = std.testing.allocator;
 

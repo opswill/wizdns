@@ -11,28 +11,10 @@ const metrics = wizdns.observability.metrics;
 const metrics_registry = wizdns.observability.metrics_registry;
 const config_types = wizdns.config.types;
 const dns = wizdns.wire.dns;
-const buildDnsQuery = @import("../../support/dns/dns_helpers.zig").buildDnsQuery;
+const dns_helpers = @import("../../support/dns/dns_helpers.zig");
+const buildDnsQuery = dns_helpers.buildDnsQuery;
+const buildAResponse = dns_helpers.buildAResponse;
 const cacheOptions = @import("../../support/cache_options.zig").make;
-
-fn buildAResponse(allocator: std.mem.Allocator, query: []const u8, ttl: u32) ![]u8 {
-    var question_end: usize = 12;
-    while (query[question_end] != 0) question_end += 1 + query[question_end];
-    question_end += 5;
-    var response = try allocator.alloc(u8, question_end + 16);
-    @memcpy(response[0..question_end], query[0..question_end]);
-    std.mem.writeInt(u16, response[2..4], 0x8180, .big);
-    std.mem.writeInt(u16, response[6..8], 1, .big);
-    std.mem.writeInt(u16, response[8..10], 0, .big);
-    std.mem.writeInt(u16, response[10..12], 0, .big);
-    response[question_end] = 0xc0;
-    response[question_end + 1] = 0x0c;
-    std.mem.writeInt(u16, response[question_end + 2 ..][0..2], 1, .big);
-    std.mem.writeInt(u16, response[question_end + 4 ..][0..2], 1, .big);
-    std.mem.writeInt(u32, response[question_end + 6 ..][0..4], ttl, .big);
-    std.mem.writeInt(u16, response[question_end + 10 ..][0..2], 4, .big);
-    response[question_end + 12 ..][0..4].* = .{ 1, 2, 3, 4 };
-    return response;
-}
 
 const CancelCounter = struct {
     count: *usize,
@@ -602,7 +584,7 @@ test "query.operation: default route rebuilds keys after asynchronous completion
     };
     defer dispatcher.refresh_queue.deinit();
 
-    const query = try buildDnsQuery(allocator, 0x1234, "both\\.caches.test", 1);
+    const query = try buildDnsQuery(allocator, 0x1234, "one\\.cache.test", 1);
     defer allocator.free(query);
     var ctx: u8 = 0;
     var first_op = operation.Operation.init();
@@ -622,6 +604,7 @@ test "query.operation: default route rebuilds keys after asynchronous completion
         .pending_upstream => |pending| pending.request.generation,
         else => return error.UnexpectedResult,
     };
+    // Overwrite the thread-local key before completion to catch borrowed scratch storage.
     _ = try @import("../../support/cache_options.zig").key("udp-main", "other", 1, query, .stream);
     const response = try buildAResponse(allocator, query, 60);
     var completed = first_op.resumeUpstream(generation, .{
@@ -631,9 +614,9 @@ test "query.operation: default route rebuilds keys after asynchronous completion
     try std.testing.expect(std.meta.activeTag(completed) == .final_response);
 
     try std.testing.expectEqual(1, store.stats().entries);
-    const changed = try buildDnsQuery(allocator, 0x5678, "Both\\.Caches.test", 1);
+    const changed = try buildDnsQuery(allocator, 0x5678, "One\\.Cache.test", 1);
     defer allocator.free(changed);
-    const ordinary = try buildDnsQuery(allocator, 0x5678, "Both.Caches.test", 1);
+    const ordinary = try buildDnsQuery(allocator, 0x5678, "One.Cache.test", 1);
     defer allocator.free(ordinary);
     {
         for ([_][]const u8{ changed, ordinary }, [_]bool{ true, false }) |request, hit| {

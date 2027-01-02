@@ -223,7 +223,7 @@ def main():
                     requested_inflight_per_client=args.inflight if network else None)
     output.write_text(json.dumps({"metadata": metadata}) + "\n", encoding="utf-8")
     env = os.environ.copy()
-    env.update(WIZDNS_TEST_BIN=str(binary), WIZDNS_BENCH_OUTPUT=str(output), WIZDNS_BENCH_SUITE=args.suite,
+    env.update(WIZDNS_BENCH_OUTPUT=str(output), WIZDNS_BENCH_SUITE=args.suite,
                WIZDNS_BENCH_SAMPLES=str(args.samples), WIZDNS_BENCH_QUERIES=str(args.queries), WIZDNS_BENCH_INFLIGHT=str(args.inflight))
     print(f"=== WizDNS bench | {args.suite} | {args.optimize} | {args.samples} sample(s) per case ===")
     if network:

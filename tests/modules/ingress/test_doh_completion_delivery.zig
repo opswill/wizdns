@@ -1,7 +1,7 @@
 // DoH delivers local results inline and resumes upstream completions on the request owner.
 const std = @import("std");
 const wizdns = @import("wizdns");
-const slow = @import("../support/slow_fixtures.zig");
+const fixtures = @import("../support/upstream_fixtures.zig");
 const execute = wizdns.internals.ingress.doh.request_execute;
 const async_types = wizdns.runtime.async_query_types;
 const UpstreamCompletion = wizdns.upstream.async_operation.UpstreamCompletion;
@@ -41,7 +41,7 @@ fn runDeliveryCase(scenario: enum { local, upstream, canceled_before, canceled_a
     const local = scenario == .local;
     const canceled = scenario == .canceled_before or scenario == .canceled_after;
     const allocator = std.testing.allocator;
-    const packet = try slow.buildDnsQuery(allocator, 0x1234, "delivery.example", 1);
+    const packet = try fixtures.buildDnsQuery(allocator, 0x1234, "delivery.example", 1);
     defer allocator.free(packet);
     // A header with no question produces a local FORMERR without an upstream submission.
     if (local) std.mem.writeInt(u16, packet[4..6], 0, .big);
@@ -49,15 +49,15 @@ fn runDeliveryCase(scenario: enum { local, upstream, canceled_before, canceled_a
     var capture = Capture{ .expected_input = packet };
     defer if (capture.result) |*result| result.deinit();
 
-    var driver = slow.FakeAsyncDriver{
+    var driver = fixtures.FakeAsyncDriver{
         .mode = .ok,
         .rcode = 3,
         .delay_ns = if (canceled) 60 * std.time.ns_per_s else 0,
     };
-    var drivers = [_]slow.async_driver_mod.AsyncDriver{driver.asDriver()};
-    var server = slow.makeServer("doh-delivery", allocator, &drivers);
+    var drivers = [_]fixtures.async_driver_mod.AsyncDriver{driver.asDriver()};
+    var server = fixtures.makeServer("doh-delivery", allocator, &drivers);
     defer server.deinit();
-    var dispatcher = try slow.makeAsyncDispatcher(allocator, &server);
+    var dispatcher = try fixtures.makeAsyncDispatcher(allocator, &server);
     defer dispatcher.refresh_queue.deinit();
     const flag = try async_types.CancelFlag.create(allocator, scenario == .canceled_before);
     defer flag.release();
@@ -66,7 +66,7 @@ fn runDeliveryCase(scenario: enum { local, upstream, canceled_before, canceled_a
         .allocator = allocator,
         .dispatcher = &dispatcher,
         .listener_name = "doh-delivery",
-        .source_addr = std.mem.zeroes(slow.dns_resolve.Address),
+        .source_addr = std.mem.zeroes(fixtures.dns_resolve.Address),
         .request_id = request_id,
         .request = .{
             .protocol = .http2,
@@ -112,7 +112,7 @@ fn runDeliveryCase(scenario: enum { local, upstream, canceled_before, canceled_a
         try std.testing.expectEqual(@as(usize, 0), delivered.response_body.slice().len);
     } else {
         try std.testing.expectEqual(async_types.ResultKind.ok, delivered.kind);
-        const header = try slow.dns.parseHeader(delivered.response_body.slice());
+        const header = try fixtures.dns.parseHeader(delivered.response_body.slice());
         try std.testing.expectEqual(@as(u16, 0x1234), header.id);
         try std.testing.expectEqual(@as(u4, if (local) 1 else 3), header.rcode);
     }

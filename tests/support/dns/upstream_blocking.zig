@@ -3,15 +3,16 @@ const std = @import("std");
 const wizdns = @import("wizdns");
 const upstream_async = wizdns.upstream.async_operation;
 const OwnedQueryResponse = wizdns.upstream.OwnedQueryResponse;
-const CancelFlag = wizdns.runtime.async_query_types.CancelFlag;
 
-const WaitState = struct {
+pub const WaitState = struct {
     io: std.Io,
     done: std.Io.Event = .unset,
+    generation: u64 = 0,
     completion: upstream_async.UpstreamCompletion = .canceled,
 
-    fn complete(ctx: *anyopaque, _: u64, completion: upstream_async.UpstreamCompletion) void {
+    pub fn complete(ctx: *anyopaque, generation: u64, completion: upstream_async.UpstreamCompletion) void {
         const self: *WaitState = @ptrCast(@alignCast(ctx));
+        self.generation = generation;
         self.completion = completion;
         self.done.set(self.io);
     }
@@ -49,9 +50,7 @@ pub fn queryBlocking(
     qtype: u16,
     query_packet: []const u8,
     request_id: []const u8,
-    cancel_flag: ?*CancelFlag,
 ) !OwnedQueryResponse {
-    if (CancelFlag.isCanceled(cancel_flag)) return error.Canceled;
     try prepare(target);
 
     var wait = WaitState{ .io = std.testing.io };
@@ -60,28 +59,21 @@ pub fn queryBlocking(
         .qtype = qtype,
         .query_packet = query_packet,
         .request_id = formatRequestId(request_id),
-        .generation = 1,
+        .generation = 0x1_0000_0001,
         .completion_ctx = &wait,
         .completion_fn = WaitState.complete,
     };
 
     const TargetType = @TypeOf(target);
-    var op = if (TargetType == *wizdns.upstream.ProtocolResolver)
+    _ = if (TargetType == *wizdns.upstream.ProtocolResolver)
         try target.submitRuntimeAsync(req)
     else
         try target.submitAsync(req);
 
-    if (cancel_flag) |flag| {
-        while (!wait.done.isSet()) {
-            if (flag.isCanceled()) {
-                op.cancel();
-                break;
-            }
-            wizdns.platform.compat.time.sleepNs(std.time.ns_per_ms);
-        }
-    }
     wait.done.waitUncancelable(wait.io);
 
+    defer wait.completion.deinit();
+    try std.testing.expectEqual(req.generation, wait.generation);
     switch (wait.completion) {
         .ok => |*ok| return .{
             .body = upstream_async.ResponseBody.moveFrom(&ok.body),

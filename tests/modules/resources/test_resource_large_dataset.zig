@@ -1,4 +1,4 @@
-// Resources resource large dataset slow tests.
+// Large resource dataset tests.
 
 const std = @import("std");
 const ti = @import("wizdns").internals;
@@ -93,7 +93,7 @@ fn lookupHostsIp(allocator: std.mem.Allocator, mgr: *resources_mod.ResourceManag
     return try allocator.dupe(u8, ips[0]);
 }
 
-test "slow: resource manager loads large local datasets across all major formats" {
+test "resources: resource manager loads large local datasets across all major formats" {
     const allocator = std.testing.allocator;
 
     var tmp = tmpdir.Tmp.init();

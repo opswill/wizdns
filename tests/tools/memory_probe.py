@@ -22,10 +22,12 @@ def prepare(parser, output, step, name):
         parser.error("memory probes require Linux x86_64 GNU ELF")
     output.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
-    env.pop("WIZDNS_TEST_BIN", None)
+    env.pop("WIZDNS_LISTENER_PROBE_BIN", None)
     env.pop("WIZDNS_MEMORY_REPORT", None)
-    log = run_logged(["zig", "build", step, "-Dtest-filter=__memory_prepare_only__", "--verbose"],
-                     env, output, "prepare")
+    args = ["zig", "build", step, "--verbose"]
+    if step == "test":
+        args.append("-Dtest-filter=native memory quota rejects overflow")
+    log = run_logged(args, env, output, "prepare")
     compiler = "test" if step == "test" else "build-exe"
     commands = [line.removeprefix("info(verbose): ") for line in log.splitlines()
                 if f"zig {compiler} " in line and f"--name {name} " in line

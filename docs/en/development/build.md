@@ -44,7 +44,7 @@ Module tests use the selected optimization mode. Event tests and local-process/p
 
 ```sh
 zig build test-integration --release=fast -Dcpu=baseline
-zig build test -Dtest-filter=packet_cache
+zig build test -Dtest-filter=test_packet_store
 zig build test-all --summary all
 ```
 

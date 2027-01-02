@@ -1500,7 +1500,7 @@ test "upstream.resolver: stop interrupts blocking async driver poll" {
     var ctx = ThreadCtx{ .resolver = &resolver, .packet = packet };
     const worker = try std.Thread.spawn(.{}, struct {
         fn run(thread_ctx: *ThreadCtx) void {
-            const response = upstream_blocking.queryBlocking(thread_ctx.resolver, "stop-aware.example", 1, thread_ctx.packet, "stopwait", null) catch |err| {
+            const response = upstream_blocking.queryBlocking(thread_ctx.resolver, "stop-aware.example", 1, thread_ctx.packet, "stopwait") catch |err| {
                 if (err == error.Interrupted or err == error.Canceled) {
                     thread_ctx.canceled = true;
                 } else {
@@ -1671,7 +1671,7 @@ test "upstream.resolver: runtime upstream shares one driver across concurrent qu
 
     const worker = struct {
         fn run(ctx: *QueryCtx) void {
-            ctx.response = upstream_blocking.queryBlocking(ctx.resolver, ctx.qname, 1, ctx.packet, ctx.request_id, null) catch |err| {
+            ctx.response = upstream_blocking.queryBlocking(ctx.resolver, ctx.qname, 1, ctx.packet, ctx.request_id) catch |err| {
                 ctx.err = err;
                 return;
             };
@@ -4302,7 +4302,7 @@ test "upstream.resolver: runtime upstream uses fixed lanes after negotiated peer
 
     const worker = struct {
         fn run(ctx: *QueryCtx) void {
-            ctx.response = upstream_blocking.queryBlocking(ctx.resolver, "mux-budget.test", 1, ctx.packet, ctx.request_id, null) catch |err| {
+            ctx.response = upstream_blocking.queryBlocking(ctx.resolver, "mux-budget.test", 1, ctx.packet, ctx.request_id) catch |err| {
                 ctx.err = err;
                 return;
             };
@@ -4353,7 +4353,7 @@ test "upstream.resolver: repeated timeouts do not shrink runtime query budget" {
 
     var attempts: usize = 0;
     while (attempts < 4) : (attempts += 1) {
-        try std.testing.expectError(error.Timeout, upstream_blocking.queryBlocking(&resolver, "mux-timeout.test", 1, packet, "mux-timeout", null));
+        try std.testing.expectError(error.Timeout, upstream_blocking.queryBlocking(&resolver, "mux-timeout.test", 1, packet, "mux-timeout"));
     }
 
     const snapshot = resolver.snapshotMetrics();
@@ -4395,7 +4395,7 @@ test "upstream.resolver: runtime lane selection prefers cached lane metrics" {
     const packet = try buildDnsQuery(allocator, 0x3344, "mux-cached.test", 1);
     defer allocator.free(packet);
 
-    var response = try upstream_blocking.queryBlocking(&resolver, "mux-cached.test", 1, packet, "mux-cache", null);
+    var response = try upstream_blocking.queryBlocking(&resolver, "mux-cached.test", 1, packet, "mux-cache");
     defer response.deinit();
 
     const total_metrics_calls = driver_a.metrics_calls.load(.seq_cst) +
@@ -4445,7 +4445,7 @@ test "upstream.resolver: transport failure classification records specific count
         const packet = try buildDnsQuery(allocator, 0x3601, "mux-error.test", 1);
         defer allocator.free(packet);
 
-        try std.testing.expectError(case.err, upstream_blocking.queryBlocking(&resolver, "mux-error.test", 1, packet, "mux-err", null));
+        try std.testing.expectError(case.err, upstream_blocking.queryBlocking(&resolver, "mux-error.test", 1, packet, "mux-err"));
 
         const snapshot = resolver.snapshotMetrics();
         try std.testing.expectEqual(case.fd_total, snapshot.fd_quota_exceeded_total);
@@ -4478,14 +4478,14 @@ test "upstream.resolver: circuit opens on repeated failure and closes after half
     defer allocator.free(packet);
 
     resolver.circuit_consecutive_failures.store(ti.upstream.resolver.resolver.CIRCUIT_FAILURE_THRESHOLD - 1, .release);
-    try std.testing.expectError(error.FakeCircuitFailure, upstream_blocking.queryBlocking(&resolver, "circuit.test", 1, packet, "circuit-open", null));
+    try std.testing.expectError(error.FakeCircuitFailure, upstream_blocking.queryBlocking(&resolver, "circuit.test", 1, packet, "circuit-open"));
 
     var snapshot = resolver.snapshotMetrics();
     try std.testing.expectEqualStrings("open", @tagName(snapshot.circuit_state));
     try std.testing.expectEqual(@as(u64, 1), snapshot.circuit_open_total);
     try std.testing.expectEqual(@as(usize, 1), driver.submit_count);
 
-    try std.testing.expectError(error.CircuitOpen, upstream_blocking.queryBlocking(&resolver, "circuit.test", 1, packet, "circuit-reject", null));
+    try std.testing.expectError(error.CircuitOpen, upstream_blocking.queryBlocking(&resolver, "circuit.test", 1, packet, "circuit-reject"));
     try std.testing.expectEqual(@as(usize, 1), driver.submit_count);
     try std.testing.expectEqual(@as(u64, 1), resolver.circuit_rejected_total.load(.acquire));
     snapshot = resolver.snapshotMetrics();
@@ -4493,7 +4493,7 @@ test "upstream.resolver: circuit opens on repeated failure and closes after half
 
     resolver.circuit_open_until_ns.store(compat_time.monotonicNs() - 1, .release);
     driver.fail = false;
-    var response = try upstream_blocking.queryBlocking(&resolver, "circuit.test", 1, packet, "circuit-half-open", null);
+    var response = try upstream_blocking.queryBlocking(&resolver, "circuit.test", 1, packet, "circuit-half-open");
     defer response.deinit();
 
     snapshot = resolver.snapshotMetrics();
@@ -4525,7 +4525,7 @@ test "upstream.resolver: invalid sync packet records immediate failure metrics" 
     };
     defer resolver.deinit();
 
-    try std.testing.expectError(error.InvalidPacket, upstream_blocking.queryBlocking(&resolver, "invalid.test", 1, &[_]u8{0}, "invalid-sync", null));
+    try std.testing.expectError(error.InvalidPacket, upstream_blocking.queryBlocking(&resolver, "invalid.test", 1, &[_]u8{0}, "invalid-sync"));
 
     const snapshot = resolver.snapshotMetrics();
     try std.testing.expectEqual(@as(u64, 1), snapshot.requests_total);
@@ -4742,171 +4742,38 @@ test "upstream.resolver: startup runtime stays ready across inactivity" {
     try std.testing.expectEqual(@as(u64, 1), resolver.snapshotMetrics().runtime_warm_total);
 }
 
-test "upstream.resolver: tcp upstream uses owner lanes" {
-    const allocator = std.testing.allocator;
-
-    var resolver = try upstreams.ProtocolResolver.init(
-        std.testing.io,
-        "tcp-pool",
-        allocator,
-        try upstream_plan.create("tcp-pool", "tcp", "127.0.0.1", 5353, null, null, null, 1000, null),
-    );
-    defer resolver.deinit();
-
-    const drivers = try warmRuntime(&resolver);
-    const target = resolver.query_limit;
-
-    try std.testing.expectEqual(resolver.configured_driver_count, drivers.len);
-    try std.testing.expectEqual(runtime_limits.DEFAULT_UPSTREAM_QUERY_CONCURRENCY, target);
-}
-
-test "upstream.resolver: dot upstream uses owner lanes" {
-    const allocator = std.testing.allocator;
-
-    var resolver = try upstreams.ProtocolResolver.init(
-        std.testing.io,
-        "dot-pool",
-        allocator,
-        try upstream_plan.create("dot-pool", "dot", "127.0.0.1", 853, .{}, null, null, 1000, null),
-    );
-    defer resolver.deinit();
-
-    const drivers = try warmRuntime(&resolver);
-    const target = resolver.query_limit;
-
-    try std.testing.expectEqual(resolver.configured_driver_count, drivers.len);
-    try std.testing.expectEqual(runtime_limits.DEFAULT_UPSTREAM_QUERY_CONCURRENCY, target);
-}
-
-test "upstream.resolver: doh1 upstream uses runtime-derived stream pool" {
-    const allocator = std.testing.allocator;
-    const doh1_tls = config.types.TLSConfig{
-        .min_version = "1.2",
-        .alpn_protocols = &[_][]const u8{"http/1.1"},
+test "upstream.resolver: default capacity starts the planned drivers and owners for each protocol" {
+    const capacity = runtime_limits.DEFAULT_UPSTREAM_QUERY_CONCURRENCY;
+    const Case = struct {
+        protocol: []const u8,
+        port: u16,
+        tls: ?config.types.TLSConfig = null,
+        expected: wizdns.wire.dns_transport.Protocol,
+        drivers: ?usize = null,
     };
+    for ([_]Case{
+        .{ .protocol = "udp", .port = 5353, .expected = .udp, .drivers = 1 },
+        .{ .protocol = "tcp", .port = 5353, .expected = .tcp },
+        .{ .protocol = "dot", .port = 853, .tls = .{}, .expected = .dot },
+        .{ .protocol = "doh", .port = 443, .tls = .{ .alpn_protocols = &.{"http/1.1"} }, .expected = .doh1, .drivers = capacity },
+        .{ .protocol = "doh", .port = 443, .tls = .{ .alpn_protocols = &.{"h2"} }, .expected = .doh2, .drivers = 1 },
+        .{ .protocol = "doh", .port = 443, .tls = .{ .min_version = "1.3", .alpn_protocols = &.{"h3"} }, .expected = .doh3, .drivers = 1 },
+        .{ .protocol = "doq", .port = 853, .expected = .doq, .drivers = 1 },
+    }) |case| {
+        const name = @tagName(case.expected);
+        errdefer std.debug.print("default upstream topology failed for {s}\n", .{name});
+        const plan = try upstream_plan.create(name, case.protocol, "127.0.0.1", case.port, case.tls, null, null, 1000, null);
+        var resolver = try upstreams.ProtocolResolver.init(std.testing.io, name, std.testing.allocator, plan);
+        defer resolver.deinit();
 
-    var resolver = try upstreams.ProtocolResolver.init(
-        std.testing.io,
-        "doh1-pool",
-        allocator,
-        try upstream_plan.create("doh1-pool", "doh", "127.0.0.1", 443, doh1_tls, null, null, 1000, null),
-    );
-    defer resolver.deinit();
-
-    const drivers = try warmRuntime(&resolver);
-    const target = resolver.query_limit;
-    const default_capacity = runtime_limits.DEFAULT_UPSTREAM_QUERY_CONCURRENCY;
-
-    try std.testing.expectEqual(.doh1, resolver.protocol_type);
-    try std.testing.expectEqual(resolver.configured_driver_count, drivers.len);
-    try std.testing.expectEqual(default_capacity, target);
-    try std.testing.expectEqual(default_capacity, drivers.len);
-}
-
-test "upstream.resolver: doh3 upstream uses runtime-derived connection pool" {
-    const allocator = std.testing.allocator;
-    const doh3_tls = config.types.TLSConfig{
-        .min_version = "1.3",
-        .alpn_protocols = &[_][]const u8{"h3"},
-    };
-
-    var resolver = try upstreams.ProtocolResolver.init(
-        std.testing.io,
-        "doh3-pool",
-        allocator,
-        try upstream_plan.create("doh3-pool", "doh", "127.0.0.1", 443, doh3_tls, null, null, 1000, null),
-    );
-    defer resolver.deinit();
-
-    const drivers = try warmRuntime(&resolver);
-    const target = resolver.query_limit;
-
-    try std.testing.expectEqual(@as(usize, 1), drivers.len);
-    try std.testing.expect(target > drivers.len);
-    try std.testing.expectEqual(@as(usize, 1), resolver.configured_driver_count);
-}
-
-test "upstream.resolver: doh2 upstream uses runtime-derived connection pool" {
-    const allocator = std.testing.allocator;
-    const doh2_tls = config.types.TLSConfig{
-        .min_version = "1.2",
-        .alpn_protocols = &[_][]const u8{"h2"},
-    };
-
-    var resolver = try upstreams.ProtocolResolver.init(
-        std.testing.io,
-        "doh2-pool",
-        allocator,
-        try upstream_plan.create("doh2-pool", "doh", "127.0.0.1", 443, doh2_tls, null, null, 1000, null),
-    );
-    defer resolver.deinit();
-
-    const drivers = try warmRuntime(&resolver);
-    const target = resolver.query_limit;
-
-    try std.testing.expectEqual(@as(usize, 1), drivers.len);
-    try std.testing.expect(target > drivers.len);
-    try std.testing.expectEqual(@as(usize, 1), resolver.configured_driver_count);
-}
-
-test "upstream.resolver: doq upstream uses runtime-derived connection pool" {
-    const allocator = std.testing.allocator;
-
-    var resolver = try upstreams.ProtocolResolver.init(
-        std.testing.io,
-        "doq-pool",
-        allocator,
-        try upstream_plan.create("doq-pool", "doq", "127.0.0.1", 853, null, null, null, 1000, null),
-    );
-    defer resolver.deinit();
-
-    const drivers = try warmRuntime(&resolver);
-    const target = resolver.query_limit;
-
-    try std.testing.expectEqual(@as(usize, 1), drivers.len);
-    try std.testing.expect(target > drivers.len);
-    try std.testing.expectEqual(@as(usize, 1), resolver.configured_driver_count);
-}
-
-test "upstream.resolver: udp upstream uses runtime datagram owner lanes" {
-    const allocator = std.testing.allocator;
-
-    var resolver = try upstreams.ProtocolResolver.init(
-        std.testing.io,
-        "udp-pool",
-        allocator,
-        try upstream_plan.create("udp-pool", "udp", "127.0.0.1", 5353, null, null, null, 1000, null),
-    );
-    defer resolver.deinit();
-
-    const drivers = try warmRuntime(&resolver);
-    const target = resolver.query_limit;
-
-    try std.testing.expectEqual(@as(usize, 1), drivers.len);
-    try std.testing.expect(target >= drivers.len);
-    try std.testing.expectEqual(runtime_limits.DEFAULT_UPSTREAM_QUERY_CONCURRENCY, target);
-}
-
-test "upstream.resolver: doh2 upstream uses runtime-derived connection pool for doh alias" {
-    const allocator = std.testing.allocator;
-    const doh2_tls = config.types.TLSConfig{
-        .alpn_protocols = &[_][]const u8{"h2"},
-    };
-
-    var resolver = try upstreams.ProtocolResolver.init(
-        std.testing.io,
-        "doh-pool",
-        allocator,
-        try upstream_plan.create("doh-pool", "doh", "127.0.0.1", 443, doh2_tls, null, null, 1000, null),
-    );
-    defer resolver.deinit();
-
-    const drivers = try warmRuntime(&resolver);
-    const target = resolver.query_limit;
-
-    try std.testing.expectEqual(@as(usize, 1), drivers.len);
-    try std.testing.expect(target > drivers.len);
-    try std.testing.expectEqual(@as(usize, 1), resolver.configured_driver_count);
+        const drivers = try warmRuntime(&resolver);
+        try std.testing.expectEqual(case.expected, resolver.protocol_type);
+        try std.testing.expectEqual(capacity, resolver.query_limit);
+        try std.testing.expectEqual(plan.drivers, resolver.configured_driver_count);
+        try std.testing.expectEqual(plan.drivers, drivers.len);
+        try std.testing.expectEqual(plan.workers, resolver.runtime_event_loop_threads.len);
+        if (case.drivers) |expected| try std.testing.expectEqual(expected, drivers.len);
+    }
 }
 
 test "outbound.dns_client.tcp: reused connection failure is fail-fast" {

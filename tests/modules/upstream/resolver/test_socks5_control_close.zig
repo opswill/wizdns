@@ -94,7 +94,7 @@ fn expectControlClosure(protocol: wizdns.wire.dns_transport.Protocol) !void {
     const query = try buildQuery(allocator, 42, "control-close.test", 1);
     defer allocator.free(query);
     const started = wizdns.platform.compat.time.monotonicNs();
-    try std.testing.expectError(error.ConnectionClosed, upstream_blocking.queryBlocking(&resolver, "control-close.test", 1, query, "SOCKSTOP", null));
+    try std.testing.expectError(error.ConnectionClosed, upstream_blocking.queryBlocking(&resolver, "control-close.test", 1, query, "SOCKSTOP"));
     const elapsed = wizdns.platform.compat.time.monotonicNs() - started;
     try std.testing.expect(elapsed < 4 * std.time.ns_per_s);
     thread.join();

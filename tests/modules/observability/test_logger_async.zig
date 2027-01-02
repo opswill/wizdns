@@ -118,13 +118,13 @@ fn testEscapesControlBytes() !void {
     try std.testing.expect(std.mem.find(u8, data, "long=xxxxxxxx") != null);
 }
 
-test "global.logger: elapsed helper tolerates clock rollback" {
+test "observability.logger: elapsed helper tolerates clock rollback" {
     try std.testing.expectEqual(@as(u64, 0), logger_mod.elapsedSinceNs(100, 101));
     try std.testing.expectEqual(@as(u64, 0), logger_mod.elapsedSinceNs(100, 100));
     try std.testing.expectEqual(@as(u64, 25), logger_mod.elapsedSinceNs(125, 100));
 }
 
-test "global.logger async: low priority pressure preserves warn and error capacity" {
+test "observability.logger async: low priority pressure preserves warn and error capacity" {
     const TestLevel = enum { debug, info, warn, err };
     const AsyncTypes = logger_async.Types(TestLevel, 32);
     const TestLogger = struct {
@@ -169,13 +169,13 @@ test "global.logger async: low priority pressure preserves warn and error capaci
     try std.testing.expectEqual(TestLevel.err, item.level);
 }
 
-test "global.logger async: rejects zero queue capacity" {
+test "observability.logger async: rejects zero queue capacity" {
     const AsyncTypes = logger_async.Types(enum { info }, 32);
     var state: AsyncTypes.State = .{};
     try std.testing.expectError(error.InvalidQueueCapacity, state.init(std.testing.allocator, 0));
 }
 
-test "global.logger async: queue owns dynamic scope" {
+test "observability.logger async: queue owns dynamic scope" {
     const TestLevel = enum { debug, info, warn, err };
     const AsyncTypes = logger_async.Types(TestLevel, 32);
     const TestLogger = struct {
@@ -202,7 +202,12 @@ test "global.logger async: queue owns dynamic scope" {
     try std.testing.expectEqualStrings("dynamic", item.scope());
 }
 
-test "global.logger async: reports writer buffer allocation failure from init" {
+fn initFileLogger(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+    const logger = try logger_mod.Logger.init(io, allocator, .info, path, null);
+    logger.deinit();
+}
+
+test "observability.logger async: file logger rolls back every initialization allocation failure" {
     var t = tmpdir.Tmp.init();
     defer t.deinit();
 
@@ -211,8 +216,7 @@ test "global.logger async: reports writer buffer allocation failure from init" {
     const log_path = try t.pathAlloc(std.testing.allocator, "init-oom.log");
     defer std.testing.allocator.free(log_path);
 
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
-    try std.testing.expectError(error.OutOfMemory, logger_mod.Logger.init(threaded.io(), failing.allocator(), .info, log_path, null));
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initFileLogger, .{ threaded.io(), log_path });
 }
 
 fn testSnapshotTracksQueue() !void {

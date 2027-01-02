@@ -51,7 +51,7 @@ pub fn build(b: *std.Build) void {
 
     // Verify host-execution gating matches canExecuteOnHost (e.g. Linux musl runs on Linux gnu; foreign OS/arch fails).
     const can_run = targets.canExecuteOnHost(selected, host);
-    for ([_][]const u8{ "test", "test-events", "test-integration", "test-network" }) |name| {
+    for ([_][]const u8{ "test", "test-events", "test-integration", "test-network", "probe-listener" }) |name| {
         const has_fail = hasStepFail(&b.top_level_steps.get(name).?.step);
         std.debug.assert(has_fail == !can_run);
     }
@@ -107,6 +107,10 @@ pub fn build(b: *std.Build) void {
         std.debug.assert(std.mem.indexOfScalar(*std.Build.Step, run.step.dependencies.items, &b.top_level_steps.get("build").?.step) != null);
     }
 
+    const probe = testCompile(&b.top_level_steps.get("probe-listener").?.step);
+    const probe_paths = probe.root_module.import_table.get("test_paths").?;
+    std.debug.assert(probe_paths.root_source_file.?.generated.index != process_paths.?.root_source_file.?.generated.index);
+
     const measure = findRun(&b.top_level_steps.get("bench").?.step).?;
     std.debug.assert(measure.has_side_effects and measure.stdio == .inherit);
     std.debug.assert(measure.argv.items[measure.argv.items.len - 1] == .passthru);
@@ -146,10 +150,20 @@ pub fn build(b: *std.Build) void {
         checkSdkModule(b, event_compile.root_module, sysroot);
     }
 
-    // test-all aggregates all 5 test suites.
-    std.debug.assert(all.dependencies.items.len == 5);
-    for ([_][]const u8{ "test-build-system", "test-events", "test", "test-integration", "test-network" }) |name| {
-        std.debug.assert(std.mem.indexOfScalar(*std.Build.Step, all.dependencies.items, &b.top_level_steps.get(name).?.step) != null);
+    if (build_tests.filters.len == 0) {
+        std.debug.assert(all.dependencies.items.len == 5);
+        for ([_][]const u8{ "test-build-system", "test-events", "test", "test-integration", "test-network" }) |name| {
+            std.debug.assert(std.mem.indexOfScalar(*std.Build.Step, all.dependencies.items, &b.top_level_steps.get(name).?.step) != null);
+        }
+    } else {
+        const final = findRun(all).?;
+        std.debug.assert(testCompile(&final.step) == testCompile(&b.top_level_steps.get("test-network").?.step));
+        for ([_][]const u8{ "test-build-system", "test-events", "test", "test-integration" }) |name| {
+            const expected = testCompile(&b.top_level_steps.get(name).?.step);
+            for (final.step.dependencies.items) |dep| {
+                if (dep.cast(std.Build.Step.Run) != null and testCompile(dep) == expected) break;
+            } else @panic("missing suite match report");
+        }
     }
 
     const expected_gate = b.option([]const u8, "expected-gate", "Expected dependency gate") orelse "none";

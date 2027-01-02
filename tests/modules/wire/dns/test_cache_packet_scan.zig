@@ -4,22 +4,9 @@ const std = @import("std");
 const wizdns = @import("wizdns");
 
 const cache_packet = wizdns.wire.dns.cache_packet;
-const buildDnsQuery = @import("../../../support/dns/dns_helpers.zig").buildDnsQuery;
-
-fn buildAResponse(allocator: std.mem.Allocator, query: []const u8, ttl: u32) ![]u8 {
-    var response = try allocator.alloc(u8, query.len + 16);
-    @memcpy(response[0..query.len], query);
-    std.mem.writeInt(u16, response[2..4], 0x8180, .big);
-    std.mem.writeInt(u16, response[6..8], 1, .big);
-    response[query.len] = 0xc0;
-    response[query.len + 1] = 0x0c;
-    std.mem.writeInt(u16, response[query.len + 2 ..][0..2], 1, .big);
-    std.mem.writeInt(u16, response[query.len + 4 ..][0..2], 1, .big);
-    std.mem.writeInt(u32, response[query.len + 6 ..][0..4], ttl, .big);
-    std.mem.writeInt(u16, response[query.len + 10 ..][0..2], 4, .big);
-    response[query.len + 12 ..][0..4].* = .{ 1, 1, 1, 1 };
-    return response;
-}
+const dns_helpers = @import("../../../support/dns/dns_helpers.zig");
+const buildDnsQuery = dns_helpers.buildDnsQuery;
+const buildAResponse = dns_helpers.buildAResponse;
 
 fn buildSoaResponse(allocator: std.mem.Allocator, query: []const u8, rcode: u4, minimum: u32) ![]u8 {
     const response = try allocator.alloc(u8, query.len + 36);

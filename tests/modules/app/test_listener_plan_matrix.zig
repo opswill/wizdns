@@ -4,6 +4,22 @@ const wizdns = @import("wizdns");
 const plans = wizdns.internals.app.listener_plan;
 const Listener = wizdns.config.types.Listener;
 
+test "app listener plan: allocation failure and invalid listeners roll back before startup" {
+    const allocator = std.testing.allocator;
+    const valid = Listener{ .name = "first", .protocol = "udp", .address = "127.0.0.1", .port = 0 };
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, plans.create(failing.allocator(), &.{valid}));
+    try std.testing.expect(failing.has_induced_failure);
+
+    var invalid = Listener{ .name = "second", .protocol = "smtp", .address = "127.0.0.1", .port = 0 };
+    try std.testing.expectError(error.UnsupportedListenerProtocol, plans.create(allocator, &.{ valid, invalid }));
+    invalid.protocol = "dot";
+    try std.testing.expectError(error.TLSConfigRequired, plans.create(allocator, &.{ valid, invalid }));
+    invalid.protocol = "doh";
+    invalid.tls = .{ .alpn_protocols = &.{"unsupported"} };
+    try std.testing.expectError(error.UnsupportedListenerProtocol, plans.create(allocator, &.{ valid, invalid }));
+}
+
 test "app listener plan: W and Q remain independent across enabled HTTP versions" {
     const Case = struct { alpn: ?[]const []const u8, h1: bool, h2: bool, h3: bool };
     const cases = [_]Case{

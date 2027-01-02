@@ -19,7 +19,7 @@ WizDNS 的测试代码属于源码外部工程层：测试可以导入 `src` 的
 
 ```sh
 # 按名称子串过滤用例（可重复指定，适用于所有套件）
-zig build test -Dtest-filter=packet_cache
+zig build test -Dtest-filter=test_packet_store
 
 # 调整单个套件超时时间（默认 600 秒，单位秒）
 zig build test-integration -Dtest-timeout=900
@@ -37,7 +37,8 @@ zig build test-all --summary all
 - 所有套件经统一 `tests/support/core/runner.zig` 执行：每次调用均实际运行（编译复用缓存），逐用例隔离捕获 `stderr`。
 - 通过或跳过的用例仅打印单行摘要；失败、panic 或超时时自动输出完整错误栈、内存泄漏详情、捕获的 `stderr`、保留的临时目录路径及日志尾部，并在末尾集中汇总失败列表。
 - 临时目录在用例通过或跳过后自动清理；失败时自动保留，也可通过 `WIZDNS_KEEP_TEST_TMP=1` 在成功时保留现场。
-- 环境变量 `WIZDNS_TEST_BIN` 可显式覆盖集成测试使用的 `wizdns` 二进制路径。
+- 集成测试、公网测试和基准测试固定运行本次构建的 WizDNS。只有监听器内存计量脚本通过独立的 `probe-listener` 入口运行插桩程序。
+- 重复指定 `-Dtest-filter` 时匹配任一子串即可。单套件零匹配会失败，`test-all` 仅在五个套件都未匹配时因过滤失败。
 
 ## 2. 目录结构
 
@@ -64,6 +65,7 @@ tests/
 
 ### 源码洁净度与导入规则
 
+- 用例名称和断言应对应当前生产行为。移除功能时同步清理相关用例、夹具和旧名称黑名单。拒绝输入、资源释放和数据保护等检查须有当前配置或运行时行为作为依据。
 - 测试优先通过 `@import("wizdns")` 导入生产导出；确需访问内部模块时仅经 `@import("wizdns").internals`（在 `tests/internals/root.zig` 显式登记），禁止相对导入 `src/...`。
 - `src/` 下禁止出现 `test` 块、`std.testing`、`src/**/testing.zig`、`pub const testing` 以及 `ForTest` / `forTest` / `onlyForTest` / `test_mode` 等测试专用符号（由 `tests/checks/test_source_boundaries.zig` 强制校验）。
 - 平台能力优先复用 `src/platform/compat` 与 `tests/support/platform/`；普通用例与普通 support 禁止直接调用 `std.posix` / `std.os` / `std.c`。

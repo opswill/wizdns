@@ -166,15 +166,7 @@ test "observability: multi-instance Prometheus scrape keeps every metric family 
     };
 
     var snapshot = metrics.MetricsSnapshot{
-        .server = .{
-            .version = "0.1.0",
-            .os = "linux",
-            .arch = "x86_64",
-            .zig_version_major = 0,
-            .zig_version_minor = 17,
-            .zig_version_patch = 1,
-            .uptime_seconds = 60,
-        },
+        .server = @import("server_snapshot.zig").make(60),
         .process = .{ .available = true },
         .dns = .{
             .requests_total = 12,
@@ -241,15 +233,7 @@ test "observability: /stats JSON escapes invalid UTF-8 QNAMEs and includes refre
     forward_by_upstream[0] = .{ .name = "up-a", .total = 9 };
 
     var snapshot = metrics.MetricsSnapshot{
-        .server = .{
-            .version = "0.1.0",
-            .os = "linux",
-            .arch = "x86_64",
-            .zig_version_major = 0,
-            .zig_version_minor = 17,
-            .zig_version_patch = 1,
-            .uptime_seconds = 10,
-        },
+        .server = @import("server_snapshot.zig").make(10),
         .process = .{},
         .dns = .{
             .requests_total = 7,

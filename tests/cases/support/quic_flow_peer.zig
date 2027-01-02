@@ -253,13 +253,16 @@ pub const Peer = struct {
         const continuation = self.io_turn.needsTurn(self.pending_packet.len != 0);
         _ = self.io_turn.begin();
         const now = q.timestamp();
-        if (q.c.ngtcp2_conn_get_expiry2(self.conn.?) <= now) {
+        // Handling expiry or flushing can consume the pacing timer before the
+        // caller gets to retry a stream write. Keep that wakeup for this turn.
+        const expiry = q.c.ngtcp2_conn_get_expiry2(self.conn.?);
+        if (expiry <= now) {
             if (q.c.ngtcp2_conn_handle_expiry(self.conn.?, now) != 0) return error.QuicExpiryFailed;
         }
         try self.flush();
         const blocked = self.pending_packet.len != 0;
         var fds = [_]compat.poll.pollfd{.{ .fd = self.socket, .events = compat.poll.POLL.IN | (if (blocked) compat.poll.POLL.OUT else @as(compat.poll.Events, 0)), .revents = 0 }};
-        const wake_at = @min(deadline, q.c.ngtcp2_conn_get_expiry2(self.conn.?));
+        const wake_at = @min(deadline, expiry, q.c.ngtcp2_conn_get_expiry2(self.conn.?));
         const immediate = continuation or self.io_turn.needsTurn(blocked);
         const timeout = if (immediate) 0 else compat.time.pollTimeoutMs(wake_at -| compat.time.monotonicNs());
         _ = try compat.poll.poll(&fds, timeout);

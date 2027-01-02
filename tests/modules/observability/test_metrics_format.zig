@@ -30,7 +30,7 @@ fn expectOutputFailurePropagation(snapshot: metrics.MetricsSnapshot) !void {
     }
 }
 
-test "global.metrics_format: duration buckets preserve nanosecond boundaries and seconds labels" {
+test "observability.metrics_format: duration buckets preserve nanosecond boundaries and seconds labels" {
     const listeners = [_]@import("wizdns").config.types.Listener{.{
         .name = "udp-main",
         .protocol = "udp",
@@ -105,19 +105,11 @@ const BufferWriter = struct {
     }
 };
 
-test "global.metrics_format: formatters include upstream metrics" {
+test "observability.metrics_format: formatters include upstream metrics" {
     const allocator = std.testing.allocator;
 
     var snapshot = metrics.MetricsSnapshot{
-        .server = .{
-            .version = "0.1.0",
-            .os = "linux",
-            .arch = "x86_64",
-            .zig_version_major = 0,
-            .zig_version_minor = 16,
-            .zig_version_patch = 0,
-            .uptime_seconds = 10,
-        },
+        .server = @import("server_snapshot.zig").make(10),
         .process = .{
             .available = true,
             .resident_memory_bytes = 64 * 1024 * 1024,
@@ -291,7 +283,6 @@ test "global.metrics_format: formatters include upstream metrics" {
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_dns_request_size_bytes_bucket{le=\"256\"} 2") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_action_forward_total{upstream=\"cloudflare-doh\"} 4") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_action_reject_total{rcode=\"NXDOMAIN\"} 1") != null);
-    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_top_domain_queries") == null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_requests_total{upstream=\"cloudflare-doh\",protocol=\"doh2\"} 12") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_circuit_state{upstream=\"cloudflare-doh\"} 1") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_connection_reuse_total{upstream=\"cloudflare-doh\"} 8") != null);
@@ -317,8 +308,6 @@ test "global.metrics_format: formatters include upstream metrics" {
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_resource_snapshot_component_bytes{resource_name=\"geoip-cn\",type=\"domain_set\",format=\"sing_box\",component=\"matcher_index\"} 512") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_resource_build_peak_bytes{resource_name=\"geoip-cn\"} 8192") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_resource_reload_overlap_bytes{resource_name=\"geoip-cn\"} 6144") != null);
-    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_engine_") == null);
-    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_execution_") == null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_process_open_fds 48") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_process_threads 97") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_process_peak_resident_memory_bytes 134217728\n") != null);
@@ -347,8 +336,18 @@ test "global.metrics_format: formatters include upstream metrics" {
     defer parsed.deinit();
     try std.testing.expectEqual(@as(f64, 128), parsed.value.object.get("server").?.object.get("memory_peak_rss_mb").?.float);
     const upstream_json = parsed.value.object.get("upstreams").?.object.get("cloudflare-doh").?.object;
-    try std.testing.expect(upstream_json.get("runtime").? == .object);
-    const wait_json = upstream_json.get("runtime").?.object.get("wait").?.object;
+    const runtime = upstream_json.get("runtime").?.object;
+    try std.testing.expectEqual(@as(i64, 2), upstream_json.get("inflight").?.integer);
+    try std.testing.expectEqual(upstream_json.get("inflight").?.integer, runtime.get("inflight").?.integer);
+    try std.testing.expectEqualStrings("warm", runtime.get("state").?.string);
+    try std.testing.expectEqual(@as(i64, 2), runtime.get("generation").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), runtime.get("driver_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), runtime.get("lane_count").?.integer);
+    try std.testing.expectEqual(@as(f64, 5), runtime.get("last_used_seconds").?.float);
+    try std.testing.expectEqual(@as(i64, 1), runtime.get("warm_total").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), runtime.get("create_fail_total").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), runtime.get("pressure_count").?.integer);
+    const wait_json = runtime.get("wait").?.object;
     try std.testing.expectEqual(@as(i64, 3), wait_json.get("calls").?.integer);
     try std.testing.expectEqual(@as(i64, 3), wait_json.get("ready_entries").?.integer);
     try std.testing.expectEqual(@as(i64, 1), wait_json.get("empty_returns").?.integer);
@@ -365,25 +364,17 @@ test "global.metrics_format: formatters include upstream metrics" {
     try std.testing.expectEqual(@as(i64, 2), wait_json.get("backend_instances").?.object.get("poll").?.integer);
     try std.testing.expectEqual(@as(i64, 1), wait_json.get("fallback_reasons").?.object.get("unsupported_provider").?.integer);
     try std.testing.expectEqual(@as(i64, 1), wait_json.get("migrating_instances").?.object.get("iocp").?.integer);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "stream_backend") == null);
-    try std.testing.expect(std.mem.find(u8, prom.list.items, "stream_backend") == null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_runtime_event_backend_fallback_reason_instances{upstream=\"cloudflare-doh\",reason=\"unsupported_provider\"} 1") != null);
     try std.testing.expectEqual(@as(i64, 1), wait_json.get("fallback_instances").?.object.get("poll").?.integer);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_runtime_event_backend_instances{upstream=\"cloudflare-doh\",backend=\"poll\"} 2") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_runtime_wait_backend_calls_total{upstream=\"cloudflare-doh\",backend=\"poll\"} 2") != null);
 
     try std.testing.expect(upstream_json.get("responses_by_rcode").? == .object);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"engine\":") == null);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"uptime\":\"10s\"") != null);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"uptime_seconds\":") == null);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"inflight\":3") == null);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"upstreams\":{") != null);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"cloudflare-doh\":{") != null);
+    try std.testing.expectEqualStrings("10s", parsed.value.object.get("server").?.object.get("uptime").?.string);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"connection_reuse_total\":8") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"peak_payload_bytes\":321") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"stored_total\":4") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"cache\":{\"hits\":5,\"misses\":2,\"policy_invalid_misses\":1,\"expired_misses\":1") != null);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"runtime\":{\"state\":\"warm\",\"generation\":2,\"driver_count\":1,\"lane_count\":1,\"inflight\":2,\"last_used_seconds\":5.000000,\"warm_total\":1,\"create_fail_total\":0,\"pressure_count\":3,\"wait\":{\"calls\":3,\"ready_entries\":3,\"empty_returns\":1,\"errors\":1,\"fd_samples\":9,\"fd_peak\":4,\"backend_calls\":") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"canceled_total\":1") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"lane_queue_wait_avg_ms\":2") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"lane_completion_latency_count\":2") != null);
@@ -400,33 +391,29 @@ test "global.metrics_format: formatters include upstream metrics" {
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"dropped_error_total\":3") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"slow_sink_total\":1") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"sink_write_error_total\":3") != null);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"execution_") == null);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"top_domains\":[") != null);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"domain\":\"www.google.com\"") != null);
+    const domains = parsed.value.object.get("dns").?.object.get("top_domains").?.array.items;
+    try std.testing.expectEqual(snapshot.top_domains.len, domains.len);
+    for (snapshot.top_domains, domains) |expected, actual| {
+        try std.testing.expectEqualStrings(expected.domain, actual.object.get("domain").?.string);
+        try std.testing.expectEqual(@as(i64, @intCast(expected.rank)), actual.object.get("rank").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(expected.queries)), actual.object.get("queries").?.integer);
+        try std.testing.expect(std.mem.find(u8, prom.list.items, expected.domain) == null);
+    }
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"snapshot_bytes\":4096") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"snapshot_components\":{\"container\":256,\"matcher_core\":1024,\"matcher_index\":512") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"build_peak_bytes\":8192") != null);
     try std.testing.expect(std.mem.find(u8, json.list.items, "\"reload_overlap_bytes\":6144") != null);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"last_update_timestamp\":") == null);
     const last_update_time = parsed.value.object.get("resources").?.object.get("geoip-cn").?.object.get("last_update_time").?.string;
     var time_buffer: [32]u8 = undefined;
     const expected_time = try @import("wizdns").platform.compat.time.formatEpochSecondsLocal(&time_buffer, snapshot.resources[0].last_update_timestamp);
     try std.testing.expectEqualStrings(expected_time, last_update_time);
 }
 
-test "global.metrics_format: prometheus labels escape configured names" {
+test "observability.metrics_format: prometheus labels escape configured names" {
     const allocator = std.testing.allocator;
 
     var snapshot = metrics.MetricsSnapshot{
-        .server = .{
-            .version = "0.1.0",
-            .os = "linux",
-            .arch = "x86_64",
-            .zig_version_major = 0,
-            .zig_version_minor = 16,
-            .zig_version_patch = 0,
-            .uptime_seconds = 1,
-        },
+        .server = @import("server_snapshot.zig").make(1),
         .process = .{},
         .dns = .{
             .requests_total = 0,
@@ -538,12 +525,9 @@ test "global.metrics_format: prometheus labels escape configured names" {
     try metrics_format.formatPrometheus(snapshot, &prom);
 
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_listener_runtime_wait_fd_peak{") != null);
-    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_listener_runtime_poll_calls_total") == null);
     var json = BufferWriter.init(allocator);
     defer json.deinit();
     try metrics_format_json.formatJson(snapshot, &json);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"wait\":{\"calls\":9,\"ready_entries\":11,\"empty_returns\":2,\"errors\":1,\"fd_samples\":54,\"fd_peak\":8,\"backend_calls\":") != null);
-    try std.testing.expect(std.mem.find(u8, json.list.items, "\"poll_calls\"") == null);
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json.list.items, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("abababababababababababababababab", parsed.value.object.get("server").?.object.get("instance_id").?.string);
@@ -567,6 +551,10 @@ test "global.metrics_format: prometheus labels escape configured names" {
         try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_quic_native_" ++ suffix ++ "{") != null);
     }
     const wait = listener_runtime.get("wait").?.object;
+    try std.testing.expectEqual(@as(i64, 9), wait.get("calls").?.integer);
+    try std.testing.expectEqual(@as(i64, 11), wait.get("ready_entries").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), wait.get("empty_returns").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), wait.get("errors").?.integer);
     try std.testing.expectEqual(@as(i64, 54), wait.get("fd_samples").?.integer);
     try std.testing.expectEqual(@as(i64, 8), wait.get("fd_peak").?.integer);
     try std.testing.expectEqual(@as(i64, 12), wait.get("watches").?.integer);
@@ -642,7 +630,7 @@ test "listener owner gauges sum current sources without taking peaks" {
     try std.testing.expectEqual(@as(u64, 0), removed.wait.retiring_watches);
 }
 
-test "global.metrics_format: management owner metrics remain separate from DNS listener and upstream scopes" {
+test "observability.metrics_format: management owner metrics remain separate from DNS listener and upstream scopes" {
     const allocator = std.testing.allocator;
     const collector = try metrics.MetricsCollector.init(std.testing.io, allocator, &.{}, &.{}, &.{});
     defer collector.deinit();

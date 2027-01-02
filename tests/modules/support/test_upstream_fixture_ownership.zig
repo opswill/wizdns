@@ -1,12 +1,12 @@
-// Shared slow drivers release generated responses when completion allocation fails.
+// Shared upstream drivers release generated responses when completion allocation fails.
 const std = @import("std");
-const slow = @import("slow_fixtures.zig");
+const fixtures = @import("upstream_fixtures.zig");
 
-fn emitResponse(allocator: std.mem.Allocator, mode: slow.FakeAsyncDriver.Mode, packet: []const u8) !void {
-    var fake: slow.FakeAsyncDriver = .{ .mode = mode, .rcode = 3, .raw_body = "raw response" };
+fn emitResponse(allocator: std.mem.Allocator, mode: fixtures.FakeAsyncDriver.Mode, packet: []const u8) !void {
+    var fake: fixtures.FakeAsyncDriver = .{ .mode = mode, .rcode = 3, .raw_body = "raw response" };
     const driver = fake.asDriver();
     defer driver.deinit();
-    var out: std.ArrayList(slow.async_driver_mod.QueryResponse) = .empty;
+    var out: std.ArrayList(fixtures.async_driver_mod.QueryResponse) = .empty;
     defer {
         for (out.items) |*response| response.body.deinit();
         out.deinit(allocator);
@@ -18,7 +18,7 @@ fn emitResponse(allocator: std.mem.Allocator, mode: slow.FakeAsyncDriver.Mode, p
     try std.testing.expectEqual(@as(u64, 7), response.token);
     switch (mode) {
         .ok => {
-            const header = try slow.dns.parseHeader(response.body.slice());
+            const header = try fixtures.dns.parseHeader(response.body.slice());
             try std.testing.expectEqual(@as(u16, 0x1234), header.id);
             try std.testing.expectEqual(@as(u4, 3), header.rcode);
         },
@@ -30,9 +30,9 @@ fn emitResponse(allocator: std.mem.Allocator, mode: slow.FakeAsyncDriver.Mode, p
     }
 }
 
-test "support: slow driver completion releases body on every allocation failure" {
-    const packet = try slow.buildDnsQuery(std.testing.allocator, 0x1234, "slow.fixture.test", 1);
+test "support: upstream driver completion releases body on every allocation failure" {
+    const packet = try fixtures.buildDnsQuery(std.testing.allocator, 0x1234, "fixtures.fixture.test", 1);
     defer std.testing.allocator.free(packet);
-    for (std.meta.tags(slow.FakeAsyncDriver.Mode)) |mode|
+    for (std.meta.tags(fixtures.FakeAsyncDriver.Mode)) |mode|
         try std.testing.checkAllAllocationFailures(std.testing.allocator, emitResponse, .{ mode, packet });
 }

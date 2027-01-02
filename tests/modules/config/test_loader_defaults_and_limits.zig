@@ -1,4 +1,4 @@
-// Config defaults and compat tests.
+// Configuration defaults, explicit limits and field validation.
 
 const std = @import("std");
 const wizdns = @import("wizdns");
@@ -39,7 +39,7 @@ test "config.loader: omitted rules/resources defaults to empty slices" {
     try std.testing.expectEqual(@as(usize, 0), parsed.value.resources.len);
 }
 
-test "config.loader: empty GlobalCacheConfig keeps caches disabled" {
+test "config.loader: empty GlobalCacheConfig keeps the cache disabled" {
     const allocator = std.testing.allocator;
 
     var t = tmpdir.Tmp.init();
@@ -256,13 +256,13 @@ test "config.loader: listener rejects unknown fields" {
     try std.testing.expectError(error.UnknownConfigField, config.loader.load(std.testing.io, allocator, path));
 }
 
-test "config.loader: reject nested cache settings and non-boolean route switches" {
+test "config.loader: reject unknown cache fields and non-boolean forward.cache" {
     var t = tmpdir.Tmp.init();
     defer t.deinit();
     const path = try tmpConfigPath(std.testing.allocator, &t);
     defer std.testing.allocator.free(path);
     try tmpdir.writeFile(t.dir(), "config.json",
-        \\{"global":{"cache":{"packet":{"max_entries":1}}}}
+        \\{"global":{"cache":{"max_entries":128,"max_entry_sizes":4096}}}
     );
     try std.testing.expectError(error.UnknownConfigField, config.loader.load(std.testing.io, std.testing.allocator, path));
     try tmpdir.writeFile(t.dir(), "config.json",

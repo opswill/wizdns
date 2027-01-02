@@ -20,7 +20,7 @@ pub const std_options: std.Options = .{
     .logFn = log,
 };
 
-var log_err_count: usize = 0;
+var error_log_counter: std.atomic.Value(usize) = .init(0);
 var in_test: bool = false;
 var skip_reason_buf: [512]u8 = undefined;
 var skip_reason_len: usize = 0;
@@ -57,7 +57,7 @@ pub fn log(
 ) void {
     @disableInstrumentation();
     if (@backingInt(message_level) <= @backingInt(std.log.Level.err)) {
-        log_err_count +|= 1;
+        _ = error_log_counter.fetchAdd(1, .monotonic);
     }
     if (@backingInt(message_level) <= @backingInt(std.testing.log_level)) {
         std.debug.print(
@@ -135,6 +135,8 @@ fn runBodyInner(init: std.process.Init.Minimal, io: std.Io, allocator: std.mem.A
 fn executeTests(body_init: std.process.Init.Minimal, io: std.Io, allocator: std.mem.Allocator, capture: ?*process_scope.StderrCapture) !u8 {
     const args = try body_init.args.toSlice(allocator);
     var run_index: ?usize = null;
+    var match_report: ?[]const u8 = null;
+    var prior_match = false;
     var cli_filters: std.ArrayList([]const u8) = .empty;
     defer cli_filters.deinit(allocator);
 
@@ -143,6 +145,12 @@ fn executeTests(body_init: std.process.Init.Minimal, io: std.Io, allocator: std.
             run_index = try std.fmt.parseUnsigned(usize, arg["--run-index=".len..], 10);
         } else if (std.mem.startsWith(u8, arg, "--filter=")) {
             try cli_filters.append(allocator, arg["--filter=".len..]);
+        } else if (std.mem.startsWith(u8, arg, "--match-report=")) {
+            match_report = arg["--match-report=".len..];
+        } else if (std.mem.eql(u8, arg, "--prior-match=1")) {
+            prior_match = true;
+        } else if (std.mem.eql(u8, arg, "--prior-match=0")) {
+            continue;
         } else if (std.mem.startsWith(u8, arg, "--seed=")) {
             std.testing.random_seed = try std.fmt.parseUnsigned(u32, arg["--seed=".len..], 0);
         } else {
@@ -169,9 +177,13 @@ fn executeTests(body_init: std.process.Init.Minimal, io: std.Io, allocator: std.
         }
     }
 
+    if (match_report) |path| try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = if (selected.items.len == 0) "0" else "1",
+    });
     if (selected.items.len == 0) {
         std.debug.print("=== {s}: 0 tests matched ===\n", .{suite_name});
-        return 0;
+        return if (match_report != null or prior_match) 0 else 1;
     }
 
     std.debug.print("=== {s} ({d} {s}) ===\n", .{ suite_name, selected.items.len, if (selected.items.len == 1) "test" else "tests" });
@@ -197,7 +209,7 @@ fn executeTests(body_init: std.process.Init.Minimal, io: std.Io, allocator: std.
         });
         std.testing.log_level = .warn;
         std.testing.environ = body_init.environ;
-        log_err_count = 0;
+        error_log_counter.store(0, .monotonic);
         skip_reason_len = 0;
         clearTmpDirs(io, true);
 
@@ -223,6 +235,7 @@ fn executeTests(body_init: std.process.Init.Minimal, io: std.Io, allocator: std.
             }
         }
 
+        const log_err_count = error_log_counter.load(.monotonic);
         const failed = (err_val != null) or (leak_count != 0) or (log_err_count != 0);
         if (!failed and !skipped) {
             pass_count += 1;
@@ -317,7 +330,7 @@ fn runSingleIndex(body_init: std.process.Init.Minimal, io: std.Io, test_fn: std.
     });
     std.testing.log_level = .warn;
     std.testing.environ = body_init.environ;
-    log_err_count = 0;
+    error_log_counter.store(0, .monotonic);
 
     in_test = true;
     const result = test_fn.func();
@@ -334,7 +347,7 @@ fn runSingleIndex(body_init: std.process.Init.Minimal, io: std.Io, test_fn: std.
             return 1;
         },
     }
-    return if (leak_count != 0 or log_err_count != 0) 1 else 0;
+    return if (leak_count != 0 or error_log_counter.load(.monotonic) != 0) 1 else 0;
 }
 
 fn matchesFilters(name: []const u8, filters: []const []const u8) bool {

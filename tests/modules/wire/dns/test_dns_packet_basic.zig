@@ -100,7 +100,7 @@ fn appendAnswerRecord(out: *std.ArrayList(u8), allocator: std.mem.Allocator, rty
     try out.appendSlice(allocator, rdata);
 }
 
-test "protocol.dns: parseQuery + reconstructName supports compression pointer" {
+test "wire.dns: parseQuery + reconstructName supports compression pointer" {
     const allocator = std.testing.allocator;
 
     const built = try buildQueryTwoQuestionsCompressed(allocator);
@@ -123,7 +123,7 @@ test "protocol.dns: parseQuery + reconstructName supports compression pointer" {
     try std.testing.expect(pos > built.second_name_offset);
 }
 
-test "protocol.dns: buildRejectResponse preserves id/question and sets rcode" {
+test "wire.dns: buildRejectResponse preserves id/question and sets rcode" {
     const allocator = std.testing.allocator;
 
     const original = try buildQuerySingle(allocator, 0xBEEF, "nxdomain.unit.test", 1);
@@ -265,7 +265,7 @@ test "wire.dns: response validation matches every question" {
     try std.testing.expectError(error.InvalidDnsResponse, dns.response_validation.validateResponseMatchesQuery(response, built.packet));
 }
 
-test "protocol.dns: malformed reserved label type is rejected consistently" {
+test "wire.dns: malformed reserved label type is rejected consistently" {
     const allocator = std.testing.allocator;
 
     const packet = [_]u8{
@@ -278,7 +278,7 @@ test "protocol.dns: malformed reserved label type is rejected consistently" {
     try std.testing.expectError(error.MalformedPacket, dns.buildRejectResponse(packet[0..], 3, allocator));
 }
 
-test "protocol.dns: malformed truncated compression pointer is rejected" {
+test "wire.dns: malformed truncated compression pointer is rejected" {
     const allocator = std.testing.allocator;
 
     const packet = [_]u8{
@@ -298,7 +298,7 @@ test "protocol.dns: malformed truncated compression pointer is rejected" {
     try std.testing.expectError(error.MalformedPacket, dns.buildRejectResponse(out_of_range[0..], 3, allocator));
 }
 
-test "protocol.dns: compression pointer loop is rejected" {
+test "wire.dns: compression pointer loop is rejected" {
     const allocator = std.testing.allocator;
 
     const packet = [_]u8{
@@ -310,7 +310,7 @@ test "protocol.dns: compression pointer loop is rejected" {
     try std.testing.expectError(error.InvalidPointer, dns.parseQuery(packet[0..], allocator));
 }
 
-test "protocol.dns: reject response scans all declared questions" {
+test "wire.dns: reject response scans all declared questions" {
     const allocator = std.testing.allocator;
 
     var packet = try buildQuerySingle(allocator, 0xCAFE, "ok.example", 1);
@@ -325,7 +325,7 @@ test "protocol.dns: reject response scans all declared questions" {
     try std.testing.expectError(error.MalformedPacket, dns.buildRejectResponse(extended.items, 3, allocator));
 }
 
-test "protocol.dns: overlong qname is rejected by parser and scanner" {
+test "wire.dns: overlong qname is rejected by parser and scanner" {
     const allocator = std.testing.allocator;
 
     var out = std.ArrayList(u8).empty;

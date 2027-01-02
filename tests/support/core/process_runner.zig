@@ -10,10 +10,9 @@ const dns_resolve = wizdns.platform.compat.dns_resolve;
 
 /// Resolves the selected WizDNS binary path before a subprocess changes working directory.
 pub fn resolveBinaryPath(allocator: std.mem.Allocator) ![:0]u8 {
-    const configured = std.process.Environ.getAlloc(std.testing.environ, allocator, "WIZDNS_TEST_BIN") catch |err| switch (err) {
-        error.EnvironmentVariableMissing => try allocator.dupe(u8, @import("test_paths").binary),
-        else => return err,
-    };
+    const paths = @import("test_paths");
+    if (!@hasDecl(paths, "binary_env")) return std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, paths.binary, allocator);
+    const configured = try std.testing.environ.getAlloc(allocator, paths.binary_env);
     defer allocator.free(configured);
     return std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, configured, allocator);
 }

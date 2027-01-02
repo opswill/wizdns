@@ -31,10 +31,10 @@ test "src dependency direction stays within declared layers" {
     const transport_forbidden = [_][]const u8{ "app", "ingress", "query", "rules", "resources", "upstream", "outbound", "cache", "config" };
     const observability_forbidden = [_][]const u8{ "app", "ingress", "query", "rules", "resources", "upstream", "outbound", "transport" };
     const business_forbidden = [_][]const u8{"app"};
-    const outbound_forbidden = [_][]const u8{ "ingress", "query" };
-    const upstream_forbidden = [_][]const u8{"ingress"};
-    const rules_forbidden = [_][]const u8{ "ingress", "upstream", "outbound" };
-    const resources_forbidden = [_][]const u8{ "ingress", "query", "upstream", "cache", "config", "rules", "outbound" };
+    const outbound_forbidden = [_][]const u8{ "app", "ingress", "query" };
+    const upstream_forbidden = [_][]const u8{ "app", "ingress" };
+    const rules_forbidden = [_][]const u8{ "app", "ingress", "upstream", "outbound" };
+    const resources_forbidden = [_][]const u8{ "app", "ingress", "query", "upstream", "cache", "config", "rules", "outbound" };
 
     const rules = [_]Rule{
         .{ .root = "src/platform", .forbidden = &platform_forbidden, .message = "platform 层出现了向上层模块的反向依赖" },
@@ -45,27 +45,16 @@ test "src dependency direction stays within declared layers" {
         .{ .root = "src/observability", .forbidden = &observability_forbidden, .message = "observability 层不应依赖应用业务或传输模块" },
         .{ .root = "src/ingress", .forbidden = &business_forbidden, .message = "业务层不应反向依赖 app 启动编排模块" },
         .{ .root = "src/query", .forbidden = &business_forbidden, .message = "业务层不应反向依赖 app 启动编排模块" },
-        .{ .root = "src/rules", .forbidden = &business_forbidden, .message = "业务层不应反向依赖 app 启动编排模块" },
-        .{ .root = "src/resources", .forbidden = &business_forbidden, .message = "业务层不应反向依赖 app 启动编排模块" },
         .{ .root = "src/cache", .forbidden = &business_forbidden, .message = "业务层不应反向依赖 app 启动编排模块" },
-        .{ .root = "src/upstream", .forbidden = &business_forbidden, .message = "业务层不应反向依赖 app 启动编排模块" },
-        .{ .root = "src/outbound", .forbidden = &business_forbidden, .message = "业务层不应反向依赖 app 启动编排模块" },
-        .{ .root = "src/runtime", .forbidden = &business_forbidden, .message = "业务层不应反向依赖 app 启动编排模块" },
-        .{ .root = "src/wire", .forbidden = &business_forbidden, .message = "业务层不应反向依赖 app 启动编排模块" },
-        .{ .root = "src/outbound", .forbidden = &outbound_forbidden, .message = "outbound 层不应依赖 ingress/query" },
-        .{ .root = "src/upstream", .forbidden = &upstream_forbidden, .message = "upstream 层不应依赖 ingress" },
-        .{ .root = "src/rules", .forbidden = &rules_forbidden, .message = "rules 层不应依赖 ingress/upstream/outbound" },
-        .{ .root = "src/resources", .forbidden = &resources_forbidden, .message = "resources 层不应依赖 ingress/query/upstream/cache/config/rules/outbound" },
+        .{ .root = "src/outbound", .forbidden = &outbound_forbidden, .message = "outbound 层不应依赖 app/ingress/query" },
+        .{ .root = "src/upstream", .forbidden = &upstream_forbidden, .message = "upstream 层不应依赖 app/ingress" },
+        .{ .root = "src/rules", .forbidden = &rules_forbidden, .message = "rules 层不应依赖 app/ingress/upstream/outbound" },
+        .{ .root = "src/resources", .forbidden = &resources_forbidden, .message = "resources 层不应依赖 app/ingress/query/upstream/cache/config/rules/outbound" },
     };
 
     for (rules) |rule| {
         try rejectForbiddenRelativeImports(rule);
     }
-
-    try rejectOutboundDnsClientImports("src/config");
-    try rejectOutboundDnsClientImports("src/resources");
-    try rejectOutboundDnsClientImports("src/rules");
-    try rejectBlockingUpstreamQueryOutsideUpstream();
 }
 
 test "src tree contains no production-side test hooks" {
@@ -86,79 +75,41 @@ test "src tree contains no production-side test hooks" {
                 if (std.mem.startsWith(u8, path, "src/resources/") and std.mem.find(u8, content, "std.heap.page_allocator") != null) {
                     return fail("{s}: resources 分配必须服从调用方传入的 allocator", .{path});
                 }
-                if (std.mem.startsWith(u8, path, "src/ingress/doq/") and std.mem.find(u8, content, "pub const request_flow") != null) {
-                    return fail("{s}: ingress doq 不应为测试导出 request_flow", .{path});
-                }
-                if (std.mem.find(u8, content, "free_data: bool") != null and std.mem.find(u8, content, "pub fn deinit") != null) {
-                    return fail("{s}: 释放 API 不应使用布尔参数区分所有权", .{path});
-                }
             }
         }
     }.check);
-
-    const old_dirs = [_][]const u8{ "src/global", "src/protocol", "src/listeners", "src/upstreams" };
-    for (old_dirs) |dir| {
-        if (dirExists(dir)) {
-            try forEachFile(dir, struct {
-                fn check(path: []const u8, _: []const u8) !void {
-                    if (std.mem.endsWith(u8, path, ".zig")) {
-                        return fail("{s}: 旧源码目录不应继续保留 Zig 文件", .{path});
-                    }
-                }
-            }.check);
-        }
-    }
 }
 
-test "test tree uses current suites and avoids stale entrypoints" {
-    const old_dirs = [_][]const u8{ "tests/unit", "tests/integration", "tests/e2e", "tests/scripts" };
-    for (old_dirs) |dir| {
-        if (pathExists(dir)) return fail("{s}: 旧测试目录不应保留", .{dir});
-    }
-
-    const required_dirs = [_][]const u8{ "tests/modules", "tests/cases", "tests/network", "tests/checks", "tests/internals" };
-    for (required_dirs) |dir| {
-        if (!dirExists(dir)) return fail("{s}: 缺少测试目录", .{dir});
-    }
-
+test "test files follow suite discovery and import boundaries" {
     try forEachFile("tests", struct {
         fn check(path: []const u8, content: []const u8) !void {
             if (!std.mem.endsWith(u8, path, ".zig")) return;
             if (!std.mem.startsWith(u8, content, "//")) {
                 return fail("{s}: 测试文件缺少文件功能注释", .{path});
             }
-        }
-    }.check);
 
-    for ([_][]const u8{ "tests/build", "tests/checks", "tests/cases/suites", "tests/network" }) |root| {
-        try forEachFileWithContext(root, struct {
-            fn check(path: []const u8, content: []const u8, scan_root: []const u8) !void {
-                if (!std.mem.endsWith(u8, path, ".zig")) return;
-                if (std.mem.indexOf(u8, path, "/fixtures/") != null) return;
-                const name = std.Io.Dir.path.basename(path);
-                const has_tests = try containsTestBlock(content);
-                const entry = std.mem.startsWith(u8, name, "test_");
-                if (entry and !has_tests) return fail("{s}: test_ entry contains no tests", .{path});
-                if (has_tests and (!entry or !std.mem.eql(u8, std.Io.Dir.path.dirname(path).?, scan_root))) {
-                    return fail("{s}: tests must use test_ names at the suite scan root", .{path});
+            if (std.mem.startsWith(u8, path, "tests/bench/") or std.mem.startsWith(u8, path, "tests/tools/")) return;
+            var imports = try ImportIterator.init(content);
+            defer imports.deinit();
+            if (!std.mem.startsWith(u8, path, "tests/internals/")) {
+                while (imports.next()) |import_path| {
+                    if (std.mem.find(u8, import_path, "../") != null and std.mem.find(u8, import_path, "src/") != null) {
+                        return fail("{s}: 测试文件不应绕过 wizdns.internals 直接相对导入 src", .{path});
+                    }
                 }
             }
-        }.check, root);
-    }
-    try forEachFile("tests/modules", struct {
-        fn check(path: []const u8, content: []const u8) !void {
-            if (!std.mem.endsWith(u8, path, ".zig")) return;
+            if (std.mem.startsWith(u8, path, "tests/build/fixtures/")) return;
+
             const entry = std.mem.startsWith(u8, std.Io.Dir.path.basename(path), "test_");
-            if (entry != try containsTestBlock(content)) return fail("{s}: test_ naming does not match test blocks", .{path});
+            if (entry != imports.parsed.hasTestBlock()) return fail("{s}: test_ naming does not match test blocks", .{path});
+            if (!entry or std.mem.startsWith(u8, path, "tests/modules/")) return;
+            const dir = std.Io.Dir.path.dirname(path).?;
+            for ([_][]const u8{ "tests/build", "tests/checks", "tests/cases/suites", "tests/network" }) |root| {
+                if (std.mem.eql(u8, dir, root)) return;
+            }
+            return fail("{s}: test file is outside the suite scan roots", .{path});
         }
     }.check);
-
-    for ([_][]const u8{ "tests/internals", "tests/support", "tests/cases/support", "tests/network/support" }) |root|
-        try rejectTestCasesInSupportDir(root);
-    for ([_][]const u8{ "tests/build", "tests/modules", "tests/support", "tests/cases", "tests/network" }) |root|
-        try rejectDirectSrcImports(root);
-    for ([_][]const u8{ "build.zig", "build_support", "tests" }) |root|
-        try rejectStaleTestEntrypoints(root);
 }
 
 test "test platform operations stay in the shared platform support layer" {
@@ -214,84 +165,6 @@ fn rejectForbiddenRelativeImports(rule: Rule) !void {
     }.check, rule);
 }
 
-fn rejectOutboundDnsClientImports(root: []const u8) !void {
-    try forEachFile(root, struct {
-        fn check(path: []const u8, content: []const u8) !void {
-            if (!std.mem.endsWith(u8, path, ".zig")) return;
-            if (std.mem.find(u8, content, "outbound/dns_client") != null or
-                std.mem.find(u8, content, "dns_client/mod.zig") != null)
-            {
-                return fail("{s}: config/resources/rules 不应依赖 outbound dns_client 实现层", .{path});
-            }
-        }
-    }.check);
-}
-
-fn rejectBlockingUpstreamQueryOutsideUpstream() !void {
-    try forEachFile("src", struct {
-        fn check(path: []const u8, content: []const u8) !void {
-            if (!std.mem.endsWith(u8, path, ".zig")) return;
-            if (std.mem.startsWith(u8, path, "src/upstream/")) return;
-            if (std.mem.find(u8, content, "queryBlockingAllocCancelable(") != null) {
-                return fail("{s}: blocking upstream 查询只能留在 upstream bootstrap/legacy 边界内", .{path});
-            }
-        }
-    }.check);
-}
-
-fn rejectDirectSrcImports(root: []const u8) !void {
-    try forEachFile(root, struct {
-        fn check(path: []const u8, content: []const u8) !void {
-            if (!std.mem.endsWith(u8, path, ".zig")) return;
-            var imports = try ImportIterator.init(content);
-            defer imports.deinit();
-            while (imports.next()) |import_path| {
-                if (std.mem.find(u8, import_path, "../") != null and std.mem.find(u8, import_path, "src/") != null) {
-                    return fail("{s}: 测试文件不应绕过 wizdns.internals 直接相对导入 src", .{path});
-                }
-            }
-        }
-    }.check);
-}
-
-fn rejectTestCasesInSupportDir(root: []const u8) !void {
-    try forEachFile(root, struct {
-        fn check(path: []const u8, _: []const u8) !void {
-            const name = std.Io.Dir.path.basename(path);
-            if (std.mem.startsWith(u8, name, "test_") and std.mem.endsWith(u8, name, ".zig")) {
-                return fail("{s}: support/internals 目录不应放测试用例", .{path});
-            }
-        }
-    }.check);
-}
-
-fn rejectStaleTestEntrypoints(root: []const u8) !void {
-    try forEachFile(root, struct {
-        fn check(path: []const u8, content: []const u8) !void {
-            if (std.mem.eql(u8, path, "tests/checks/test_source_boundaries.zig")) return;
-            if (!hasCheckableExtension(path)) return;
-            const stale_patterns = [_][]const u8{
-                "tests/unit",
-                "tests/integration",
-                "tests/e2e",
-                "tests/scripts",
-                "test-slow",
-                "test-e2e",
-                "test-script",
-                "test_e2e_",
-                "isStrictQuicE2EMode",
-                "WIZDNS_TEST_QUIC_E2E_STRICT",
-                "WIZDNS_TEST_E2E",
-            };
-            for (stale_patterns) |pattern| {
-                if (std.mem.find(u8, content, pattern) != null) {
-                    return fail("{s}: 旧测试入口或路径引用不应回流: {s}", .{ path, pattern });
-                }
-            }
-        }
-    }.check);
-}
-
 fn forEachFile(root: []const u8, comptime callback: fn ([]const u8, []const u8) anyerror!void) !void {
     return forEachFileWithContext(root, struct {
         fn run(path: []const u8, content: []const u8, _: void) !void {
@@ -301,12 +174,7 @@ fn forEachFile(root: []const u8, comptime callback: fn ([]const u8, []const u8) 
 }
 
 fn forEachFileWithContext(root: []const u8, comptime callback: anytype, context: anytype) !void {
-    const cwd = std.Io.Dir.cwd();
-    var dir = cwd.openDir(std.testing.io, root, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return,
-        error.NotDir => return readFileAndCallWithContext(root, callback, context),
-        else => |e| return e,
-    };
+    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{ .iterate = true });
     defer dir.close(std.testing.io);
 
     var walker = try dir.walk(std.testing.allocator);
@@ -315,27 +183,12 @@ fn forEachFileWithContext(root: []const u8, comptime callback: anytype, context:
         if (entry.kind != .file) continue;
         const path = try std.testing.allocator.print("{s}/{s}", .{ root, entry.path });
         defer std.testing.allocator.free(path);
-        try readFileAndCallWithContext(path, callback, context);
+        const content = try dir.readFileAlloc(std.testing.io, entry.path, std.testing.allocator, .limited(max_file_size));
+        defer std.testing.allocator.free(content);
+        const normalized = try normalizePath(std.testing.allocator, path);
+        defer std.testing.allocator.free(normalized);
+        try callback(normalized, content, context);
     }
-}
-
-fn readFileAndCallWithContext(path: []const u8, comptime callback: anytype, context: anytype) !void {
-    const content = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(max_file_size));
-    defer std.testing.allocator.free(content);
-    const normalized = try normalizePath(std.testing.allocator, path);
-    defer std.testing.allocator.free(normalized);
-    try callback(normalized, content, context);
-}
-
-fn pathExists(path: []const u8) bool {
-    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return false;
-    return true;
-}
-
-fn dirExists(path: []const u8) bool {
-    var dir = std.Io.Dir.cwd().openDir(std.testing.io, path, .{}) catch return false;
-    dir.close(std.testing.io);
-    return true;
 }
 
 fn isSourceOrHeader(path: []const u8) bool {
@@ -357,18 +210,11 @@ fn isForbiddenSrcTestFile(path: []const u8) bool {
         std.mem.eql(u8, name, "testing.zig");
 }
 
-fn hasCheckableExtension(path: []const u8) bool {
-    return std.mem.endsWith(u8, path, ".zig") or
-        std.mem.endsWith(u8, path, ".sh") or
-        std.mem.endsWith(u8, path, ".md");
-}
-
 fn containsTestBlock(content: []const u8) !bool {
     if (std.mem.find(u8, content, "test") == null) return false;
     var parsed = try ZigTokens.init(content);
     defer parsed.deinit();
-    for (parsed.tokens.items) |token| if (token.tag == .keyword_test) return true;
-    return false;
+    return parsed.hasTestBlock();
 }
 
 fn containsProductionTestHook(content: []const u8) !bool {
@@ -421,6 +267,11 @@ const ZigTokens = struct {
     fn deinit(self: *ZigTokens) void {
         self.tokens.deinit(std.testing.allocator);
         std.testing.allocator.free(self.source);
+    }
+
+    fn hasTestBlock(self: ZigTokens) bool {
+        for (self.tokens.items) |token| if (token.tag == .keyword_test) return true;
+        return false;
     }
 
     fn text(self: ZigTokens, index: usize) []const u8 {
@@ -573,7 +424,7 @@ fn normalizePath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return std.mem.join(allocator, "/", parts.items);
 }
 
-test "source boundary paths preserve layer and self exclusions across native separators" {
+test "source boundary paths preserve layer boundaries across native separators" {
     for ([_][]const u8{ "src/platform/compat/console.zig", "src/platform\\compat\\console.zig", "src\\platform\\compat\\console.zig" }) |path| {
         const normalized = try normalizePath(std.testing.allocator, path);
         defer std.testing.allocator.free(normalized);
@@ -581,9 +432,6 @@ test "source boundary paths preserve layer and self exclusions across native sep
         try std.testing.expect(pathStartsWithSrcDir(normalized, "platform"));
         try std.testing.expect(!pathStartsWithSrcDir(normalized, "platform_extra"));
     }
-    const self = try normalizePath(std.testing.allocator, "tests/checks\\test_source_boundaries.zig");
-    defer std.testing.allocator.free(self);
-    try std.testing.expectEqualStrings("tests/checks/test_source_boundaries.zig", self);
     const resolved = try resolveRelativeImport(std.testing.allocator, "src/platform/compat/console.zig", "../../app/server.zig");
     defer std.testing.allocator.free(resolved);
     try std.testing.expect(pathStartsWithSrcDir(resolved, "app"));

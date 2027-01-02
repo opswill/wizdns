@@ -59,65 +59,31 @@ fn writeListenerTlsFiles(tmp: *tmpdir.Tmp) !struct { cert_path: []u8, key_path: 
     };
 }
 
-test "ingress.manager: unsupported protocol fails during runtime init" {
+test "ingress.manager: pre-spawn allocation failures release storage without requesting stop" {
+    const allocator = std.testing.allocator;
     try compat_signal.init();
     defer compat_signal.deinit();
     var stop: stop_source.Source = .{};
     defer stop.deinit();
-    const allocator = std.testing.allocator;
     var dispatcher = try makeDummyDispatcher(allocator);
     defer deinitDummyDispatcher(&dispatcher, allocator);
-
-    const listeners = [_]config.types.Listener{.{
-        .name = "bad",
-        .protocol = "smtp",
-        .address = "127.0.0.1",
-        .port = 5300,
-    }};
-
-    try std.testing.expectError(error.UnsupportedListenerProtocol, initManager(allocator, listeners[0..], &dispatcher, &stop));
-    // Pre-validation rejects invalid specifications before spawning any threads or tripping stop.
-    try std.testing.expect(!stop.isStopped());
-}
-
-test "ingress.manager: thread table allocation failure leaves borrowed stop source active" {
-    try compat_signal.init();
-    defer compat_signal.deinit();
-    var stop: stop_source.Source = .{};
-    defer stop.deinit();
-    var dispatcher = try makeDummyDispatcher(std.testing.allocator);
-    defer deinitDummyDispatcher(&dispatcher, std.testing.allocator);
-    const listeners = [_]config.types.Listener{.{
+    const plans = try wizdns.internals.app.listener_plan.create(allocator, &.{.{
         .name = "allocation-failure",
         .protocol = "udp",
         .address = "127.0.0.1",
         .port = 0,
-    }};
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, initManager(failing.allocator(), &listeners, &dispatcher, &stop));
-    try std.testing.expect(failing.has_induced_failure);
-    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-    try std.testing.expect(!stop.isStopped());
-}
+    }});
+    defer allocator.free(plans);
 
-test "ingress.manager: startup sync allocation failure releases the thread table" {
-    try compat_signal.init();
-    defer compat_signal.deinit();
-    var stop: stop_source.Source = .{};
-    defer stop.deinit();
-    var dispatcher = try makeDummyDispatcher(std.testing.allocator);
-    defer deinitDummyDispatcher(&dispatcher, std.testing.allocator);
-    const listeners = [_]config.types.Listener{.{
-        .name = "startup-allocation-failure",
-        .protocol = "udp",
-        .address = "127.0.0.1",
-        .port = 0,
-    }};
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
-    try std.testing.expectError(error.OutOfMemory, initManager(failing.allocator(), &listeners, &dispatcher, &stop));
-    try std.testing.expect(failing.has_induced_failure);
-    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-    try std.testing.expect(!stop.isStopped());
+    for ([_][]const u8{ "admission", "thread table", "startup latch" }, 0..) |stage, index| {
+        errdefer std.debug.print("manager allocation failure at {s}\n", .{stage});
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = index });
+        try std.testing.expectError(error.OutOfMemory, manager_mod.Manager.init(failing.allocator(), plans, &dispatcher, &stop));
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try std.testing.expect(!stop.isStopped());
+        try std.testing.expect(!compat_signal.shouldStop());
+    }
 }
 
 test "ingress.manager: injected stop source does not require a private signal relay" {
@@ -130,236 +96,59 @@ test "ingress.manager: injected stop source does not require a private signal re
     try std.testing.expect(stop.isStopped());
 }
 
-test "ingress.manager: tls listener without tls config fails during runtime init" {
-    try compat_signal.init();
-    defer compat_signal.deinit();
-    var stop: stop_source.Source = .{};
-    defer stop.deinit();
+test "ingress.manager: default listeners start the enabled transports and stop on deinit" {
     const allocator = std.testing.allocator;
-    var dispatcher = try makeDummyDispatcher(allocator);
-    defer deinitDummyDispatcher(&dispatcher, allocator);
-
-    const listeners = [_]config.types.Listener{.{
-        .name = "dot-no-tls",
-        .protocol = "dot",
-        .address = "127.0.0.1",
-        .port = 8530,
-        .tls = null,
-    }};
-
-    try std.testing.expectError(error.TLSConfigRequired, initManager(allocator, listeners[0..], &dispatcher, &stop));
-}
-
-test "ingress.manager: udp listener can start on ephemeral port and deinit requests stop" {
-    const allocator = std.testing.allocator;
-    try compat_signal.init();
-    defer compat_signal.deinit();
-    var stop: stop_source.Source = .{};
-    defer stop.deinit();
-
-    var dispatcher = try makeDummyDispatcher(allocator);
-    defer deinitDummyDispatcher(&dispatcher, allocator);
-
-    const listeners = [_]config.types.Listener{.{
-        .name = "udp-ok",
-        .protocol = "udp",
-        .address = "127.0.0.1",
-        .port = 0,
-    }};
-
-    {
-        var manager = try initManager(allocator, listeners[0..], &dispatcher, &stop);
-        defer manager.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 1), manager.threads.items.len);
-        try std.testing.expect(!compat_signal.shouldStop());
-    }
-    try std.testing.expect(compat_signal.shouldStop());
-    try std.testing.expect(stop.isStopped());
-}
-
-test "ingress.manager: tcp listener can start on ephemeral port and deinit requests stop" {
-    const allocator = std.testing.allocator;
-    try compat_signal.init();
-    defer compat_signal.deinit();
-    var stop: stop_source.Source = .{};
-    defer stop.deinit();
-
-    var dispatcher = try makeDummyDispatcher(allocator);
-    defer deinitDummyDispatcher(&dispatcher, allocator);
-
-    const listeners = [_]config.types.Listener{.{
-        .name = "tcp-ok",
-        .protocol = "tcp",
-        .address = "127.0.0.1",
-        .port = 0,
-    }};
-
-    {
-        var manager = try initManager(allocator, listeners[0..], &dispatcher, &stop);
-        defer manager.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 1), manager.threads.items.len);
-        try std.testing.expect(!compat_signal.shouldStop());
-    }
-    try std.testing.expect(compat_signal.shouldStop());
-    try std.testing.expect(stop.isStopped());
-}
-
-test "ingress.manager: dot listener with tls config can start on ephemeral port and deinit requests stop" {
-    const allocator = std.testing.allocator;
-    try compat_signal.init();
-    defer compat_signal.deinit();
-    var stop: stop_source.Source = .{};
-    defer stop.deinit();
-
     var tmp = tmpdir.Tmp.init();
     defer tmp.deinit();
-
-    const tls_files = try writeListenerTlsFiles(&tmp);
-    defer allocator.free(tls_files.cert_path);
-    defer allocator.free(tls_files.key_path);
-
+    const files = try writeListenerTlsFiles(&tmp);
+    defer allocator.free(files.cert_path);
+    defer allocator.free(files.key_path);
     var dispatcher = try makeDummyDispatcher(allocator);
     defer deinitDummyDispatcher(&dispatcher, allocator);
 
-    const listeners = [_]config.types.Listener{.{
-        .name = "dot-ok",
-        .protocol = "dot",
-        .address = "127.0.0.1",
-        .port = 0,
-        .tls = .{
-            .cert_file = tls_files.cert_path,
-            .key_file = tls_files.key_path,
-            .min_version = "1.2",
-        },
-    }};
-
-    {
-        var manager = try initManager(allocator, listeners[0..], &dispatcher, &stop);
-        defer manager.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 1), manager.threads.items.len);
-        try std.testing.expect(!compat_signal.shouldStop());
+    const Case = struct {
+        protocol: []const u8,
+        min_version: ?[]const u8 = null,
+        alpn: ?[]const []const u8 = null,
+        threads: usize = 1,
+    };
+    for ([_]Case{
+        .{ .protocol = "udp" },
+        .{ .protocol = "tcp" },
+        .{ .protocol = "dot", .min_version = "1.2" },
+        .{ .protocol = "doh", .min_version = "1.3", .alpn = &.{"h3"} },
+        .{ .protocol = "doh", .min_version = "1.2", .alpn = &.{ "h2", "h3" }, .threads = 2 },
+        .{ .protocol = "doq", .min_version = "1.3" },
+    }) |case| {
+        errdefer std.debug.print("listener startup failed for {s} ({d} threads)\n", .{ case.protocol, case.threads });
+        try compat_signal.init();
+        defer compat_signal.deinit();
+        var stop: stop_source.Source = .{};
+        defer stop.deinit();
+        const listener = config.types.Listener{
+            .name = case.protocol,
+            .protocol = case.protocol,
+            .address = "127.0.0.1",
+            .port = 0,
+            .tls = if (case.min_version) |version| .{
+                .cert_file = files.cert_path,
+                .key_file = files.key_path,
+                .min_version = version,
+                .alpn_protocols = case.alpn,
+            } else null,
+        };
+        {
+            var manager = try initManager(allocator, &.{listener}, &dispatcher, &stop);
+            defer manager.deinit(allocator);
+            try std.testing.expectEqual(case.threads, manager.threads.items.len);
+            try std.testing.expectEqual(1, manager.capacities.len);
+            try std.testing.expect(!compat_signal.shouldStop());
+            try std.testing.expect(!stop.isStopped());
+        }
+        try std.testing.expect(compat_signal.shouldStop());
+        try std.testing.expect(stop.isStopped());
+        try std.testing.expect(stop.head == null);
     }
-    try std.testing.expect(compat_signal.shouldStop());
-    try std.testing.expect(stop.isStopped());
-}
-
-test "ingress.manager: doh listener with h3 alpn can start on ephemeral port and deinit requests stop" {
-    const allocator = std.testing.allocator;
-    try compat_signal.init();
-    defer compat_signal.deinit();
-    var stop: stop_source.Source = .{};
-    defer stop.deinit();
-
-    var tmp = tmpdir.Tmp.init();
-    defer tmp.deinit();
-
-    const tls_files = try writeListenerTlsFiles(&tmp);
-    defer allocator.free(tls_files.cert_path);
-    defer allocator.free(tls_files.key_path);
-
-    var dispatcher = try makeDummyDispatcher(allocator);
-    defer deinitDummyDispatcher(&dispatcher, allocator);
-
-    const listeners = [_]config.types.Listener{.{
-        .name = "doh3-ok",
-        .protocol = "doh",
-        .address = "127.0.0.1",
-        .port = 0,
-        .tls = .{
-            .cert_file = tls_files.cert_path,
-            .key_file = tls_files.key_path,
-            .min_version = "1.3",
-            .alpn_protocols = &[_][]const u8{"h3"},
-        },
-    }};
-
-    {
-        var manager = try initManager(allocator, listeners[0..], &dispatcher, &stop);
-        defer manager.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 1), manager.threads.items.len);
-        try std.testing.expect(!compat_signal.shouldStop());
-    }
-    try std.testing.expect(compat_signal.shouldStop());
-    try std.testing.expect(stop.isStopped());
-}
-
-test "ingress.manager: doh listener with stream and h3 alpn starts both runtimes" {
-    const allocator = std.testing.allocator;
-    try compat_signal.init();
-    defer compat_signal.deinit();
-    var stop: stop_source.Source = .{};
-    defer stop.deinit();
-
-    var tmp = tmpdir.Tmp.init();
-    defer tmp.deinit();
-
-    const tls_files = try writeListenerTlsFiles(&tmp);
-    defer allocator.free(tls_files.cert_path);
-    defer allocator.free(tls_files.key_path);
-
-    var dispatcher = try makeDummyDispatcher(allocator);
-    defer deinitDummyDispatcher(&dispatcher, allocator);
-
-    const listeners = [_]config.types.Listener{.{
-        .name = "doh-all",
-        .protocol = "doh",
-        .address = "127.0.0.1",
-        .port = 0,
-        .tls = .{
-            .cert_file = tls_files.cert_path,
-            .key_file = tls_files.key_path,
-            .min_version = "1.2",
-            .alpn_protocols = &[_][]const u8{ "h2", "h3" },
-        },
-    }};
-
-    {
-        var manager = try initManager(allocator, listeners[0..], &dispatcher, &stop);
-        defer manager.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 2), manager.threads.items.len);
-        try std.testing.expect(!compat_signal.shouldStop());
-    }
-    try std.testing.expect(compat_signal.shouldStop());
-    try std.testing.expect(stop.isStopped());
-}
-
-test "ingress.manager: doq listener with tls config can start on ephemeral port and deinit requests stop" {
-    const allocator = std.testing.allocator;
-    try compat_signal.init();
-    defer compat_signal.deinit();
-    var stop: stop_source.Source = .{};
-    defer stop.deinit();
-
-    var tmp = tmpdir.Tmp.init();
-    defer tmp.deinit();
-
-    const tls_files = try writeListenerTlsFiles(&tmp);
-    defer allocator.free(tls_files.cert_path);
-    defer allocator.free(tls_files.key_path);
-
-    var dispatcher = try makeDummyDispatcher(allocator);
-    defer deinitDummyDispatcher(&dispatcher, allocator);
-
-    const listeners = [_]config.types.Listener{.{
-        .name = "doq-ok",
-        .protocol = "doq",
-        .address = "127.0.0.1",
-        .port = 0,
-        .tls = .{
-            .cert_file = tls_files.cert_path,
-            .key_file = tls_files.key_path,
-            .min_version = "1.3",
-        },
-    }};
-
-    {
-        var manager = try initManager(allocator, listeners[0..], &dispatcher, &stop);
-        defer manager.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 1), manager.threads.items.len);
-        try std.testing.expect(!compat_signal.shouldStop());
-    }
-    try std.testing.expect(compat_signal.shouldStop());
-    try std.testing.expect(stop.isStopped());
 }
 
 test "ingress.manager: partial startup broadcasts borrowed stop before joining listeners" {

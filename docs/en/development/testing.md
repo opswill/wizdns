@@ -19,7 +19,7 @@ Run tests from the repository root with `zig build`:
 
 ```sh
 # Filter test cases by substring (repeatable, supported by all suites)
-zig build test -Dtest-filter=packet_cache
+zig build test -Dtest-filter=test_packet_store
 
 # Adjust per-suite deadline in seconds (default: 600)
 zig build test-integration -Dtest-timeout=900
@@ -37,7 +37,8 @@ zig build test-all --summary all
 - Every suite executes through `tests/support/core/runner.zig`: each invocation runs tests fresh (reusing compilation cache) and captures `stderr` per test case.
 - Passing or skipped tests print a single summary line; failures, panics, or timeouts print the full stack trace, leak report, captured `stderr`, preserved temporary directory path, and log tails.
 - Temporary directories are deleted automatically on pass/skip and kept on failure. Set `WIZDNS_KEEP_TEST_TMP=1` to keep them on success as well.
-- Set `WIZDNS_TEST_BIN` to override the `wizdns` binary path used by integration suites.
+- Integration tests, network tests and benchmarks run the WizDNS binary from the current build. Only the listener memory ledger uses the separate `probe-listener` step to run an instrumented binary.
+- Repeated `-Dtest-filter` values match any listed substring. An empty selection fails a single suite. For `test-all`, the filter fails only if all five suites have zero matches.
 
 ## 2. Directory Layout
 
@@ -64,6 +65,7 @@ tests/
 
 ### Source Hygiene and Imports
 
+- Name tests after current production behavior and assert it directly. Retire cases, fixtures and name-based exclusions specific to removed features. Base checks for invalid input, resource cleanup and data protection on current configuration or runtime behavior.
 - Prefer `@import("wizdns")` for production exports; when internal symbols are genuinely needed, import only via `@import("wizdns").internals` (registered in `tests/internals/root.zig`). Direct relative imports into `src/...` are forbidden.
 - `src/` must not contain `test` blocks, `std.testing`, `src/**/testing.zig`, `pub const testing`, or `ForTest`/`forTest`/`onlyForTest`/`test_mode` identifiers (enforced by `tests/checks/test_source_boundaries.zig`).
 - Reuse `src/platform/compat` and `tests/support/platform/` for OS primitives; ordinary tests and helpers must not call `std.posix`, `std.os`, or `std.c` directly.

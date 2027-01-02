@@ -35,7 +35,7 @@ test "wire.edns: removal preserves order and transfer survives builder reuse and
     try std.testing.checkAllAllocationFailures(std.testing.allocator, removeAndTransferOptions, .{});
 }
 
-test "protocol.edns: modifyEdns + parseEdnsFromPacket + ECS" {
+test "wire.dns.edns: modifyEdns + parseEdnsFromPacket + ECS" {
     const allocator = std.testing.allocator;
 
     const q = try buildDnsQuery(allocator, 0x1111, "example.com", 1);
@@ -118,11 +118,11 @@ fn cloneEdnsOptions(allocator: std.mem.Allocator) !void {
     try std.testing.expect(opt2.options[0].data.ptr != parsed.options[0].data.ptr);
 }
 
-test "protocol.edns: fromEdns clones metadata and owned options through allocation failure" {
+test "wire.dns.edns: fromEdns clones metadata and owned options through allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneEdnsOptions, .{});
 }
 
-test "protocol.edns: modifyEdns can remove existing EDNS" {
+test "wire.dns.edns: modifyEdns can remove existing EDNS" {
     const allocator = std.testing.allocator;
 
     const q = try buildDnsQuery(allocator, 0x3333, "example.com", 1);
@@ -149,7 +149,7 @@ test "protocol.edns: modifyEdns can remove existing EDNS" {
     try std.testing.expect((try edns.parseEdnsFromPacket(without_edns, allocator)) == null);
 }
 
-test "protocol.edns: builder rejects an oversized OPT without partial output" {
+test "wire.dns.edns: builder rejects an oversized OPT without partial output" {
     const allocator = std.testing.allocator;
     const padding = try allocator.alloc(u8, std.math.maxInt(u16));
 
@@ -166,7 +166,7 @@ test "protocol.edns: builder rejects an oversized OPT without partial output" {
     try std.testing.expectEqual(@as(usize, 0), packet_builder.sections.items.len);
 }
 
-test "protocol.edns: ECS CIDR masks non-octet host bits" {
+test "wire.dns.edns: ECS CIDR masks non-octet host bits" {
     const allocator = std.testing.allocator;
 
     const ipv4 = try edns.EcsOption.fromCidr("1.2.255.255/17", allocator);
@@ -230,7 +230,7 @@ fn appendAdditionalARecord(out: *std.ArrayList(u8), allocator: std.mem.Allocator
     try out.appendSlice(allocator, &[_]u8{ 1, 2, 3, 4 });
 }
 
-test "protocol.edns: OPT name must be root" {
+test "wire.dns.edns: OPT name must be root" {
     const allocator = std.testing.allocator;
 
     const q = try buildDnsQuery(allocator, 0x4444, "example.com", 1);
@@ -242,7 +242,7 @@ test "protocol.edns: OPT name must be root" {
     try std.testing.expectError(error.InvalidEdnsOptName, edns.parseEdnsFromPacket(malformed, allocator));
 }
 
-test "protocol.edns: truncated option fails instead of partial parse" {
+test "wire.dns.edns: truncated option fails instead of partial parse" {
     const allocator = std.testing.allocator;
 
     const q = try buildDnsQuery(allocator, 0x5555, "example.com", 1);
@@ -260,7 +260,7 @@ test "protocol.edns: truncated option fails instead of partial parse" {
     try std.testing.expectError(error.PacketTooShort, edns.udpPayloadSizeFromPacket(truncated));
 }
 
-test "protocol.edns: duplicate OPT records are rejected" {
+test "wire.dns.edns: duplicate OPT records are rejected" {
     const allocator = std.testing.allocator;
 
     const q = try buildDnsQuery(allocator, 0x6666, "example.com", 1);
@@ -276,7 +276,7 @@ test "protocol.edns: duplicate OPT records are rejected" {
     try std.testing.expectError(error.DuplicateEdnsOpt, edns.parseEdnsFromPacket(out.items, allocator));
 }
 
-test "protocol.edns: parser skips non-OPT additional before OPT" {
+test "wire.dns.edns: parser skips non-OPT additional before OPT" {
     const allocator = std.testing.allocator;
 
     const q = try buildDnsQuery(allocator, 0x7777, "example.com", 1);

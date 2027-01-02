@@ -44,7 +44,7 @@ CPU 默认采用 Zig 的选择：本机构建使用本机 CPU，显式交叉目�
 
 ```sh
 zig build test-integration --release=fast -Dcpu=baseline
-zig build test -Dtest-filter=packet_cache
+zig build test -Dtest-filter=test_packet_store
 zig build test-all --summary all
 ```
 

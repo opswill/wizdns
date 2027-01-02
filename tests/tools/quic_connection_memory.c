@@ -132,7 +132,7 @@ static int alpn(SSL *ssl, const uint8_t **out, uint8_t *outlen, const uint8_t *i
   return SSL_select_next_proto((uint8_t **)out,outlen,protocol,sizeof(protocol),in,inlen)==OPENSSL_NPN_NEGOTIATED ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 static SSL_CTX *context_new(int server) {
-  SSL_CTX *ctx=SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
+  SSL_CTX *ctx=SSL_CTX_new(TLS_method());
   assert(ctx);
   if (server) {
     SSL_CTX_set_session_cache_mode(ctx,SSL_SESS_CACHE_OFF);
@@ -1283,7 +1283,7 @@ static size_t ca_configure(Contexts *contexts, CaPath path) {
     assert(der_bytes>0);
     if (i+1<length) peer_der_bytes+=(size_t)der_bytes;
   }
-  assert(SSL_CTX_use_certificate(contexts->server,certs[0])==1 && SSL_CTX_check_private_key(contexts->server)==1);
+  assert(X509_check_private_key(certs[0],key)==1 && SSL_CTX_use_certificate(contexts->server,certs[0])==1);
   for (size_t i=1; i+1<length; ++i) assert(SSL_CTX_add1_chain_cert(contexts->server,certs[i])==1);
   assert(X509_STORE_add_cert(SSL_CTX_get_cert_store(contexts->client),certs[length-1])==1);
   for (size_t i=0; i<length; ++i) X509_free(certs[i]);

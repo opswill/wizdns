@@ -14,9 +14,9 @@
 
 ---
 
-## 快速开始（完整可运行配置）
+## 快速开始
 
-以下为**完整可运行配置**，无需 root 权限或证书文件，同时在本机 `127.0.0.1:5353` 开启 UDP 与 TCP 监听：
+以下配置无需 root 权限或证书文件，同时在本机 `127.0.0.1:5353` 开启 UDP 与 TCP 监听：
 
 ```json
 {
@@ -117,13 +117,13 @@ flowchart TD
 
 ---
 
-## 常见协议示例（完整可运行配置）
+## 常见协议示例
 
-以下各标签页均为**完整可运行配置**（生产常用端口，非 root 测试可将 `address` 改为 `"127.0.0.1"` 并将端口改为 `5353` / `8853` / `8443`；加密协议需先准备对应的 PEM 证书与私钥文件）：
+以下示例使用生产常用端口（非 root 测试可将 `address` 改为 `"127.0.0.1"` 并将端口改为 `5353` / `8853` / `8443`；加密协议需先准备对应的 PEM 证书与私钥文件）：
 
 <!-- tabs:start -->
 
-#### **多协议组合（UDP + DoT + DoH）**
+#### **UDP**
 
 ```json
 {
@@ -134,28 +134,32 @@ flowchart TD
       "protocol": "udp",
       "address": "0.0.0.0",
       "port": 53
-    },
+    }
+  ],
+  "upstreams": [
     {
-      "name": "dot-main",
-      "protocol": "dot",
-      "address": "0.0.0.0",
-      "port": 853,
-      "tls": {
-        "cert_file": "certs/fullchain.pem",
-        "key_file": "certs/privkey.pem",
-        "min_version": "1.2"
+      "server": {
+        "name": "ali-udp-v4",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
       }
-    },
+    }
+  ]
+}
+```
+
+#### **TCP**
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
     {
-      "name": "doh-main",
-      "protocol": "doh",
+      "name": "tcp-main",
+      "protocol": "tcp",
       "address": "0.0.0.0",
-      "port": 443,
-      "tls": {
-        "cert_file": "certs/fullchain.pem",
-        "key_file": "certs/privkey.pem",
-        "alpn_protocols": ["h2", "http/1.1"]
-      }
+      "port": 53
     }
   ],
   "upstreams": [
@@ -312,6 +316,70 @@ flowchart TD
       "tls": {
         "cert_file": "certs/fullchain.pem",
         "key_file": "certs/privkey.pem"
+      }
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "ali-udp-v4",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
+      }
+    }
+  ]
+}
+```
+
+#### **多协议组合（全协议）**
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
+    {
+      "name": "udp-main",
+      "protocol": "udp",
+      "address": "0.0.0.0",
+      "port": 53
+    },
+    {
+      "name": "tcp-main",
+      "protocol": "tcp",
+      "address": "0.0.0.0",
+      "port": 53
+    },
+    {
+      "name": "dot-main",
+      "protocol": "dot",
+      "address": "0.0.0.0",
+      "port": 853,
+      "tls": {
+        "cert_file": "certs/fullchain.pem",
+        "key_file": "certs/privkey.pem",
+        "min_version": "1.2"
+      }
+    },
+    {
+      "name": "doq-main",
+      "protocol": "doq",
+      "address": "0.0.0.0",
+      "port": 853,
+      "tls": {
+        "cert_file": "certs/fullchain.pem",
+        "key_file": "certs/privkey.pem"
+      }
+    },
+    {
+      "name": "doh-main",
+      "protocol": "doh",
+      "address": "0.0.0.0",
+      "port": 443,
+      "tls": {
+        "cert_file": "certs/fullchain.pem",
+        "key_file": "certs/privkey.pem",
+        "alpn_protocols": ["h3", "h2", "http/1.1"]
       }
     }
   ],

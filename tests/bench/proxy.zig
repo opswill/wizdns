@@ -114,7 +114,7 @@ pub const Workload = enum {
                 \\{"match":{"listener":["bench"]},"actions":[{"forward":{"upstream":"pool"}}]}]}]
             ,
             .rewrite_ttl => prefix ++ route ++
-                \\],"response":[{"match":{"answer":{"type":["A"]}},"actions":[{"modify":{"set":{"rdata":{"ttl":7}}}},{"accept":{}}]}]}]
+                \\],"response":[{"match":{"answer":{"type":["A"]}},"actions":[{"modify":{"set":{"ttl":7}}},{"accept":{}}]}]}]
             ,
             .retry_mark, .cache_continue => prefix ++ route ++
                 \\],"response":[{"match":{"rcode":["0"]},"actions":[{"continue":{"mark":"retry"}}]}]},
@@ -122,7 +122,7 @@ pub const Workload = enum {
             ,
             .cache_default => "\"rules\":[]",
             .cache_bypass => prefix ++
-                \\{"match":{"listener":["bench"]},"actions":[{"forward":{"upstream":"local","cache":false}}]}]}]
+                \\{"match":{"listener":["bench"]},"actions":[{"modify":{"set":{"cache":false}}},{"forward":{"upstream":"local"}}]}]}]
             ,
             .cache_time => prefix ++
                 \\{"match":{"time_range":[{"start_time":"00:00","end_time":"12:00"},{"start_time":"11:59","end_time":"00:01"}]},"actions":[{"forward":{"upstream":"local"}}]}]}]

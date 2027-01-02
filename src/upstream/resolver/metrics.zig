@@ -103,6 +103,7 @@ pub const MetricsSnapshot = struct {
     runtime_driver_count: usize = 0,
     runtime_lane_count: usize = 0,
     runtime_last_used_ns: u64 = 0,
+    runtime_idle_ns: u64 = 0,
     runtime_wait: @import("../../runtime/wait_metrics.zig").Snapshot = .{},
     runtime_warm_total: u64 = 0,
     runtime_create_fail_total: u64 = 0,

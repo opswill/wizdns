@@ -10,10 +10,10 @@
 
 | Action | 适用阶段 | 是否终止 | 典型用途 |
 |---|---|---|---|
-| `forward` | 仅请求 | 是 | 将查询转发到指定上游（可选关闭本轮缓存） |
+| `forward` | 仅请求 | 是 | 将查询转发到指定上游 |
 | `reply` | 请求 / 响应 | 是 | 直接本地构造 DNS 应答（显式记录或引用 `hosts` / `zone_file`） |
 | `reject` | 请求 / 响应 | 是 | 拦截查询，返回指定 RCODE（如 `NXDOMAIN`）或静默丢弃 |
-| `modify` | 请求（EDNS）/ 响应（EDNS、RDATA） | 否 | 修改 ECS、IP 或 TTL，随后继续执行同一 `actions` 中的后续动作 |
+| `modify` | 请求 / 响应 | 否 | 设置缓存策略或修改 ECS、IP、TTL，随后继续执行同一 `actions` 中的后续动作 |
 | `continue` | 请求 / 响应 | 否（须在末尾） | 跳出当前规则并携带可选 `mark`，从下一条规则重新匹配 |
 | `accept` | 仅响应 | 是 | 明确接受当前（或经 `modify` 改写后的）上游答复 |
 
@@ -28,8 +28,7 @@
 ```json
 {
   "forward": {
-    "upstream": "cf-doh",
-    "cache": true
+    "upstream": "cf-doh"
   }
 }
 ```
@@ -37,7 +36,6 @@
 | 字段 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
 | `upstream` | `string` | 是 | — | 目标上游名称（必须引用已存在的 `server` 或 `group`） |
-| `cache` | `boolean` | 否 | `true` | `true` 或省略时遵循全局缓存配置；`false` 仅在本轮跳过缓存读、写与刷新 |
 
 ### `reply`（本地应答，请求 / 响应）
 
@@ -142,9 +140,9 @@
 
 ## 进阶动作
 
-### `modify`（改写报文，请求 / 响应，非终止）
+### `modify`（修改报文或缓存策略，请求 / 响应，非终止）
 
-修改 DNS 报文后继续执行同一 `actions` 中的后续动作。常见用法为在请求阶段添加/移除 ECS 后 `forward`，或在响应阶段改写 IP / TTL 后 `accept`。
+设置本轮缓存策略或修改 DNS 报文后继续执行同一 `actions` 中的后续动作。常见用法为在请求阶段添加/移除 ECS 后 `forward`，或在响应阶段改写 IP / TTL 后 `accept`。
 
 <!-- tabs:start -->
 
@@ -178,13 +176,31 @@
 {
   "modify": {
     "set": {
+      "ttl": 60,
       "rdata": {
-        "addr": ["9.9.9.9", "2001:db8::9"],
-        "ttl": 60
+        "addr": ["9.9.9.9", "2001:db8::9"]
       }
     }
   }
 }
+```
+
+#### **每次回源（请求动作链）**
+
+```json
+[
+  { "modify": { "set": { "cache": false } } },
+  { "forward": { "upstream": "cf-doh" } }
+]
+```
+
+#### **只改客户端 TTL，禁止本地缓存（响应动作链）**
+
+```json
+[
+  { "modify": { "set": { "cache": false, "ttl": 60 } } },
+  { "accept": {} }
+]
 ```
 
 <!-- tabs:end -->
@@ -193,8 +209,13 @@
 |---|---|---|---|
 | `set.edns.ecs` | 请求 / 响应 | `string` | CIDR 字符串（如 `1.2.3.0/24`、`2001:db8::/48`），设置或覆盖 ECS |
 | `set.rdata.addr` | **仅响应** | `string[]` | 1–2 个 IP 字面量（IPv4 与 IPv6 每族最多 1 个），按地址族改写 `A`/`AAAA` |
-| `set.rdata.ttl` | **仅响应** | `integer` | 覆盖被修改记录的 TTL（`0`–`2147483647` 秒）；`rdata` 须至少配置 `addr` 或 `ttl` 之一 |
+| `set.cache` | 请求 / 响应 | `boolean` | 请求阶段设为 `false` 跳过本轮缓存读取、写入和刷新。响应阶段设为 `false` 禁止本轮最终答复入库，保留客户端 TTL |
+| `set.ttl` | **仅响应** | `integer` | 覆盖 Answer 中所有普通记录及负响应 Authority 中 SOA 记录的 TTL（0–2147483647 秒），不改 SOA.MINIMUM、Additional 或 OPT |
 | `remove` | 请求 / 响应 | `string[]` | 非空去重路径数组，当前仅支持 `["edns.ecs"]` |
+
+同一动作链以最后一次 `set.cache` 赋值为准。省略时继承已有策略，`true` 不能覆盖全局关闭、请求阶段的禁用或报文本身的缓存限制。命中时不执行响应规则。响应 `reply` 使用自身的记录及 TTL，仍遵守本轮缓存策略。`continue` 丢弃本轮策略。
+
+`set.ttl` 独立于 `rdata.addr`，也会修改 CNAME、TXT 等记录。设为 `0` 会让客户端看到零 TTL，并阻止该报文入库。带 SIG 或 TSIG 的报文拒绝改写。
 
 ### `continue`（跨规则跳转，请求 / 响应，非终止）
 
@@ -241,7 +262,7 @@
 ## 阶段与组合约束
 
 - **数组与位置规则**：`actions` 必须非空，每个元素只能包含**一个**动作键。终止动作（`forward` / `reply` / `reject` / `accept`）与 `continue` 只能出现在**最后一项**，`modify` 不能作为最后一个动作。
-- **阶段边界**：`forward` 仅限请求阶段；`accept` 与 `modify.set.rdata` 仅限响应阶段，越界会在加载时直接报错。
+- **阶段边界**：`forward` 仅限请求阶段；`accept`、`modify.set.ttl` 与 `modify.set.rdata` 仅限响应阶段，越界会在加载时直接报错。
 - **`reject` 互斥**：`rcode` 与 `drop` 严格二选一，且不支持 `"drop": false`。
 - **`modify` 互斥与限制**：至少配置 `set` 或 `remove` 之一；同一 `modify` 中禁止同时 `set.edns.ecs` 与 `remove: ["edns.ecs"]`；`set.rdata.addr` 中 IPv4 与 IPv6 每族最多各 1 个。
 - **`reply` 行为细节**：

@@ -6,11 +6,11 @@
 |---|---|---|
 | [`global.log`](/en/configuration/log.md) | Log level, output destination, and rotation | Runtime logging disabled (config and startup errors still print to the terminal) |
 | [`global.cache`](/en/configuration/cache.md) | Shared DNS answer cache and background refresh | Caching disabled (`{}` also disables it; set `max_entries` or `max_size` to enable) |
-| [`global.metrics`](/en/configuration/metrics.md) | Exposes `/metrics`, `/stats`, and `/health` management endpoints | Management endpoints disabled (`{}` enables them with defaults) |
+| [`global.metrics`](/en/configuration/metrics.md) | Exposes `/metrics` and `/stats` management endpoints | Management endpoints disabled (`{}` enables them with defaults) |
 
 ## Complete configuration: logging, caching, and local monitoring
 
-Below is a **complete, runnable configuration** enabling console `info` logging, a 64 MiB cache, and the local management port (`127.0.0.1:9153`):
+The following configuration enables console `info` logging, a 64 MiB cache, and the local management port (`127.0.0.1:9153`):
 
 ```json
 {
@@ -52,12 +52,13 @@ dig @127.0.0.1 -p 5353 example.com A
 curl http://127.0.0.1:9153/stats
 ```
 
-## Advanced fragment: file rotation, full cache, and monitoring (to merge)
+## Advanced configuration: file rotation, full cache, and monitoring
 
-This is a **fragment to merge**—replace the top-level `global` object in the complete configuration above (it cannot run standalone). Ensure the working directory is writable, and switch `level` back to `info` after debugging.
+The following configuration enables rotated file logging, full cache settings, and local metrics. Ensure the working directory is writable, and switch `level` back to `info` after debugging:
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "log": {
       "level": "debug",
@@ -85,7 +86,25 @@ This is a **fragment to merge**—replace the top-level `global` object in the c
       "refresh_concurrency": 2,
       "refresh_timeout_ms": 100
     }
-  }
+  },
+  "listeners": [
+    {
+      "name": "udp-main",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "ali-udp-v4",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
+      }
+    }
+  ]
 }
 ```
 

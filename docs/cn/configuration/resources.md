@@ -21,9 +21,9 @@
 
 ---
 
-## 快速开始（完整可运行配置）
+## 快速开始
 
-以下为**完整可运行配置**，无需 root 权限、本地文件或远程下载，使用内联 `hosts` 直接答复内网域名，同时用内联 `domain_list` 拦截广告域名：
+以下配置无需 root 权限、本地文件或远程下载，使用内联 `hosts` 直接答复内网域名，同时用内联 `domain_list` 拦截广告域名：
 
 ```json
 {
@@ -209,23 +209,56 @@ flowchart TD
 
 > `reply.resource` 当前仅支持 `hosts` 和 `zone_file` 格式；`zone_file` 支持输出的 RR 类型见 [reply 动作](/cn/configuration/rules/actions.md)。
 
-**待合并配置片段**（放入顶层 `rules[]` 数组中）：
+以下示例引用 `ad-domains` 资源拦截匹配域名：
 
 ```json
 {
-  "name": "match-ad-domains",
-  "request": [
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
     {
-      "match": {
-        "qname": {
-          "resource": ["ad-domains"]
-        }
-      },
-      "actions": [
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "ali-udp-v4",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
+      }
+    }
+  ],
+  "resources": [
+    {
+      "name": "ad-domains",
+      "type": "inline",
+      "format": "domain_list",
+      "source": {
+        "data": ["ads.example.com", "*.tracker.example.com"]
+      }
+    }
+  ],
+  "rules": [
+    {
+      "name": "match-ad-domains",
+      "request": [
         {
-          "reject": {
-            "rcode": "NXDOMAIN"
-          }
+          "match": {
+            "qname": {
+              "resource": ["ad-domains"]
+            }
+          },
+          "actions": [
+            {
+              "reject": {
+                "rcode": "NXDOMAIN"
+              }
+            }
+          ]
         }
       ]
     }
@@ -235,7 +268,7 @@ flowchart TD
 
 ---
 
-## 常见场景示例（完整可运行配置）
+## 常见场景示例
 
 以下各标签页均为**完整配置**，默认监听 `127.0.0.1:5353`。其中 `inline` 与 `local + hosts`（Linux/macOS）可直接运行；`local + zone_file` 需先创建对应文件，使用 `example.com` 的远程模板需替换为真实可访问 URL 与代理地址：
 
@@ -668,7 +701,8 @@ flowchart TD
 - `remote` 首次加载若命中磁盘缓存，会先用缓存启动，再在后台异步拉取最新内容；若无缓存且首次下载失败，启动会中止。
 - **快照与缓存原子性**：下载内容必须通过格式解码与索引构建后才会发布新快照并更新磁盘缓存；无效内容保留旧快照与旧缓存。缓存更新先失效旧条件请求元信息（ETag / Last-Modified），再替换内容；元信息失效失败时保留旧内容，若后续元信息写入失败，下次下载不携带旧条件请求头。
 - **缓存隔离与清理**：磁盘缓存按完整资源名和 URL 隔离。远程更新成功生效且缓存落盘后，会清理该目录中不再被当前配置引用的旧 `.cache` / `.meta` 文件（启动阶段会等待全部资源注册完成后再清理；下载、解析或写盘失败不触发清理）。不同配置的 WizDNS 实例应使用独立 `cache_path`，避免互相清理。
-- **SOCKS5 代理**：`remote.source.proxy` 的 `username` / `password` 必须成对出现或同时省略（各 1~255 UTF-8 字节）。当 `proxy.address` 为域名时，使用 `bootstrap_upstream` 解析（未配置时使用第一个不带 `proxy` 的直连 `upstream.server`）。
+- **域名解析与 SOCKS5 代理**：`remote.source.proxy` 的 `username` / `password` 必须成对出现或同时省略（各 1~255 UTF-8 字节）。当未配置 `proxy` 且 `remote.source.url` 主机为域名，或 `proxy.address` 为域名时，使用 `bootstrap_upstream` 解析（未配置时使用第一个不带 `proxy` 的直连 `upstream.server`）；配置了 IP 形式的 `proxy.address` 时，目标 URL 域名交由 SOCKS5 代理远端解析，无需本地 bootstrap 上游。
+- 直连 IPv4 或 IPv6 地址（如 `http://[::1]:8080/list.txt`）无需解析。若重定向到域名，必须有直连 bootstrap 上游，否则本次下载失败，不会调用系统 DNS。
 - 资源成功加载后会驻留内存供查询使用。修改本地文件或更新远程内容后，需等待自动重载成功或重启 WizDNS 才会生效；新快照发布后会推进缓存的 policy epoch。
 
 ### 格式解析与转义细节

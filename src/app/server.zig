@@ -24,7 +24,7 @@ const SCOPE = "app.server";
 fn deinitUpstreamMap(
     allocator: std.mem.Allocator,
     upstream_map: *std.StringHashMap(upstream.Upstream),
-    bootstrap_name: []const u8,
+    bootstrap_name: ?[]const u8,
 ) void {
     // Phase 1: destroy groups while member servers remain alive.
     var group_it = upstream_map.iterator();
@@ -34,13 +34,16 @@ fn deinitUpstreamMap(
     // Phase 2: destroy non-bootstrap servers while bootstrap_server remains alive for SOCKS5 resolvers.
     var server_it = upstream_map.iterator();
     while (server_it.next()) |entry| {
-        if (entry.value_ptr.* == .server and !std.mem.eql(u8, entry.key_ptr.*, bootstrap_name)) {
+        const is_bootstrap = if (bootstrap_name) |name| std.mem.eql(u8, entry.key_ptr.*, name) else false;
+        if (entry.value_ptr.* == .server and !is_bootstrap) {
             entry.value_ptr.*.deinit(allocator);
         }
     }
     // Phase 3: destroy bootstrap_server last, then release the map.
-    if (upstream_map.getPtr(bootstrap_name)) |boot| {
-        if (boot.* == .server) boot.*.deinit(allocator);
+    if (bootstrap_name) |name| {
+        if (upstream_map.getPtr(name)) |boot| {
+            if (boot.* == .server) boot.*.deinit(allocator);
+        }
     }
     upstream_map.deinit();
 }
@@ -108,29 +111,43 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
         collector.deinit();
     };
 
-    const bootstrap_upstream_idx = if (cfg.bootstrap_upstream) |name|
+    const bootstrap_upstream_idx: ?usize = if (cfg.bootstrap_upstream) |name|
         upstream_factory.findDirectServerIndexByName(&cfg, name) orelse {
             logger.err(SCOPE, "bootstrap_upstream 必须引用不使用 proxy 的 upstream.server: name={s}", .{name});
             return error.InvalidBootstrapUpstream;
         }
+    else if (upstream_factory.findFirstDirectServerIndex(&cfg)) |idx|
+        idx
+    else if (config.validator.requiresBootstrapUpstream(&cfg)) {
+        logger.err(SCOPE, "缺少 bootstrap 上游: 当前配置需要至少一个不使用 proxy 的 upstream.server", .{});
+        return error.NoDirectServerUpstream;
+    } else null;
+    const bootstrap_server_cfg: ?@FieldType(config.types.Upstream, "server") = if (bootstrap_upstream_idx) |idx|
+        cfg.upstreams[idx].server
     else
-        upstream_factory.findFirstDirectServerIndex(&cfg) orelse {
-            logger.err(SCOPE, "缺少 bootstrap 上游: 需要至少一个不使用 proxy 的 upstream.server", .{});
-            return error.NoDirectServerUpstream;
-        };
-    const bootstrap_server_cfg = cfg.upstreams[bootstrap_upstream_idx].server;
+        null;
+    const bootstrap_server_name: ?[]const u8 = if (bootstrap_server_cfg) |boot_cfg| boot_cfg.name else null;
 
-    const default_upstream_name = cfg.default_upstream orelse bootstrap_server_cfg.name;
+    const default_upstream_name = cfg.default_upstream orelse if (bootstrap_server_name) |boot_name|
+        boot_name
+    else switch (cfg.upstreams[0]) {
+        .server => |s| s.name,
+        .group => |g| g.name,
+    };
     if (cfg.default_upstream) |name| {
         logger.info(SCOPE, "配置指定默认上游: name={s}", .{name});
-    } else {
+    } else if (bootstrap_server_name != null) {
         logger.info(SCOPE, "未配置 default_upstream，沿用 bootstrap 上游作为默认上游: name={s}", .{default_upstream_name});
+    } else {
+        logger.info(SCOPE, "未配置 default_upstream 且无 bootstrap 上游，使用第一个 upstream 作为默认上游: name={s}", .{default_upstream_name});
     }
 
     if (cfg.bootstrap_upstream) |name| {
         logger.info(SCOPE, "配置指定 bootstrap 上游: name={s}", .{name});
+    } else if (bootstrap_server_name) |boot_name| {
+        logger.info(SCOPE, "未配置 bootstrap_upstream，使用第一个直连 server: name={s}", .{boot_name});
     } else {
-        logger.info(SCOPE, "未配置 bootstrap_upstream，使用第一个直连 server: name={s}", .{bootstrap_server_cfg.name});
+        logger.info(SCOPE, "当前配置无需 bootstrap 上游，未启用 bootstrap 解析器", .{});
     }
 
     // Build the bootstrap server before its dependents and groups last.
@@ -138,36 +155,34 @@ fn runService(io: std.Io, allocator: std.mem.Allocator, cfg: config.types.Config
     var upstream_map = std.StringHashMap(upstream.Upstream).init(allocator);
     defer {
         if (metrics_collector) |collector| collector.clearUpstreamSources();
-        deinitUpstreamMap(allocator, &upstream_map, bootstrap_server_cfg.name);
+        deinitUpstreamMap(allocator, &upstream_map, bootstrap_server_name);
     }
 
-    // Initialize bootstrap server first so proxied upstreams can borrow its address resolver.
-    const bootstrap_server = blk: {
+    // Initialize bootstrap server first (when present) so proxied upstreams and remote resources can borrow its address resolver.
+    const bootstrap_proxy_resolver = if (bootstrap_server_cfg) |boot_cfg| blk: {
         const serv = try upstream_factory.initServerUpstream(
             io,
             allocator,
-            bootstrap_server_cfg.name,
-            bootstrap_server_cfg.protocol,
-            bootstrap_server_cfg.address,
-            bootstrap_server_cfg.port,
-            bootstrap_server_cfg.tls,
-            bootstrap_server_cfg.proxy,
-            bootstrap_server_cfg.timeout,
-            bootstrap_server_cfg.query_concurrency,
+            boot_cfg.name,
+            boot_cfg.protocol,
+            boot_cfg.address,
+            boot_cfg.port,
+            boot_cfg.tls,
+            boot_cfg.proxy,
+            boot_cfg.timeout,
+            boot_cfg.query_concurrency,
             null,
             &process_stop,
         );
         try upstream_factory.registerOwned(&upstream_map, .{ .server = serv }, metrics_collector);
-        break :blk serv;
-    };
-    logger.info(SCOPE, "bootstrap 上游已初始化: name={s} protocol={s} addr={s}:{d}", .{ bootstrap_server_cfg.name, bootstrap_server_cfg.protocol, bootstrap_server_cfg.address, bootstrap_server_cfg.port });
-
-    const bootstrap_proxy_resolver = bootstrap_server.resolver.proxyAddressResolver();
+        logger.info(SCOPE, "bootstrap 上游已初始化: name={s} protocol={s} addr={s}:{d}", .{ boot_cfg.name, boot_cfg.protocol, boot_cfg.address, boot_cfg.port });
+        break :blk serv.resolver.proxyAddressResolver();
+    } else null;
 
     // Pass 1: instantiate all non-bootstrap servers.
     for (cfg.upstreams, 0..) |up_cfg, up_idx| {
         if (platform.compat.signal.shouldStop()) return error.Interrupted;
-        if (up_idx == bootstrap_upstream_idx) continue;
+        if (bootstrap_upstream_idx != null and up_idx == bootstrap_upstream_idx.?) continue;
 
         if (up_cfg != .server) continue;
         const s = up_cfg.server;

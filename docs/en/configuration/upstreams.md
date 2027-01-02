@@ -17,9 +17,9 @@ Supported upstream protocols:
 
 ---
 
-## Quick start (complete runnable configuration)
+## Quick start
 
-The following **complete runnable configuration** listens on `127.0.0.1:5353`, pairs a direct UDP server with an encrypted DoT server in a `failover` group, and explicitly sets `default_upstream` and `bootstrap_upstream`:
+This configuration listens on `127.0.0.1:5353`, pairs a direct UDP server with an encrypted DoT server in a `failover` group, and explicitly sets `default_upstream` and `bootstrap_upstream`:
 
 ```json
 {
@@ -89,7 +89,7 @@ This should return `status: NOERROR` with A records; if `ali-udp` is unreachable
 flowchart TD
   Q["Query Enters Forwarding"] --> R{"Rule selects upstream?"}
   R -->|"Yes"| T["Target server or group"]
-  R -->|"No"| D["default_upstream (defaults to bootstrap_upstream)"]
+  R -->|"No"| D["default_upstream (defaults to bootstrap_upstream, or first upstream)"]
   D --> T
   T -->|"group (at least 2 servers, no nesting)"| S["Strategy Dispatch (failover / round_robin / race / random / qname_hash / least_inflight / adaptive_score)"]
   T -->|"server"| U["Per-Server Budget (query_concurrency = U, default 64)"]
@@ -165,9 +165,9 @@ Supported strategies:
 
 ---
 
-## Common scenario examples (complete runnable configurations)
+## Common scenario examples
 
-Each tab below is a **complete runnable configuration** listening on `127.0.0.1:5353` (the final proxied tab requires local SOCKS5 proxies listening on ports `1080` and `1081`):
+The examples below listen on `127.0.0.1:5353` (the final proxied tab requires local SOCKS5 proxies listening on ports `1080` and `1081`):
 
 <!-- tabs:start -->
 
@@ -508,9 +508,9 @@ Each tab below is a **complete runnable configuration** listening on `127.0.0.1:
 
 ### Routing and validation rules
 
-- `upstreams` must be an array with at least one direct `server` without `proxy` for bootstrap hostname resolution.
-- Optional `default_upstream` selects the fallback target when no rule matches or `rules[]` is absent; it may reference a `server` or `group`. When omitted, it defaults to `bootstrap_upstream`.
-- Optional `bootstrap_upstream` resolves SOCKS5 control-plane hostnames (`server.proxy.address`, proxy-returned UDP relay hostnames, and remote resource `proxy.address`). It must reference a direct `server` without `proxy`, **never a `group`**. When omitted, WizDNS uses the first direct `server` without `proxy`.
+- `upstreams` must be an array with at least one upstream. When the configuration has a SOCKS5 proxy that requires hostname resolution (a domain `proxy.address`, or a proxied `udp`/`doq`/`h3`-capable `doh` server that may use UDP association) or a remote resource that requires hostname resolution (direct download with a domain URL host, or remote `proxy.address` as a domain), at least one direct `server` without `proxy` is required as the bootstrap upstream.
+- Optional `default_upstream` selects the fallback target when no rule matches or `rules[]` is absent; it may reference a `server` or `group`. When omitted, it defaults to `bootstrap_upstream`, or the first configured upstream when no direct bootstrap upstream is present.
+- Optional `bootstrap_upstream` resolves control-plane hostnames (`server.proxy.address`, proxy-returned UDP relay hostnames, remote resource `proxy.address`, and remote resource URL hostnames on direct downloads). It must reference a direct `server` without `proxy`, **never a `group`**. When omitted, WizDNS uses the first direct `server` without `proxy`; if no bootstrap resolution is needed, a direct `server` is not required.
 - Every upstream `name` (`server` and `group`) must be globally unique.
 - `upstreams[*].server.address` accepts only IPv4/IPv6 literals, not hostnames.
 - `udp` / `tcp` upstreams do not accept `tls` (must be omitted or `null`). For `dot` / `doh` / `doq`, omitting `tls` generates secure defaults.
@@ -557,7 +557,7 @@ Actual concurrency also depends on remote stream limits and connection readiness
 
 ## Common errors
 
-- **Missing direct bootstrap upstream**: Every `server` has `proxy` set, or `bootstrap_upstream` references a `group` or a proxied `server`.
+- **Missing direct bootstrap upstream**: A SOCKS5 proxy (domain proxy or UDP-capable proxied protocol) or remote resource requires hostname resolution while every `server` has `proxy` set, or `bootstrap_upstream` references a `group` or a proxied `server`.
 - **Duplicate names**: `server.name` and `group.name` conflict.
 - **Hostname as server address**: `server.address` accepts only IPv4/IPv6 literals.
 - **Unexpected `tls` on plain protocols**: Setting a non-null `tls` object on `udp` / `tcp`.

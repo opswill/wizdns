@@ -246,7 +246,7 @@ test "observability.metrics_format: formatters include upstream metrics" {
         .runtime_generation = 2,
         .runtime_driver_count = 1,
         .runtime_lane_count = 1,
-        .runtime_last_used_ns = 5 * std.time.ns_per_s,
+        .runtime_idle_ns = 5 * std.time.ns_per_s,
         .runtime_warm_total = 1,
         .runtime_create_fail_total = 0,
         .runtime_pressure_count = 3,
@@ -286,10 +286,12 @@ test "observability.metrics_format: formatters include upstream metrics" {
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_requests_total{upstream=\"cloudflare-doh\",protocol=\"doh2\"} 12") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_circuit_state{upstream=\"cloudflare-doh\"} 1") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_connection_reuse_total{upstream=\"cloudflare-doh\"} 8") != null);
+    try std.testing.expect(std.mem.find(u8, prom.list.items, "# HELP wizdns_upstream_runtime_state Upstream runtime state (0=cold, 1=warm, 2=hot, 3=draining)\n") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_runtime_state{upstream=\"cloudflare-doh\"} 1") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_runtime_generation{upstream=\"cloudflare-doh\"} 2") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_runtime_driver_count{upstream=\"cloudflare-doh\"} 1") != null);
-    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_runtime_last_used_seconds{upstream=\"cloudflare-doh\"} 5.000000") != null);
+    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_runtime_inflight") == null);
+    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_runtime_idle_seconds{upstream=\"cloudflare-doh\"} 5.000000") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_runtime_pressure_count{upstream=\"cloudflare-doh\"} 3") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_lane_queue_wait_seconds_count{upstream=\"cloudflare-doh\"} 1") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_upstream_lane_completion_latency_seconds_count{upstream=\"cloudflare-doh\"} 2") != null);
@@ -309,6 +311,7 @@ test "observability.metrics_format: formatters include upstream metrics" {
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_resource_build_peak_bytes{resource_name=\"geoip-cn\"} 8192") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_resource_reload_overlap_bytes{resource_name=\"geoip-cn\"} 6144") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_process_open_fds 48") != null);
+    try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_process_fd_utilization 0.0468\n") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_process_threads 97") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_process_peak_resident_memory_bytes 134217728\n") != null);
     try std.testing.expect(std.mem.find(u8, prom.list.items, "wizdns_logger_queue_capacity 128") != null);
@@ -338,12 +341,12 @@ test "observability.metrics_format: formatters include upstream metrics" {
     const upstream_json = parsed.value.object.get("upstreams").?.object.get("cloudflare-doh").?.object;
     const runtime = upstream_json.get("runtime").?.object;
     try std.testing.expectEqual(@as(i64, 2), upstream_json.get("inflight").?.integer);
-    try std.testing.expectEqual(upstream_json.get("inflight").?.integer, runtime.get("inflight").?.integer);
+    try std.testing.expect(runtime.get("inflight") == null);
     try std.testing.expectEqualStrings("warm", runtime.get("state").?.string);
     try std.testing.expectEqual(@as(i64, 2), runtime.get("generation").?.integer);
     try std.testing.expectEqual(@as(i64, 1), runtime.get("driver_count").?.integer);
     try std.testing.expectEqual(@as(i64, 1), runtime.get("lane_count").?.integer);
-    try std.testing.expectEqual(@as(f64, 5), runtime.get("last_used_seconds").?.float);
+    try std.testing.expectEqual(@as(f64, 5), runtime.get("idle_seconds").?.float);
     try std.testing.expectEqual(@as(i64, 1), runtime.get("warm_total").?.integer);
     try std.testing.expectEqual(@as(i64, 0), runtime.get("create_fail_total").?.integer);
     try std.testing.expectEqual(@as(i64, 3), runtime.get("pressure_count").?.integer);

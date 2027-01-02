@@ -13,8 +13,7 @@ pub fn isValidLogLevel(s: []const u8) bool {
     return std.mem.eql(u8, s, "debug") or
         std.mem.eql(u8, s, "info") or
         std.mem.eql(u8, s, "warn") or
-        std.mem.eql(u8, s, "error") or
-        std.mem.eql(u8, s, "err");
+        std.mem.eql(u8, s, "error");
 }
 
 pub fn isValidUpstreamStrategy(s: []const u8) bool {
@@ -314,11 +313,19 @@ pub const EdnsValueMatch = struct {
 pub const ModifyAction = struct {
     set: ?ModifySet = null,
     remove: ?ModifyRemove = null,
+
+    pub fn editsPacket(self: ModifyAction) bool {
+        if (self.remove != null) return true;
+        const set = self.set orelse return false;
+        return set.edns != null or set.rdata != null or set.ttl != null;
+    }
 };
 
 pub const ModifySet = struct {
     edns: ?EdnsSet = null,
     rdata: ?RdataModify = null,
+    ttl: ?u32 = null,
+    cache: ?bool = null,
 };
 
 pub const EdnsSet = struct {
@@ -330,8 +337,7 @@ pub const ModifyRemove = struct {
 };
 
 pub const RdataModify = struct {
-    addr: ?[]const []const u8 = null,
-    ttl: ?u32 = null,
+    addr: []const []const u8,
 };
 
 /// An omitted record name inherits the question name.
@@ -359,7 +365,7 @@ pub const ContinueAction = struct {
 };
 
 pub const Action = union(enum) {
-    forward: struct { upstream: []const u8, cache: bool = true },
+    forward: struct { upstream: []const u8 },
     reply: ReplyAction,
     reject: struct {
         rcode: ?[]const u8 = null,
@@ -380,7 +386,7 @@ pub const Action = union(enum) {
     pub fn isValidInRequest(self: Action) bool {
         return switch (self) {
             .forward, .reply, .reject, .@"continue" => true,
-            .modify => |modify| modify.set == null or modify.set.?.rdata == null,
+            .modify => |modify| if (modify.set) |set| set.rdata == null and set.ttl == null else true,
             .accept => false,
         };
     }

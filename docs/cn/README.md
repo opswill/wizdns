@@ -12,7 +12,7 @@ WizDNS 是基于 Zig 构建的跨平台、多协议 DNS 代理服务器，支持
 | 加密客户端到 WizDNS 的连接 | [监听器配置](/cn/configuration/listeners.md) — 配置证书与 DoT、DoH（H1/H2/H3）或 DoQ |
 | 加密上游、走代理或做容灾/竞速 | [上游配置](/cn/configuration/upstreams.md) — 协议、SOCKS5 代理与 7 种上游组策略 |
 | 按域名分流、去广告或覆写内网域名 | [场景示例](/cn/examples.md) — 完整模板，配合[规则总览](/cn/configuration/rules/overview.md)与[资源配置](/cn/configuration/resources.md) |
-| 降低延迟并观测命中与回源 | [缓存配置](/cn/configuration/cache.md)与[监控配置](/cn/configuration/metrics.md)（`/metrics`、`/stats`、`/health`） |
+| 降低延迟并观测命中与回源 | [缓存配置](/cn/configuration/cache.md)与[监控配置](/cn/configuration/metrics.md)（`/metrics`、`/stats`） |
 | 排查超时、回源异常或走错上游 | [日志配置](/cn/configuration/log.md)与[规则示例及常见错误](/cn/configuration/rules/examples.md) |
 
 ## 查询如何经过 WizDNS

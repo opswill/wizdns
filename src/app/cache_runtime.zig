@@ -38,12 +38,12 @@ pub const CacheRuntime = struct {
             if (c.stale_ttl != null or c.prefetch_threshold != null)
                 runtime.refresh_concurrency = c.refresh_concurrency orelse limits.DEFAULT_REFRESH_CONCURRENCY;
         }
-        if (metrics_collector) |collector| collector.cache = runtime.store;
+        if (metrics_collector) |collector| collector.attachCache(runtime.store);
         return runtime;
     }
 
     pub fn deinit(self: *CacheRuntime) void {
-        if (self.metrics_collector) |collector| collector.cache = null;
+        if (self.metrics_collector) |collector| collector.detachCache();
         if (self.store) |store| {
             const stats = store.stats();
             logger.info(SCOPE, "DNS cache: hits={d} misses={d} hit_rate={d:.2}% entries={d} total_bytes={d}", .{

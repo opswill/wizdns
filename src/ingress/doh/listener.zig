@@ -32,8 +32,8 @@ const MetricsRuntimeCtx = struct {
         var ingress = queue_stats.ingress;
         var result = queue_stats.result;
 
-        ingress.peak = runtime_metrics.observePeak(&ctx.ingress_peak, ingress.depth);
-        result.peak = runtime_metrics.observePeak(&ctx.result_peak, result.depth);
+        ingress.peak = @max(ingress.peak, runtime_metrics.observePeak(&ctx.ingress_peak, ingress.depth));
+        result.peak = @max(result.peak, runtime_metrics.observePeak(&ctx.result_peak, result.depth));
 
         var snapshot_value = metrics_lib.fromRuntimeMetricsSnapshotWithQueues(
             ctx.runtime.snapshot(.{}),

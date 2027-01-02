@@ -75,6 +75,7 @@ const ServerLoop = struct {
     stop_object: ?owner_loop.ObjectId = null,
     stop_watch: ?owner_loop.WatchId = null,
     active: usize = 0,
+    rejected_connections: u64 = 0,
     accept_backoff_until_ns: ?u64 = null,
     stats: runtime_common.stream_stats.StreamPollerStats = .{},
 
@@ -255,6 +256,12 @@ const ServerLoop = struct {
 
     fn admitClient(self: *ServerLoop, client_sock: compat_socket.socket_t) void {
         if (self.active >= METRICS_QUERY_CONCURRENCY) {
+            self.rejected_connections += 1;
+            logger.warn(SCOPE, "metrics HTTP 连接达到并发上限，拒绝新连接: active={d} limit={d} rejected_total={d}", .{
+                self.active,
+                METRICS_QUERY_CONCURRENCY,
+                self.rejected_connections,
+            });
             compat_socket.close(client_sock);
             return;
         }

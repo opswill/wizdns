@@ -10,10 +10,10 @@ Ordered from most common to advanced:
 
 | Action | Allowed phases | Terminates? | Typical use |
 |---|---|---|---|
-| `forward` | Request only | Yes | Forward the query to a named upstream (with optional per-step cache bypass) |
+| `forward` | Request only | Yes | Forward the query to a named upstream |
 | `reply` | Request / Response | Yes | Build a local DNS answer directly (explicit RRs or `hosts` / `zone_file` resource) |
 | `reject` | Request / Response | Yes | Block the query with a specified RCODE (such as `NXDOMAIN`) or drop silently |
-| `modify` | Request (EDNS) / Response (EDNS, RDATA) | No | Edit ECS, IPs, or TTL, then continue to the next action in the same `actions` array |
+| `modify` | Request / response | No | Set cache policy or edit ECS, addresses or TTLs, then continue to the next action in the same `actions` array |
 | `continue` | Request / Response | No (must be last) | Leave the current rule with an optional `mark` and resume matching at the next rule |
 | `accept` | Response only | Yes | Explicitly accept the current (or `modify`-edited) upstream answer |
 
@@ -28,8 +28,7 @@ Forward the query to a named upstream (`server` or `group`):
 ```json
 {
   "forward": {
-    "upstream": "cf-doh",
-    "cache": true
+    "upstream": "cf-doh"
   }
 }
 ```
@@ -37,7 +36,6 @@ Forward the query to a named upstream (`server` or `group`):
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `upstream` | `string` | Yes | — | Target upstream name (must reference an existing `server` or `group`) |
-| `cache` | `boolean` | No | `true` | Omit or set `true` to follow global cache settings; set `false` to skip cache reads, writes, and refreshes for this step |
 
 ### `reply` (local answer, request / response)
 
@@ -142,9 +140,9 @@ Return a specified RCODE or silently drop:
 
 ## Advanced actions
 
-### `modify` (edit DNS message, request / response, non-terminal)
+### `modify` (edit message or cache policy, request / response, non-terminal)
 
-Edit the DNS message and continue executing subsequent actions in the same `actions` array. Commonly used to add/strip ECS before `forward` in the request phase, or rewrite IPs/TTL before `accept` in the response phase.
+Set the cache policy for this step or edit the DNS message, then continue executing subsequent actions in the same `actions` array. Commonly used to add/strip ECS before `forward` in the request phase, or rewrite IPs/TTL before `accept` in the response phase.
 
 <!-- tabs:start -->
 
@@ -178,13 +176,31 @@ Edit the DNS message and continue executing subsequent actions in the same `acti
 {
   "modify": {
     "set": {
+      "ttl": 60,
       "rdata": {
-        "addr": ["9.9.9.9", "2001:db8::9"],
-        "ttl": 60
+        "addr": ["9.9.9.9", "2001:db8::9"]
       }
     }
   }
 }
+```
+
+#### **Always query upstream (request actions)**
+
+```json
+[
+  { "modify": { "set": { "cache": false } } },
+  { "forward": { "upstream": "cf-doh" } }
+]
+```
+
+#### **Set client TTL and prevent local storage (response actions)**
+
+```json
+[
+  { "modify": { "set": { "cache": false, "ttl": 60 } } },
+  { "accept": {} }
+]
 ```
 
 <!-- tabs:end -->
@@ -193,8 +209,13 @@ Edit the DNS message and continue executing subsequent actions in the same `acti
 |---|---|---|---|
 | `set.edns.ecs` | Request / Response | `string` | CIDR string (such as `1.2.3.0/24` or `2001:db8::/48`) to set or replace ECS |
 | `set.rdata.addr` | **Response only** | `string[]` | 1–2 IP literals (at most one IPv4 and one IPv6) rewriting `A`/`AAAA` by address family |
-| `set.rdata.ttl` | **Response only** | `integer` | Override modified records' TTL (`0`–`2147483647` seconds); `rdata` requires at least one of `addr` or `ttl` |
+| `set.cache` | Request / response | `boolean` | Request `false` bypasses reads, writes and refresh for this step. Response `false` prevents storage of the final answer without changing its TTL |
+| `set.ttl` | **Response only** | `integer` | Set TTL (0–2147483647 seconds) on all ordinary Answer records and Authority SOA records in negative responses. Leaves SOA.MINIMUM, Additional and OPT unchanged |
 | `remove` | Request / Response | `string[]` | Non-empty unique array of paths; currently supports only `["edns.ecs"]` |
+
+The last `set.cache` assignment in each action chain wins. Omission inherits the current policy. A value of `true` cannot override a disabled global cache, a request bypass or packet eligibility checks. Hits skip response rules. Response `reply` builds its own records and TTLs while honoring this step’s cache policy. A `continue` discards the policy.
+
+`set.ttl` applies independently of `rdata.addr`, including to CNAME and TXT records. Zero TTL reaches clients and prevents storage of the edited answer. Edits to messages carrying SIG or TSIG fail.
 
 ### `continue` (hand off to next rule, request / response, non-terminal)
 
@@ -241,7 +262,7 @@ Explicitly accept the current upstream response (including edits from earlier `m
 ## Phase and chaining rules
 
 - **Array and position rules**: `actions` must be non-empty, and each element object must contain **exactly one** action key. Terminal actions (`forward` / `reply` / `reject` / `accept`) and `continue` must be the **last** element; `modify` cannot be last.
-- **Phase boundaries**: `forward` is valid only in `request`; `accept` and `modify.set.rdata` are valid only in `response`. Violations fail config validation.
+- **Phase boundaries**: `forward` is valid only in `request`; `accept`, `modify.set.ttl` and `modify.set.rdata` are valid only in `response`. Violations fail config validation.
 - **`reject` mutual exclusion**: Specify either `rcode` or `"drop": true`, never both; `"drop": false` is invalid.
 - **`modify` constraints**: Specify at least one of `set` or `remove`; do not simultaneously `set.edns.ecs` and `remove: ["edns.ecs"]` in the same action; `set.rdata.addr` accepts at most one IPv4 and one IPv6 address.
 - **`reply` details**:

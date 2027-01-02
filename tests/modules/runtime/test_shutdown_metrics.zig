@@ -58,3 +58,25 @@ test "runtime.metrics: counters and queue snapshot are reported atomically" {
     try std.testing.expectEqual(@as(usize, 2), snapshot.queue.dropped);
     try std.testing.expectEqual(@as(usize, 8), snapshot.queue.max_len);
 }
+
+test "runtime.metrics: shared queue preserves combined peak after draining" {
+    const SharedQueue = wizdns.runtime.shared_queue.Queue(u32);
+    var storage = try SharedQueue.Storage.init(std.testing.allocator, 8);
+    defer storage.deinit();
+    var q1 = SharedQueue.init(&storage);
+    defer q1.deinit();
+    var q2 = SharedQueue.init(&storage);
+    defer q2.deinit();
+
+    _ = try q1.pushBatch(&.{ 1, 2, 3 });
+    _ = try q2.pushBatch(&.{ 4, 5 });
+    var out: [8]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), q1.drainTo(&out));
+    try std.testing.expectEqual(@as(usize, 2), q2.drainTo(&out));
+
+    var combined: metrics.QueueMetrics = .{};
+    combined.addActivity(q1.queueStats());
+    combined.addActivity(q2.queueStats());
+    try std.testing.expectEqual(@as(usize, 0), combined.depth);
+    try std.testing.expectEqual(@as(usize, 5), combined.peak);
+}

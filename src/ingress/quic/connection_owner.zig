@@ -132,7 +132,7 @@ pub fn Owner(comptime Params: type) type {
                 var it = self.connections.iterator();
                 while (it.next()) |conn| {
                     conn.pending_packet = .{};
-                    conn.markClosed();
+                    @import("connection_loop.zig").markClosed(conn, .stopping);
                 }
                 self.deadlines.clear();
                 self.writes.clear();
@@ -151,7 +151,7 @@ pub fn Owner(comptime Params: type) type {
                     .live => |conn| {
                         logger.warn(Params.scope, "QUIC send failed: owner={d} error={s}", .{ self.connections.id, @errorName(packet.failure) });
                         conn.pending_packet = .{};
-                        conn.markClosed();
+                        @import("connection_loop.zig").markClosed(conn, .write_error);
                     },
                     .pending, .retiring => {},
                 };

@@ -114,19 +114,19 @@ const ForwardStepInput = struct {
     policy_epoch: u64,
 };
 
-fn noteStartMetrics(input: StartInput, qname: []const u8, qtype: u16) void {
+fn noteStartMetrics(input: StartInput, listener_idx: ?usize, qname: []const u8, qtype: u16) void {
     if (!input.record_client_metrics) return;
     if (metrics_registry.metricsCollector()) |collector| {
-        collector.noteRequest(input.listener_name, input.source_addr, qtype);
+        collector.noteRequestByIndex(listener_idx, input.source_addr, qtype);
         collector.observeRequestSize(input.query_packet.len);
         collector.observeDomainSampled(qname);
     }
 }
 
-fn noteDurationMetrics(listener_name: ?[]const u8, started_ns: u64) void {
+fn noteDurationMetrics(listener_idx: ?usize, started_ns: u64) void {
     if (started_ns == 0) return;
     if (metrics_registry.metricsCollector()) |collector| {
-        collector.observeRequestDuration(listener_name, platform.compat.time.monotonicNs() -| started_ns);
+        collector.observeRequestDurationByIndex(listener_idx, platform.compat.time.monotonicNs() -| started_ns);
     }
 }
 
@@ -151,7 +151,7 @@ pub const Operation = struct {
     refresh: ?*refresh_queue.RefreshRequest = null,
     continue_count: usize = 0,
     metrics_started_ns: u64 = 0,
-    metrics_listener_name: ?[]const u8 = null,
+    metrics_listener_idx: ?usize = null,
     record_client_metrics: bool = true,
     metrics_recorded: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
@@ -401,7 +401,7 @@ pub const Operation = struct {
             std.ascii.lowerString(lower_name_buf[0..parsed.name.len], parsed.name)
         else
             parsed.name;
-        noteStartMetrics(input, normalized_name, parsed.qtype);
+        noteStartMetrics(input, self.metrics_listener_idx, normalized_name, parsed.qtype);
         const edns_opt = parsed.opt.view(input.query_packet);
         if (edns_opt) |opt| {
             if (input.udp_payload_size) |size| size.* = @max(512, opt.udp_size);
@@ -594,12 +594,11 @@ pub const Operation = struct {
                                     }
 
                                     var final_body = ResponseBody.moveFrom(&body);
-                                    var final_effective_rcode = upstream_effective_rcode;
+                                    // ECS, address and TTL edits preserve the validated extended RCODE.
                                     if (response_eval.modified_packet) |modified| {
                                         final_body.deinit();
                                         final_body = ResponseBody.allocatorOwned(owned.allocator, modified);
                                         layout = null;
-                                        final_effective_rcode = response_eval.effective_rcode.?;
                                         response_eval.modified_packet = null;
                                     }
 
@@ -619,7 +618,7 @@ pub const Operation = struct {
                                         .reply_response => |response| {
                                             response_eval.action = null;
                                             final_body.deinit();
-                                            response_commit.storeFinal(d, &owned, response, null, self.refresh, self.request_id[0..]);
+                                            response_commit.storeFinal(d, &owned, response_eval.cache_allowed, response, null, self.refresh, self.request_id[0..]);
                                             self.noteFinalPacket(owned.listener_name, response);
                                             query_metrics.logCompletion(self.request_id[0..], owned.name, owned.qtype, "reply", owned.target_name, response.len);
                                             break :blk .{ .final_response = .{ .body = ResponseBody.allocatorOwned(owned.allocator, response) } };
@@ -631,7 +630,7 @@ pub const Operation = struct {
                                         },
                                     };
 
-                                    response_commit.accept(d, final_body.slice(), layout, final_effective_rcode, &owned, self.refresh, self.request_id[0..], self.record_client_metrics);
+                                    response_commit.accept(d, final_body.slice(), layout, upstream_effective_rcode, &owned, response_eval.cache_allowed, self.refresh, self.request_id[0..], self.record_client_metrics, self.metrics_listener_idx);
                                     break :blk .{ .final_response = .{ .body = final_body } };
                                 } else |err| {
                                     body.deinit();
@@ -639,7 +638,7 @@ pub const Operation = struct {
                                 }
                             }
                         }
-                        response_commit.accept(d, body.slice(), layout, upstream_effective_rcode, &owned, self.refresh, self.request_id[0..], self.record_client_metrics);
+                        response_commit.accept(d, body.slice(), layout, upstream_effective_rcode, &owned, true, self.refresh, self.request_id[0..], self.record_client_metrics, self.metrics_listener_idx);
                     }
                 }
                 break :blk .{ .final_response = .{ .body = body } };
@@ -749,23 +748,35 @@ pub const Operation = struct {
 
     fn beginMetrics(self: *Operation, listener_name: ?[]const u8, record_client_metrics: bool) void {
         self.record_client_metrics = record_client_metrics;
-        self.metrics_started_ns = if (record_client_metrics and metrics_registry.metricsCollector() != null) platform.compat.time.monotonicNs() else 0;
-        self.metrics_listener_name = listener_name;
+        if (record_client_metrics) {
+            if (metrics_registry.metricsCollector()) |collector| {
+                self.metrics_started_ns = platform.compat.time.monotonicNs();
+                self.metrics_listener_idx = collector.resolveListenerIndex(listener_name);
+            } else {
+                self.metrics_started_ns = 0;
+                self.metrics_listener_idx = null;
+            }
+        } else {
+            self.metrics_started_ns = 0;
+            self.metrics_listener_idx = null;
+        }
         self.metrics_recorded.store(false, .release);
     }
 
     fn noteFinalPacket(self: *const Operation, listener_name: ?[]const u8, response_packet: []const u8) void {
+        _ = listener_name;
         const header = dns_packet.parseHeader(response_packet) catch return;
-        self.noteFinalResponse(listener_name, response_packet.len, header.rcode);
+        self.noteFinalResponse(null, response_packet.len, header.rcode);
     }
 
     fn noteFinalResponse(self: *const Operation, listener_name: ?[]const u8, response_size: usize, effective_rcode: u16) void {
-        if (self.record_client_metrics) query_metrics.noteFinalResponse(listener_name, response_size, effective_rcode);
+        _ = listener_name;
+        if (self.record_client_metrics) query_metrics.noteFinalResponseByIndex(self.metrics_listener_idx, response_size, effective_rcode);
     }
 
     fn recordDuration(self: *Operation) void {
         if (self.metrics_recorded.swap(true, .acq_rel)) return;
-        noteDurationMetrics(self.metrics_listener_name, self.metrics_started_ns);
+        noteDurationMetrics(self.metrics_listener_idx, self.metrics_started_ns);
     }
 
     fn resetUpstream(self: *Operation) void {

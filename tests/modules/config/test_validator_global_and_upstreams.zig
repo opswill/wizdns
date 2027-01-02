@@ -199,6 +199,13 @@ test "config.validator: log level must be supported" {
     };
 
     try std.testing.expectError(error.InvalidLogLevel, config.validator.validate(&cfg, allocator));
+
+    const cfg_err_alias = config.types.Config{
+        .global = .{ .log = .{ .level = "err" } },
+        .listeners = &[_]config.types.Listener{minimalListener(53574)},
+        .upstreams = &[_]config.types.Upstream{upstreamServer("u1", "127.0.0.1", 53)},
+    };
+    try std.testing.expectError(error.InvalidLogLevel, config.validator.validate(&cfg_err_alias, allocator));
 }
 
 test "config.validator: log rotate max_size and max_files must be positive" {

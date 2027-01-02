@@ -115,7 +115,7 @@ fn validateAddrResourceRefs(
 }
 
 fn validateRdataModify(actions_path: []const u8, action_index: usize, rdata: types.RdataModify) !void {
-    const addrs = rdata.addr orelse return;
+    const addrs = rdata.addr;
     if (addrs.len == 0) {
         reportError(actions_path, "modify.set.rdata.addr 不能为空数组", .{});
         return error.InvalidRdataModify;

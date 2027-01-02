@@ -11,7 +11,7 @@ const SuccessCase = struct {
     content: []const u8,
     expect_set_edns_ecs: ?[]const u8 = null,
     expect_set_rdata_addr: ?[]const u8 = null,
-    expect_set_rdata_ttl: ?u32 = null,
+    expect_set_ttl: ?u32 = null,
     expect_remove_edns_ecs: bool = false,
     response_phase: bool = false,
 };
@@ -51,7 +51,7 @@ test "config.loader: modify action matrix covers valid set/remove combinations" 
             .name = "set rdata and remove edns ecs",
             .content = @embedFile("fixtures/modify_matrix/valid_set_rdata_and_remove.json"),
             .expect_set_rdata_addr = "5.6.7.8",
-            .expect_set_rdata_ttl = 120,
+            .expect_set_ttl = 120,
             .expect_remove_edns_ecs = true,
             .response_phase = true,
         },
@@ -60,7 +60,7 @@ test "config.loader: modify action matrix covers valid set/remove combinations" 
             .content = @embedFile("fixtures/modify_matrix/valid_set_edns_and_rdata.json"),
             .expect_set_edns_ecs = "2001:db8::/48",
             .expect_set_rdata_addr = "9.9.9.9",
-            .expect_set_rdata_ttl = 60,
+            .expect_set_ttl = 60,
             .response_phase = true,
         },
     };
@@ -89,15 +89,13 @@ test "config.loader: modify action matrix covers valid set/remove combinations" 
         if (case.expect_set_rdata_addr) |expected_addr| {
             try std.testing.expect(modify.set != null);
             try std.testing.expect(modify.set.?.rdata != null);
-            try std.testing.expect(modify.set.?.rdata.?.addr != null);
-            try std.testing.expectEqual(@as(usize, 1), modify.set.?.rdata.?.addr.?.len);
-            try std.testing.expectEqualStrings(expected_addr, modify.set.?.rdata.?.addr.?[0]);
+            try std.testing.expectEqual(@as(usize, 1), modify.set.?.rdata.?.addr.len);
+            try std.testing.expectEqualStrings(expected_addr, modify.set.?.rdata.?.addr[0]);
         }
 
-        if (case.expect_set_rdata_ttl) |expected_ttl| {
+        if (case.expect_set_ttl) |expected_ttl| {
             try std.testing.expect(modify.set != null);
-            try std.testing.expect(modify.set.?.rdata != null);
-            try std.testing.expectEqual(@as(?u32, expected_ttl), modify.set.?.rdata.?.ttl);
+            try std.testing.expectEqual(@as(?u32, expected_ttl), modify.set.?.ttl);
         }
 
         if (case.expect_remove_edns_ecs) {

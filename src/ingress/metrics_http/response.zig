@@ -7,7 +7,6 @@ const metrics_format = @import("../../observability/metrics_format.zig");
 const metrics_format_json = @import("../../observability/metrics_format_json.zig");
 
 pub const Route = enum {
-    health,
     metrics,
     stats,
     not_found,
@@ -41,7 +40,6 @@ pub fn parseRequestPath(request: []const u8) ![]const u8 {
 }
 
 pub fn routeForPath(path: []const u8) Route {
-    if (std.mem.eql(u8, path, "/health")) return .health;
     if (std.mem.eql(u8, path, "/metrics")) return .metrics;
     if (std.mem.eql(u8, path, "/stats")) return .stats;
     return .not_found;
@@ -69,7 +67,6 @@ pub fn prepareResponse(
     };
 
     switch (routeForPath(path)) {
-        .health => try appendPlainResponse(&writer, 200, "OK", "{\"status\":\"ok\"}", "application/json", ""),
         .not_found => try appendPlainResponse(&writer, 404, "Not Found", "{\"error\":\"not_found\"}", "application/json", ""),
         .metrics, .stats => |route| {
             var snapshot = collector.snapshot(allocator) catch |err| {
@@ -83,7 +80,7 @@ pub fn prepareResponse(
             var body_writer = BufferWriter{ .allocator = allocator, .buffer = &body };
             if (route == .metrics) {
                 try metrics_format.formatPrometheus(snapshot, &body_writer);
-                try appendPlainResponse(&writer, 200, "OK", body.items, "text/plain; version=0.0.4", "");
+                try appendPlainResponse(&writer, 200, "OK", body.items, "text/plain; version=0.0.4; charset=utf-8", "");
             } else {
                 try metrics_format_json.formatJson(snapshot, &body_writer);
                 try appendPlainResponse(&writer, 200, "OK", body.items, "application/json", "");

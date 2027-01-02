@@ -62,8 +62,8 @@ fn writeProcessMetrics(writer: anytype, process: anytype) !void {
     try writePromHeader(writer, "wizdns_process_fd_limit", "Process file descriptor limits by scope", "gauge");
     try writer.print("wizdns_process_fd_limit{{scope=\"soft\"}} {d}\n", .{process.fd_soft_limit});
     try writer.print("wizdns_process_fd_limit{{scope=\"hard\"}} {d}\n", .{process.fd_hard_limit});
-    try writePromHeader(writer, "wizdns_process_fd_utilization", "Current process file descriptor utilization against soft limit (0-10000)", "gauge");
-    try writer.print("wizdns_process_fd_utilization {d}\n", .{process.fd_pressure_x10000});
+    try writePromHeader(writer, "wizdns_process_fd_utilization", "Current process file descriptor utilization against soft limit (0-1)", "gauge");
+    try writer.print("wizdns_process_fd_utilization {d:.4}\n", .{@as(f64, @floatFromInt(process.fd_pressure_x10000)) / 10000.0});
     try writePromHeader(writer, "wizdns_process_threads", "Current process thread count", "gauge");
     try writer.print("wizdns_process_threads {d}\n", .{process.thread_count});
     try writePromHeader(writer, "wizdns_process_socket_resource_errors_total", "Process-scope socket resource errors by reason", "counter");
@@ -416,7 +416,7 @@ fn writeUpstreamMetrics(writer: anytype, upstreams: []const metrics.UpstreamSnap
         try writePromMetric(writer, "wizdns_upstream_connection_reuse_total", &label, "{d}", .{upstream.connection_reuse_total});
     }
 
-    try writePromHeader(writer, "wizdns_upstream_runtime_state", "Upstream runtime state (0=cold, 1=warm, 2=draining)", "gauge");
+    try writePromHeader(writer, "wizdns_upstream_runtime_state", "Upstream runtime state (0=cold, 1=warm, 2=hot, 3=draining)", "gauge");
     for (upstreams) |upstream| {
         const label = [_]PromLabel{.{ .name = "upstream", .value = upstream.name }};
         try writePromMetric(writer, "wizdns_upstream_runtime_state", &label, "{d}", .{upstream.runtime_state.asGauge()});
@@ -426,7 +426,6 @@ fn writeUpstreamMetrics(writer: anytype, upstreams: []const metrics.UpstreamSnap
         .{ "wizdns_upstream_runtime_generation", "Upstream runtime generation", "gauge", "runtime_generation" },
         .{ "wizdns_upstream_runtime_driver_count", "Upstream runtime driver count", "gauge", "runtime_driver_count" },
         .{ "wizdns_upstream_runtime_lane_count", "Upstream runtime lane count", "gauge", "runtime_lane_count" },
-        .{ "wizdns_upstream_runtime_inflight", "Upstream runtime inflight queries", "gauge", "inflight" },
     }) |spec| {
         try writePromHeader(writer, spec[0], spec[1], spec[2]);
         for (upstreams) |upstream| {
@@ -435,10 +434,10 @@ fn writeUpstreamMetrics(writer: anytype, upstreams: []const metrics.UpstreamSnap
         }
     }
 
-    try writePromHeader(writer, "wizdns_upstream_runtime_last_used_seconds", "Monotonic timestamp when upstream runtime was last used", "gauge");
+    try writePromHeader(writer, "wizdns_upstream_runtime_idle_seconds", "Seconds since upstream runtime was last used", "gauge");
     for (upstreams) |upstream| {
         const label = [_]PromLabel{.{ .name = "upstream", .value = upstream.name }};
-        try writePromMetric(writer, "wizdns_upstream_runtime_last_used_seconds", &label, "{d:.6}", .{@as(f64, @floatFromInt(upstream.runtime_last_used_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s))});
+        try writePromMetric(writer, "wizdns_upstream_runtime_idle_seconds", &label, "{d:.6}", .{@as(f64, @floatFromInt(upstream.runtime_idle_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s))});
     }
 
     try writeUpstreamWaitMetrics(writer, upstreams);

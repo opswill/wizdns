@@ -309,7 +309,7 @@ test "wire.dns: response_builder rejects overlong record names" {
     try std.testing.expectError(error.LabelTooLong, dns.buildReplyResponse(q, 0, .{}, answer[0..], &.{}, &.{}, allocator));
 }
 
-test "wire.dns: modifyRdata can update IPv6 and TTL" {
+test "wire.dns: modifyRecords can update IPv6 and TTL" {
     const allocator = std.testing.allocator;
 
     const q = try buildQuerySingle(allocator, 0x9003, "v6.example", 28);
@@ -317,7 +317,7 @@ test "wire.dns: modifyRdata can update IPv6 and TTL" {
     const resp = try dns.buildHostsResponse(q, &.{"2001:db8::1"}, 28, allocator);
     defer allocator.free(resp);
 
-    const modified = try dns.builder.modifyRdata(resp, 28, null, &.{"2001:db8::42"}, 42, allocator);
+    const modified = try dns.builder.modifyRecords(resp, &.{"2001:db8::42"}, 42, allocator);
     defer allocator.free(modified);
 
     const rr = try firstAnswer(modified, allocator);
@@ -330,7 +330,7 @@ test "wire.dns: modifyRdata can update IPv6 and TTL" {
     try std.testing.expectEqualStrings("2001:db8::42", ip_text);
 }
 
-test "wire.dns: modifyRdata selects replacements by address family" {
+test "wire.dns: modifyRecords selects replacements by address family" {
     const allocator = std.testing.allocator;
     const q = try buildQuerySingle(allocator, 0x9003, "mixed.example", 255);
     defer allocator.free(q);
@@ -341,7 +341,7 @@ test "wire.dns: modifyRdata selects replacements by address family" {
     const resp = try dns.buildReplyResponse(q, 0, .{}, &answers, &.{}, &.{}, allocator);
     defer allocator.free(resp);
 
-    const modified = try dns.builder.modifyRdata(resp, null, null, &.{ "5.6.7.8", "2001:db8::42" }, 42, allocator);
+    const modified = try dns.builder.modifyRecords(resp, &.{ "5.6.7.8", "2001:db8::42" }, 42, allocator);
     defer allocator.free(modified);
 
     var pos: usize = 12;
@@ -361,7 +361,7 @@ test "wire.dns: modifyRdata selects replacements by address family" {
     try std.testing.expectEqual(@as(u32, 42), aaaa.ttl);
 }
 
-test "wire.dns: modifyRdata can update TTL without replacing the address" {
+test "wire.dns: modifyRecords can update TTL without replacing the address" {
     const allocator = std.testing.allocator;
 
     const q = try buildQuerySingle(allocator, 0x9004, "ttl.example", 1);
@@ -369,7 +369,7 @@ test "wire.dns: modifyRdata can update TTL without replacing the address" {
     const resp = try dns.buildHostsResponse(q, &.{"1.2.3.4"}, 1, allocator);
     defer allocator.free(resp);
 
-    const modified = try dns.builder.modifyRdata(resp, 1, null, null, 7, allocator);
+    const modified = try dns.builder.modifyRecords(resp, null, 7, allocator);
     defer allocator.free(modified);
 
     const rr = try firstAnswer(modified, allocator);
@@ -378,7 +378,7 @@ test "wire.dns: modifyRdata can update TTL without replacing the address" {
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, rr.rdata);
 }
 
-test "wire.dns: modifyRdata rejects malformed address length" {
+test "wire.dns: modifyRecords rejects malformed address length" {
     const allocator = std.testing.allocator;
 
     const q = try buildQuerySingle(allocator, 0x9004, "invalid-address.example", 1);
@@ -390,58 +390,28 @@ test "wire.dns: modifyRdata rejects malformed address length" {
     const rr = try dns.wire_scan.scanResourceRecord(resp, &pos);
     std.mem.writeInt(u16, resp[rr.rdata_start - 2 ..][0..2], 3, .big);
 
-    try std.testing.expectError(error.InvalidRdataLength, dns.builder.modifyRdata(resp, 1, null, &.{"9.9.9.9"}, null, allocator));
+    try std.testing.expectError(error.InvalidRdataLength, dns.builder.modifyRecords(resp, &.{"9.9.9.9"}, null, allocator));
 }
 
-test "wire.dns: modifyRdata honors match_addrs list" {
+test "wire.dns: TTL rewrite is independent of address family and preserves Additional" {
     const allocator = std.testing.allocator;
-
-    const q = try buildQuerySingle(allocator, 0x9004, "match.example", 1);
+    const q = try buildQuerySingle(allocator, 0x9004, "mixed.example", 1);
     defer allocator.free(q);
-    const resp = try dns.buildHostsResponse(q, &.{ "1.2.3.4", "5.6.7.8" }, 1, allocator);
+    const records = [_]resource_types.ZoneRecord{
+        .{ .name = "mixed.example", .rtype = .TXT, .ttl = 60, .rdata = .{ .TXT = "abc" } },
+        .{ .name = "mixed.example", .rtype = .AAAA, .ttl = 60, .rdata = .{ .AAAA = @splat(0) } },
+    };
+    const resp = try dns.buildReplyResponse(q, 0, .{}, &records, &.{}, records[1..], allocator);
     defer allocator.free(resp);
-
-    const modified = try dns.builder.modifyRdata(resp, 1, &.{"5.6.7.8"}, &.{"9.9.9.9"}, 99, allocator);
+    const modified = try dns.builder.modifyRecords(resp, &.{"9.9.9.9"}, 0, allocator);
     defer allocator.free(modified);
-
-    var pos: usize = 12;
-    const qname = try dns.reconstructName(modified, &pos, allocator);
-    defer allocator.free(qname);
-    pos += 4;
-
-    const rr1 = try dns.parseResourceRecord(modified, &pos, allocator);
-    defer allocator.free(rr1.name);
-    const ip1 = (try dns.extractIpFromRdata(rr1.rtype, rr1.rdata, allocator)) orelse return error.TestUnexpectedResult;
-    defer allocator.free(ip1);
-    try std.testing.expectEqualStrings("1.2.3.4", ip1);
-    try std.testing.expectEqual(@as(u32, 600), rr1.ttl);
-
-    const rr2 = try dns.parseResourceRecord(modified, &pos, allocator);
-    defer allocator.free(rr2.name);
-    const ip2 = (try dns.extractIpFromRdata(rr2.rtype, rr2.rdata, allocator)) orelse return error.TestUnexpectedResult;
-    defer allocator.free(ip2);
-    try std.testing.expectEqualStrings("9.9.9.9", ip2);
-    try std.testing.expectEqual(@as(u32, 99), rr2.ttl);
-}
-
-test "wire.dns: modifyRdata leaves nonmatching addresses unchanged" {
-    const allocator = std.testing.allocator;
-
-    const q = try buildQuerySingle(allocator, 0x9005, "nomatch.example", 1);
-    defer allocator.free(q);
-    const resp = try dns.buildHostsResponse(q, &.{"1.2.3.4"}, 1, allocator);
-    defer allocator.free(resp);
-
-    const modified = try dns.builder.modifyRdata(resp, 1, &.{"8.8.8.8"}, &.{"9.9.9.9"}, 99, allocator);
-    defer allocator.free(modified);
-    try std.testing.expectEqualSlices(u8, resp, modified);
-
-    const rr = try firstAnswer(modified, allocator);
-    defer allocator.free(rr.name);
-    const ip = (try dns.extractIpFromRdata(rr.rtype, rr.rdata, allocator)) orelse return error.TestUnexpectedResult;
-    defer allocator.free(ip);
-    try std.testing.expectEqualStrings("1.2.3.4", ip);
-    try std.testing.expectEqual(@as(u32, 600), rr.ttl);
+    var pos = q.len;
+    for ([_]u32{ 0, 0, 60 }) |ttl| {
+        const rr = try dns.parseResourceRecord(modified, &pos, allocator);
+        defer allocator.free(rr.name);
+        try std.testing.expectEqual(ttl, rr.ttl);
+        if (rr.rtype == 28) try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(0)), rr.rdata);
+    }
 }
 
 test "wire.dns: singleton sections need no heap and multi-record spill rolls back" {

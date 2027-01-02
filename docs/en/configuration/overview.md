@@ -4,7 +4,7 @@ WizDNS uses a single JSON configuration file (default: `config.json`). Queries e
 
 ## Minimal runnable configuration
 
-Below is a **complete, runnable configuration** listening on `127.0.0.1:5353` and forwarding to `1.1.1.1:53` (replace the upstream with any DNS server reachable from your network):
+This example listens on `127.0.0.1:5353` and forwards queries to `1.1.1.1:53` (replace the upstream with any DNS server reachable from your network):
 
 ```json
 {
@@ -50,8 +50,8 @@ dig @127.0.0.1 -p 5353 example.com A
 | `global` | `object` | No | All disabled | Global runtime settings: [logging](/en/configuration/log.md), [caching](/en/configuration/cache.md), [monitoring](/en/configuration/metrics.md) |
 | `listeners` | `array` | Yes | — | Inbound listeners (at least 1): UDP / TCP / DoT / DoH / DoH3 / DoQ |
 | `upstreams` | `array` | Yes | — | Upstream targets (at least 1): `server` or `group` (nested groups are disallowed) |
-| `default_upstream` | `string` | No | Uses `bootstrap_upstream` | Default forwarding target when no rule matches or `rules` is empty; references a `server` or `group` |
-| `bootstrap_upstream` | `string` | No | First direct `server` | Resolves SOCKS5 proxy and UDP relay hostnames; must reference a `server` without `proxy`, never a `group` |
+| `default_upstream` | `string` | No | Uses `bootstrap_upstream` (or first upstream) | Default forwarding target when no rule matches or `rules` is empty; references a `server` or `group` |
+| `bootstrap_upstream` | `string` | No | First direct `server` (required on demand) | Resolves SOCKS5 proxy/UDP relay hostnames and direct remote resource URL hostnames; must reference a `server` without `proxy`, never a `group` |
 | `rules` | `array` | No | `[]` | Query routing and rewrite rules, evaluated in order until the first terminal action |
 | `resources` | `array` | No | `[]` | External resources (domain lists, IP lists, hosts, zone_file, etc.) referenced by name in rules |
 
@@ -87,11 +87,11 @@ flowchart TD
 Start from the [Quick Start](/en/quick-start.md) or the minimal configuration above, then customize step by step:
 
 1. Configure `listeners` with the address, port, and protocol your clients will use (at least 1).
-2. Add at least one direct `server` to `upstreams`. To use a `group`, reference its name in `default_upstream` or in a rule's `forward` action.
+2. Add at least one upstream to `upstreams` (include at least one direct `server` when using SOCKS5 proxies or remote resources that require hostname resolution). To use a `group`, reference its name in `default_upstream` or in a rule's `forward` action.
 3. Add `rules` for routing or local answers. Define external lists in `resources` and reference them by name in rules.
 4. Save and restart WizDNS. Editors validate field types and structure; startup also validates named references, port conflicts, and protocol combinations.
 
-> **Merging fragments**: Reference snippets containing only `global`, `rules`, or another single top-level key are **fragments to merge** into one top-level object—they cannot run standalone. Edit existing keys in place to avoid duplicates.
+> **About configuration examples**: Configuration examples across the docs are complete, runnable files. Only the syntax snippets in [Match reference](/en/configuration/rules/match.md) and [Action reference](/en/configuration/rules/actions.md) show individual `match` or `actions` clauses. When combining examples, merge their top-level keys into a single JSON object without duplicate keys.
 >
 > **Editor Schema support**: Declaring `"$schema"` at the top level enables bilingual (Chinese and English) completion and validation (the loader ignores this field). Use `"./config.schema.json"` inside a cloned repository, or point to the matching release's raw Schema URL when using a release archive.
 

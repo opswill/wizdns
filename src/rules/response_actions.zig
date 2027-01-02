@@ -21,29 +21,28 @@ pub fn process(
 ) !ResponseEvalResult {
     const request_id = context.request_id;
     const response = context.response_packet.?;
+    var cache_allowed = true;
     var edits: action.PacketEdits = .{};
     defer edits.deinit(allocator);
-    var effective_rcode: ?u16 = null;
 
     for (actions) |compiled| {
         switch (compiled) {
             .modify => |mod| {
-                if (!try edits.apply(mod.action, .{
+                cache_allowed = mod.cache orelse cache_allowed;
+                const packet_action = mod.packet_action orelse {
+                    metrics.noteAction(.modify);
+                    continue;
+                };
+                if (!try edits.apply(packet_action, .{
                     .dns_packet = response,
                     .compiled_ecs = mod.ecs,
                     .edns_opt = context.response_edns,
                     .allocator = allocator,
                     .request_id = request_id orelse "",
-                }, .header_only)) continue;
+                }, if (mod.has_following_modify) .header_only else .none)) continue;
                 metrics.noteAction(.modify);
-                const header = packet.parseHeader(edits.packet.?) catch |err| {
-                    rules_log.errWithOptionalId(SCOPE, request_id, "响应头解析失败: error={any}", .{err});
-                    return err;
-                };
-                const extended: u16 = if (edits.opt) |opt| opt.extended_rcode else 0;
-                effective_rcode = (extended << 4) | header.rcode;
             },
-            .accept => return .{ .modified_packet = edits.takePacket(), .effective_rcode = effective_rcode },
+            .accept => return .{ .cache_allowed = cache_allowed, .modified_packet = edits.takePacket() },
             .@"continue" => |mark_opt| {
                 metrics.noteAction(.continue_kind);
                 return .{ .continue_from_index = rule_index + 1, .continue_mark = if (mark_opt) |mark| mark.name else null };
@@ -72,14 +71,14 @@ pub fn process(
                 };
                 if (rep.resource) |resource| {
                     const bound = if (context.predicates) |store| (if (store.manager == context.resource_manager) rep_info.bound_resource else null) else null;
-                    return .{ .action = try reply.buildFromResource(context.resource_manager, bound, rep, resource, question.name, question.qtype, base, request_id, allocator) };
+                    return .{ .cache_allowed = cache_allowed, .action = try reply.buildFromResource(context.resource_manager, bound, rep, resource, question.name, question.qtype, base, request_id, allocator) };
                 }
                 const body = reply.buildFromSections(rep, rep_info.code, base, question.qtype, allocator) catch |err| {
                     rules_log.errWithOptionalId(SCOPE, request_id, "reply(响应阶段) 构建响应失败: error={any}", .{err});
                     return err;
                 };
                 metrics.noteAction(.reply);
-                return .{ .action = .{ .reply_response = body } };
+                return .{ .cache_allowed = cache_allowed, .action = .{ .reply_response = body } };
             },
             .forward => {
                 rules_log.errWithOptionalId(SCOPE, request_id, "响应阶段不支持 forward action", .{});

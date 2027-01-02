@@ -11,14 +11,14 @@ This page provides **complete, directly runnable configurations** (all bound to 
 | Split routing and combined logic | `qname`, `qtype`, `source_addr`, `and`/`or`/`not`, `forward` | Route queries to different upstreams by domain, record type, and client subnet |
 | Ad-blocking and local answers | `reject`, `reply` (extensible with `resource`) | Block ad domains with `NXDOMAIN` and answer internal hosts directly |
 | Response-phase fallback | `response`, `rcode`, `continue` + `mark`, `accept` | Automatically fall back to a backup upstream when the primary returns `SERVFAIL` |
-| Add ECS and rewrite response TTL | `modify` (request ECS / response RDATA TTL), `forward`, `accept` | Attach ECS for specific domains and normalize response TTL to 60 seconds |
+| Add ECS and rewrite response TTL | `modify` (request ECS / response TTL), `forward`, `accept` | Attach ECS for specific domains and normalize response TTL to 60 seconds |
 | Time-based routing | `time_range`, `forward` | Route to a specific upstream during business hours and default upstream otherwise |
 
 > To inspect which rule branch matched, enable `debug` logging in [Logging](/en/configuration/log.md).
 
 ---
 
-## Complete runnable examples
+## Scenario examples
 
 <!-- tabs:start -->
 
@@ -360,7 +360,7 @@ dig @127.0.0.1 -p 5353 www.example.com A
 
 #### **Add ECS and rewrite response TTL**
 
-Attaches ECS (`1.2.3.0/24`) in the request phase for `example.com` (whether the upstream honors ECS depends on upstream support), then rewrites `A` / `AAAA` record TTLs to `60` seconds in the response phase before `accept`.
+Attaches ECS (`1.2.3.0/24`) in the request phase for `example.com` (whether the upstream honors ECS depends on upstream support), then matches `A` / `AAAA` answers and rewrites all Answer TTLs to `60` seconds in the response phase before `accept`.
 
 ```json
 {
@@ -434,9 +434,7 @@ Attaches ECS (`1.2.3.0/24`) in the request phase for `example.com` (whether the 
             {
               "modify": {
                 "set": {
-                  "rdata": {
-                    "ttl": 60
-                  }
+                  "ttl": 60
                 }
               }
             },
@@ -564,7 +562,7 @@ dig @127.0.0.1 -p 5353 example.com A
 }
 ```
 
-**Anti-pattern 3: wrong action phase or missing terminal action** (`modify.set.rdata` and `accept` are invalid in `request`, and `modify` cannot be the last action)
+**Anti-pattern 3: wrong action phase or missing terminal action** (`modify.set.ttl` / `modify.set.rdata` and `accept` are invalid in `request`, and `modify` cannot be the last action)
 
 ```json
 {
@@ -596,7 +594,7 @@ dig @127.0.0.1 -p 5353 example.com A
 | `NODATA` in request `rcode` | `NODATA` applies only to response matching | Use `NODATA` only in `response[*].match.rcode` |
 | Empty `actions` or ending with `modify` | Missing actions, or last action is not terminal or `continue` | Ensure `actions` is non-empty and ends with a terminal action or `continue` |
 | Terminal action or `continue` not last | Additional actions follow a terminal action or `continue` | Move the terminal action or `continue` to the end of `actions` |
-| Invalid action for phase | `accept` or `modify.set.rdata` in `request`, or `forward` in `response` | Check the [Action comparison table](/en/configuration/rules/actions.md#action-comparison-table) |
+| Invalid action for phase | `accept` or `modify.set.ttl` / `modify.set.rdata` in `request`, or `forward` in `response` | Check the [Action comparison table](/en/configuration/rules/actions.md#action-comparison-table) |
 | Empty or duplicate `continue.mark` | `continue.mark` must be non-empty and globally unique | Give each `continue.mark` a unique non-empty value |
 | Conflicting `reject` fields | Both `rcode` and `drop` set, both omitted, or `"drop": false` | Set either `rcode` or `"drop": true`, never both |
 | Conflicting or empty `modify` | Both `set.edns.ecs` and `remove: ["edns.ecs"]`, or neither `set` nor `remove` | Keep only one ECS operation and include at least one valid edit |

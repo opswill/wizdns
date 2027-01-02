@@ -51,6 +51,10 @@ pub fn snapshot(self: anytype) resolver_metrics.MetricsSnapshot {
     else
         .warm;
 
+    const now_ns = compat_time.monotonicNs();
+    const last_used_ns = self.runtime_last_used_ns.load(.monotonic);
+    const runtime_idle_ns = if (last_used_ns == 0) 0 else now_ns -| last_used_ns;
+
     return .{
         .protocol = self.display_protocol_type.toString(),
         .requests_total = requests_total,
@@ -84,14 +88,15 @@ pub fn snapshot(self: anytype) resolver_metrics.MetricsSnapshot {
         .quic_native_rejected = if (native_storage) |storage| storage.quic_memory.rejected.load(.monotonic) else 0,
         .target_concurrency = self.query_limit,
         .budget_rejected_total = self.transport_budget_rejected_total.load(.monotonic),
-        .circuit_state = circuit.state(&self.circuit_open_until_ns, &self.circuit_half_open_inflight, compat_time.monotonicNs()),
+        .circuit_state = circuit.state(&self.circuit_open_until_ns, &self.circuit_half_open_inflight, now_ns),
         .circuit_open_total = self.circuit_open_total.load(.monotonic),
         .connection_reuse_total = connection_reuse_total,
         .runtime_state = runtime_state,
         .runtime_generation = self.runtime_generation.load(.monotonic),
         .runtime_driver_count = runtime_driver_count,
         .runtime_lane_count = self.runtime_lanes.len,
-        .runtime_last_used_ns = self.runtime_last_used_ns.load(.monotonic),
+        .runtime_last_used_ns = last_used_ns,
+        .runtime_idle_ns = runtime_idle_ns,
         .runtime_wait = self.runtime_wait.snapshot(),
         .runtime_warm_total = self.runtime_warm_total.load(.monotonic),
         .runtime_create_fail_total = self.runtime_create_fail_total.load(.monotonic),

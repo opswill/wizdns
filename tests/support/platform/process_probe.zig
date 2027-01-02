@@ -9,7 +9,7 @@ pub const has_metrics = switch (builtin.os.tag) {
     else => false,
 };
 pub const has_proc_status = builtin.os.tag == .linux;
-pub const has_fd_metrics = has_proc_status;
+pub const has_fd_metrics = builtin.os.tag == .linux or builtin.os.tag == .macos;
 pub const memory_counts_virtual_address_space = builtin.os.tag != .windows;
 // Windows processes maintain OS-managed thread-pool workers whose count can
 // vary slightly between process launches.

@@ -6,6 +6,7 @@ const intrusive_list = @import("../../../runtime/intrusive_list.zig");
 const Retirement = @import("../../../runtime/listener/datagram_retirement.zig");
 const query_mod = @import("../../../query/mod.zig");
 const logger = @import("../../../observability/logger.zig");
+const metrics_lib = @import("../../../observability/metrics.zig");
 const config = @import("../../../config/mod.zig");
 const owners = @import("../../quic/connection_owner.zig");
 const quic_runtime = @import("../../../transport/quic/runtime.zig");
@@ -189,17 +190,25 @@ const Connection = struct {
 
     h3_setup_done: bool = false,
     closed: bool = false,
+    close_reason: metrics_lib.ListenerCloseReason = .other,
     close_error: ?ngtcp2.c.ngtcp2_ccerr = null,
     deadline_link: @import("../../../runtime/intrusive_deadline_queue.zig").Node(@This()) = .{},
 
     streams: quic_streams.Index(StreamState),
 
     pub fn handleExpiry(self: *Connection, ts: ngtcp2.c.ngtcp2_tstamp) !void {
+        const was_closed = self.closed;
         try quic_runtime.handleConnectionExpiry(self, SCOPE, "DoH3", ts);
+        if (!was_closed and self.closed) self.close_reason = .timeout;
     }
 
     pub fn markClosed(self: *Connection) void {
+        self.markClosedWithReason(.other);
+    }
+
+    pub fn markClosedWithReason(self: *Connection, reason: metrics_lib.ListenerCloseReason) void {
         if (self.closed) return;
+        self.close_reason = reason;
         self.closed = true;
         if (self.retirement_queue) |queue| queue.append(self);
         self.pending_packet = .{};

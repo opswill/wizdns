@@ -296,9 +296,8 @@ fn fetchHttp(
     stop_requested: ?*const std.atomic.Value(bool),
 ) !ParsedHttpResponse {
     const deadline_ns = compat_net.makeDeadlineNs(timeout_ms);
-    const host_component = uri.host orelse return error.UriMissingHost;
     var host_buf: [512]u8 = undefined;
-    const host_raw = try host_component.toRaw(&host_buf);
+    const host_raw = try @import("../../wire/http_authority.zig").uriHost(uri, &host_buf);
     const port = uri.port orelse (defaultPortForScheme(uri.scheme) orelse return error.UnsupportedScheme);
 
     const sockfd = switch (mode) {
@@ -392,12 +391,8 @@ fn resolveRemoteAddress(
     port: u16,
     resolver: ?socks5.ProxyAddressResolver,
 ) !dns_resolve.Address {
-    if (dns_resolve.isIpAddress(host_raw)) {
-        return dns_resolve.parseIpLiteral(host_raw, port);
-    }
-    if (resolver) |r| {
-        // Direct downloads also use the bootstrap resolver.
-        return r.resolve(host_raw, port, allocator);
-    }
-    return dns_resolve.resolveAddressBlocking(host_raw, port);
+    return dns_resolve.parseIpLiteral(host_raw, port) catch {
+        const bootstrap = resolver orelse return error.MissingBootstrapResolver;
+        return bootstrap.resolve(host_raw, port, allocator);
+    };
 }

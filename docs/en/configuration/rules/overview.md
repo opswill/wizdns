@@ -9,7 +9,7 @@
 
 ## Quick-start example
 
-The following is a **complete, runnable configuration** listening on `127.0.0.1:5353`. It blocks `ads.example.com` (`NXDOMAIN`), routes `.cn` domains to AliDNS, and sends all other queries to Cloudflare DoH by default:
+This example listens on `127.0.0.1:5353`. It blocks `ads.example.com` (`NXDOMAIN`), routes `.cn` domains to AliDNS, and sends all other queries to Cloudflare DoH by default:
 
 ```json
 {
@@ -107,8 +107,8 @@ dig @127.0.0.1 -p 5353 example.com A
 Each DNS query flows through the rule engine in four stages:
 
 1. **Request phase**: Evaluate `rules[*].request` in array order; the first matching step executes its `actions`. If no rule takes over, WizDNS falls back to the [default upstream](/en/configuration/upstreams.md).
-2. **Local finish or cache lookup**: Request-phase `reply` and `reject` return immediately without querying upstream or writing to cache. When `forward` selects an upstream (and `cache` is not `false`), WizDNS checks the global DNS cache first and returns immediately on a hit.
-3. **Upstream query and response phase**: On a cache miss or bypass, WizDNS queries the upstream. Once an answer arrives, it evaluates **only** the `response` section of the rule that selected that upstream. Reusable final forwarded answers are stored in the cache.
+2. **Local finish or cache lookup**: Request-phase `reply` and `reject` return immediately without querying upstream or writing to cache. When `forward` selects an upstream (and request `modify.set.cache` allows lookup), WizDNS checks the global DNS cache first and returns immediately on a hit.
+3. **Upstream query and response phase**: On a cache miss or bypass, WizDNS queries the upstream. Once an answer arrives, it evaluates **only** the `response` section of the rule that selected that upstream. WizDNS caches reusable final answers only when both phases allow it.
 4. **Cross-rule continuation (`continue`)**: Preserves accumulated marks, discards `modify` edits from the current rule, and resumes matching the original request at the **next rule**. In the response phase it also discards the current upstream answer; a subsequent `forward` checks the cache again under the new route.
 
 ```mermaid
@@ -130,12 +130,12 @@ flowchart TD
   CACHE -- "No" --> UP["Query upstream and receive answer"]
 
   UP --> HASRESP{"Matched rule has response?"}
-  HASRESP -- "No" --> SAVE["Store reusable answer in cache"] --> OUT
+  HASRESP -- "No" --> SAVE["Cache reusable answers when allowed"] --> OUT
   HASRESP -- "Yes" --> RESP["Evaluate that rule's response steps"]
 
   RESP --> RACT{"Final action (default accept if none match)"}
-  RACT -- "accept" --> SAVE
-  RACT -- "reply / reject" --> H
+  RACT -- "accept / reply" --> SAVE
+  RACT -- "reject" --> H
   RACT -- "continue" --> J
 ```
 

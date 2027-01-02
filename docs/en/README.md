@@ -12,7 +12,7 @@ Start with [Quick Start](/en/quick-start.md) to run a minimal localhost UDP `535
 | Encrypt client-to-WizDNS traffic | [Listeners](/en/configuration/listeners.md) — TLS certificates for DoT, DoH (H1/H2/H3), and DoQ |
 | Encrypt upstreams, use a proxy, or add failover | [Upstreams](/en/configuration/upstreams.md) — Protocols, SOCKS5 proxy, and 7 group strategies |
 | Route by domain, block ads, or override local names | [Examples](/en/examples.md) — Complete templates, plus [Rules Overview](/en/configuration/rules/overview.md) and [Resources](/en/configuration/resources.md) |
-| Cut latency and monitor cache/upstream health | [Caching](/en/configuration/cache.md) and [Metrics](/en/configuration/metrics.md) (`/metrics`, `/stats`, `/health`) |
+| Cut latency and monitor cache/upstream health | [Caching](/en/configuration/cache.md) and [Metrics](/en/configuration/metrics.md) (`/metrics`, `/stats`) |
 | Debug timeouts or unexpected routing | [Logging](/en/configuration/log.md) and [Rule Examples & Common Errors](/en/configuration/rules/examples.md) |
 
 ## How a Query Flows Through WizDNS

@@ -225,8 +225,8 @@ const MetricsRuntimeCtx = struct {
             }
         }
 
-        ingress.peak = @import("../../runtime/metrics.zig").observePeak(&ctx.ingress_peak, ingress.depth);
-        result.peak = @import("../../runtime/metrics.zig").observePeak(&ctx.result_peak, result.depth);
+        ingress.peak = @max(ingress.peak, @import("../../runtime/metrics.zig").observePeak(&ctx.ingress_peak, ingress.depth));
+        result.peak = @max(result.peak, @import("../../runtime/metrics.zig").observePeak(&ctx.result_peak, result.depth));
         var snapshot_value = metrics_lib.fromRuntimeMetricsSnapshotWithQueues(ctx.runtime.runtime_metrics.snapshot(.{}), ingress, result);
         snapshot_value.packet_buffer_allocated = allocated;
         snapshot_value.packet_buffer_bytes = allocated * @sizeOf(queries.Packet);

@@ -228,7 +228,7 @@ test "rules.RuleEngine: request modify + continue discards modified packet" {
             .request = &[_]config_types.RequestRule{.{
                 .match = .{ .qname = .{ .full = &[_][]const u8{"a.test"} } },
                 .actions = &[_]config_types.Action{
-                    .{ .modify = .{ .set = .{ .edns = .{ .ecs = "1.2.3.0/24" } } } },
+                    .{ .modify = .{ .set = .{ .cache = false, .edns = .{ .ecs = "1.2.3.0/24" } } } },
                     .{ .@"continue" = .{} },
                 },
             }},
@@ -260,6 +260,7 @@ test "rules.RuleEngine: request modify + continue discards modified packet" {
     };
 
     const result = try engine.evaluateRequest(&ctx);
+    try std.testing.expect(result.cache_allowed);
     switch (result.action) {
         .reject_rcode => |rcode| try std.testing.expectEqual(@as(u8, 3), rcode),
         else => return error.UnexpectedAction,
@@ -444,7 +445,7 @@ test "rules.RuleEngine: response modify + continue returns continue_from_index a
             .response = &[_]config_types.ResponseRule{.{
                 .match = .{ .rcode = &[_][]const u8{"0"} },
                 .actions = &[_]config_types.Action{
-                    .{ .modify = .{ .set = .{ .edns = .{ .ecs = "1.2.3.0/24" } } } },
+                    .{ .modify = .{ .set = .{ .cache = false, .edns = .{ .ecs = "1.2.3.0/24" } } } },
                     .{ .@"continue" = .{ .mark = "rm" } },
                 },
             }},
@@ -477,6 +478,7 @@ test "rules.RuleEngine: response modify + continue returns continue_from_index a
     const hdr = try dns.parseHeader(resp);
 
     const resp_res = try engine.evaluateResponse(resp, hdr, null, null, req_res.matched_rule_index, allocator);
+    try std.testing.expect(resp_res.cache_allowed);
 
     try std.testing.expect(resp_res.action == null);
     try std.testing.expect(resp_res.modified_packet == null);
@@ -885,7 +887,7 @@ test "rules.RuleEngine: response modify rdata addr and ttl updates answer" {
         .response = &[_]config_types.ResponseRule{.{
             .match = .{ .rcode = &[_][]const u8{"0"} },
             .actions = &[_]config_types.Action{
-                .{ .modify = .{ .set = .{ .rdata = .{ .addr = &[_][]const u8{"5.6.7.8"}, .ttl = 120 } } } },
+                .{ .modify = .{ .set = .{ .rdata = .{ .addr = &[_][]const u8{"5.6.7.8"} }, .ttl = 120 } } },
                 .{ .accept = {} },
             },
         }},
@@ -937,7 +939,7 @@ test "rules.RuleEngine: response reply(resource=hosts) returns reply_response" {
             .request = null,
             .response = &[_]config_types.ResponseRule{.{
                 .match = .{ .rcode = &[_][]const u8{"0"} },
-                .actions = &[_]config_types.Action{.{ .reply = .{ .rcode = "0", .resource = "hosts1" } }},
+                .actions = &[_]config_types.Action{ .{ .modify = .{ .set = .{ .cache = false } } }, .{ .reply = .{ .rcode = "0", .resource = "hosts1" } } },
             }},
         },
     };
@@ -953,6 +955,7 @@ test "rules.RuleEngine: response reply(resource=hosts) returns reply_response" {
     const hdr = try dns.parseHeader(resp);
 
     const resp_res = try engine.evaluateResponse(resp, hdr, null, null, 0, allocator);
+    try std.testing.expect(!resp_res.cache_allowed);
     try std.testing.expect(resp_res.modified_packet == null);
     try std.testing.expect(resp_res.continue_from_index == null);
     try std.testing.expect(resp_res.action != null);
@@ -1696,4 +1699,24 @@ test "rules: request source and response RDATA share IPv4 and IPv6 resource matc
         defer response.deinit(a);
         try std.testing.expectEqual(i < 2, response.action != null and response.action.? == .reject_drop);
     }
+}
+
+test "rules.RuleEngine: cache-only edits use the last setting without allocating packets" {
+    const a = std.testing.allocator;
+    const disable = config_types.Action{ .modify = .{ .set = .{ .cache = false } } };
+    const enable = config_types.Action{ .modify = .{ .set = .{ .cache = true } } };
+    const rule = config_types.Rule{
+        .name = "policy",
+        .request = &.{.{ .match = .{ .qtype = &.{"A"} }, .actions = &.{ disable, enable, .{ .forward = .{ .upstream = "u1" } } } }},
+        .response = &.{.{ .match = .{ .rcode = &.{"NOERROR"} }, .actions = &.{ enable, disable, .accept } }},
+    };
+    var engine = try RuleEngine.init(&.{rule}, null, a);
+    defer engine.deinit();
+    const request = try engine.evaluateRequest(&.{ .query_type = 1, .result_allocator = std.testing.failing_allocator });
+    try std.testing.expect(request.cache_allowed and request.modified_packet == null);
+    try std.testing.expectEqualStrings("u1", request.action.forward.named);
+    const packet = try buildAResponse(a, 1, "policy.test", .{ 1, 2, 3, 4 }, 60);
+    defer a.free(packet);
+    const result = try engine.evaluateResponse(packet, try dns.parseHeader(packet), null, null, 0, std.testing.failing_allocator);
+    try std.testing.expect(!result.cache_allowed and result.modified_packet == null);
 }

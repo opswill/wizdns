@@ -44,7 +44,7 @@ test "config.parser: parseModifyAction and parseActions preserve action semantic
         \\{
         \\  "remove": ["edns.ecs"],
         \\  "set": {
-        \\    "rdata": { "addr": ["1.2.3.4"], "ttl": 120 }
+        \\    "rdata": { "addr": ["1.2.3.4"] }, "ttl": 120
         \\  }
         \\}
     );
@@ -55,16 +55,16 @@ test "config.parser: parseModifyAction and parseActions preserve action semantic
     try std.testing.expect(modify.remove.?.edns_ecs);
     try std.testing.expect(modify.set != null);
     try std.testing.expect(modify.set.?.rdata != null);
-    try std.testing.expectEqual(@as(?u32, 120), modify.set.?.rdata.?.ttl);
-    try std.testing.expectEqual(@as(usize, 1), modify.set.?.rdata.?.addr.?.len);
-    try std.testing.expectEqualStrings("1.2.3.4", modify.set.?.rdata.?.addr.?[0]);
+    try std.testing.expectEqual(@as(?u32, 120), modify.set.?.ttl);
+    try std.testing.expectEqual(@as(usize, 1), modify.set.?.rdata.?.addr.len);
+    try std.testing.expectEqualStrings("1.2.3.4", modify.set.?.rdata.?.addr[0]);
 
     var actions_json = try parseJsonValue(allocator,
         \\[
         \\  { "forward": { "upstream": "u1" } },
         \\  { "continue": { "mark": "retry" } },
         \\  { "reject": { "drop": true } },
-        \\  { "modify": { "set": { "rdata": { "addr": ["5.6.7.8"], "ttl": 30 } } } }
+        \\  { "modify": { "set": { "rdata": { "addr": ["5.6.7.8"] }, "ttl": 30 } } }
         \\]
     );
     defer actions_json.deinit();
@@ -78,7 +78,7 @@ test "config.parser: parseModifyAction and parseActions preserve action semantic
     try std.testing.expect(actions[2] == .reject);
     try std.testing.expectEqual(@as(?bool, true), actions[2].reject.drop);
     try std.testing.expect(actions[3] == .modify);
-    try std.testing.expectEqual(@as(?u32, 30), actions[3].modify.set.?.rdata.?.ttl);
+    try std.testing.expectEqual(@as(?u32, 30), actions[3].modify.set.?.ttl);
 }
 
 test "config.parser: parseModifyAction rejects unknown fields and duplicate remove paths" {
@@ -430,8 +430,31 @@ test "config.parser: DNS name escapes are compiled once and keywords stay litera
 test "response rewrite rejects the reserved TTL bit" {
     const allocator = std.testing.allocator;
     var input = try parseJsonValue(allocator,
-        \\{"set":{"rdata":{"ttl":2147483648}}}
+        \\{"set":{"ttl":2147483648}}
     );
     defer input.deinit();
     try std.testing.expectError(error.InvalidTTL, parser.parseModifyAction(input.value, allocator, "modify"));
+}
+
+test "config.parser: cache policy is boolean and TTL belongs to set" {
+    const a = std.testing.allocator;
+    var invalid = try parseJsonValue(a,
+        \\{"set":{"cache":0}}
+    );
+    defer invalid.deinit();
+    try std.testing.expectError(error.InvalidModifyCacheType, parser.parseModifyAction(invalid.value, a, "modify"));
+    var legacy = try parseJsonValue(a,
+        \\{"set":{"rdata":{"ttl":60}}}
+    );
+    defer legacy.deinit();
+    try std.testing.expectError(error.UnknownConfigField, parser.parseModifyAction(legacy.value, a, "modify"));
+    var input = try parseJsonValue(a,
+        \\{"set":{"cache":false,"ttl":0}}
+    );
+    defer input.deinit();
+    const action = wizdns.config.types.Action{ .modify = try parser.parseModifyAction(input.value, a, "modify") };
+    try std.testing.expect(!action.modify.set.?.cache.?);
+    try std.testing.expectEqual(0, action.modify.set.?.ttl.?);
+    try std.testing.expect(!action.isValidInRequest());
+    try std.testing.expect(action.isValidInResponse());
 }

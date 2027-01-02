@@ -44,8 +44,8 @@ A fast, cross-platform, multi-protocol DNS proxy built with Zig, featuring rule-
 | **Two-Phase Rules** | Match request (domain, client IP, QTYPE, listener, flags, EDNS, time, mark) and response (RCODE, flags, RR sections) attributes; run `forward`, `reply`, `reject` (`rcode` or `drop`), `modify`, `continue`, or `accept`. |
 | **External Resources** | Load `inline`, `local` (with auto-reload), and `remote` (scheduled updates & disk cache) data in `hosts`, `domain_list`, `addr_list`, `sing_box` (SRS v1–v5), `adguard`, and `zone_file` formats. |
 | **Upstream Groups** | Combine `server` entries into non-nested `group`s using `failover`, `race`, `round_robin`, `random`, `qname_hash`, `least_inflight`, or `adaptive_score`, with automatic failure isolation and recovery probing. |
-| **Post-Routing Cache** | Reuse final answers keyed by logical upstream and effective query, with RFC 2308 negative caching, serve-stale (`stale_ttl`), background prefetch (`prefetch_threshold`), and per-forward bypass (`cache: false`). |
-| **Observability & Schema** | Leveled logging with size/daily gzip rotation; `/metrics` (Prometheus), `/stats` (JSON), and `/health` via `global.metrics`; bilingual [config.schema.json](config.schema.json) for editor validation. |
+| **Post-Routing Cache** | Reuse final answers keyed by logical upstream and effective query, with RFC 2308 negative caching, serve-stale (`stale_ttl`), background prefetch (`prefetch_threshold`), and per-step cache control with `modify.set.cache`. |
+| **Observability & Schema** | Leveled logging with size/daily gzip rotation; `/metrics` (Prometheus) and `/stats` (JSON) via `global.metrics`; bilingual [config.schema.json](config.schema.json) for editor validation. |
 
 ---
 
@@ -126,7 +126,7 @@ With `dig`, confirm `SERVER` is `127.0.0.1#5353`, status is `NOERROR`, and `ANSW
 
 ### Query Processing Flow
 
-WizDNS evaluates **request rules on every query and checks the cache only after routing selects an upstream**. A cache hit returns the final post-processed answer immediately; a miss (or `cache: false`) queries the upstream and runs that rule's response phase.
+WizDNS evaluates **request rules on every query and checks the cache only after routing selects an upstream**. A cache hit returns the final post-processed answer immediately; a miss or request bypass queries the upstream and runs that rule's response phase.
 
 ```mermaid
 flowchart TD
@@ -136,10 +136,10 @@ flowchart TD
   REQ -- "reject(drop)" --> DROP["Drop Silently"]
   REQ -- "forward / default_upstream" --> CACHE{"DNS Cache Hit?"}
   CACHE -- "Hit" --> RET
-  CACHE -- "Miss or cache: false" --> UP["Query Upstream (server / group)"]
+  CACHE -- "Miss or request bypass" --> UP["Query Upstream (server / group)"]
   UP --> RESP["Response Rules (rules.response)"]
   RESP -- "continue (optional mark)" --> REQ
-  RESP -- "Done" --> STORE["Store in Cache (if reusable)"] --> RET
+  RESP -- "Done" --> STORE["Cache reusable answers when allowed"] --> RET
 ```
 
 ### Top-Level Configuration
@@ -286,7 +286,7 @@ Below is a **complete configuration** combining logging, DNS caching (serve-stal
 Verify each feature after starting:
 - **Blocking rule**: `dig @127.0.0.1 -p 5353 ads.example.com A` → returns `NXDOMAIN`
 - **Split routing & default group**: `dig @127.0.0.1 -p 5353 example.cn A` (via `ali-udp`), `dig @127.0.0.1 -p 5353 example.com A` (via `global-failover`)
-- **Health & stats**: `curl http://127.0.0.1:9153/health`, `curl http://127.0.0.1:9153/stats`
+- **Metrics & stats**: `curl http://127.0.0.1:9153/metrics`, `curl http://127.0.0.1:9153/stats`
 
 </details>
 

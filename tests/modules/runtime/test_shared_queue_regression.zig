@@ -24,6 +24,7 @@ test "shared queue: one destination uses the full pool and returns slots to othe
             }
         }
         try std.testing.expectEqual(capacity, expected);
+        try std.testing.expectEqual(capacity, destinations[0].queueStats().peak);
         for (&destinations, 0..) |*queue, i| {
             try std.testing.expectEqual(.queued, queue.push(@intCast(i)));
             try std.testing.expectEqual(1, queue.drainTo(batch[0..1]));

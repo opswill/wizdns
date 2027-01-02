@@ -47,6 +47,25 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !std.jso
 
     if (root.get("global")) |g| {
         if (g != .null) {
+            if (g != .object) {
+                common.reportLoadError(SCOPE, "global", "global 必须是 JSON 对象", .{});
+                return error.InvalidGlobalType;
+            }
+            try common.requireKnownFields(types.Global, SCOPE, g.object, "global");
+            if (g.object.get("metrics")) |m| {
+                if (m == .object) try common.requireKnownFields(types.GlobalMetrics, SCOPE, m.object, "global.metrics");
+            }
+            if (g.object.get("cache")) |c| {
+                if (c == .object) try common.requireKnownFields(types.GlobalCacheConfig, SCOPE, c.object, "global.cache");
+            }
+            if (g.object.get("log")) |l| {
+                if (l == .object) {
+                    try common.requireKnownFields(types.GlobalLog, SCOPE, l.object, "global.log");
+                    if (l.object.get("rotate")) |r| {
+                        if (r == .object) try common.requireKnownFields(types.GlobalLogRotate, SCOPE, r.object, "global.log.rotate");
+                    }
+                }
+            }
             config.global = std.json.parseFromValueLeaky(types.Global, arena_allocator, g, .{ .allocate = .alloc_always }) catch |err| {
                 common.reportLoadError(SCOPE, "global", "配置解析失败: {any}", .{err});
                 return err;
@@ -403,7 +422,7 @@ fn cloneActions(allocator: std.mem.Allocator, actions: []const types.Action) ![]
     const out = try allocator.alloc(types.Action, actions.len);
     for (actions, 0..) |act, i| {
         out[i] = switch (act) {
-            .forward => |f| .{ .forward = .{ .upstream = try allocator.dupe(u8, f.upstream), .cache = f.cache } },
+            .forward => |f| .{ .forward = .{ .upstream = try allocator.dupe(u8, f.upstream) } },
             .reply => |r| .{ .reply = .{
                 .rcode = try allocator.dupe(u8, r.rcode),
                 .resource = if (r.resource) |res| try allocator.dupe(u8, res) else null,
@@ -419,12 +438,13 @@ fn cloneActions(allocator: std.mem.Allocator, actions: []const types.Action) ![]
             } },
             .modify => |m| .{ .modify = .{
                 .set = if (m.set) |s| .{
+                    .cache = s.cache,
+                    .ttl = s.ttl,
                     .edns = if (s.edns) |e| .{
                         .ecs = if (e.ecs) |ecs| try allocator.dupe(u8, ecs) else null,
                     } else null,
                     .rdata = if (s.rdata) |rd| .{
-                        .addr = try cloneOptStringSlice(allocator, rd.addr),
-                        .ttl = rd.ttl,
+                        .addr = try cloneStringSlice(allocator, rd.addr),
                     } else null,
                 } else null,
                 .remove = m.remove,

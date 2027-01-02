@@ -11,9 +11,10 @@ pub const QueueMetrics = struct {
     max_len: usize = 0,
     oldest_age_ms: u32 = 0,
 
-    /// Capacity depends on shared storage, and the peak must track combined depth.
+    /// Capacity depends on shared storage, and the peak tracks the highest observed depth.
     pub fn addActivity(self: *QueueMetrics, queue: QueueMetrics) void {
         self.depth += queue.depth;
+        self.peak = @max(self.peak, queue.peak);
         self.dropped += queue.dropped;
         self.oldest_age_ms = @max(self.oldest_age_ms, queue.oldest_age_ms);
     }

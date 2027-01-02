@@ -6,7 +6,7 @@ WizDNS 提供全局统一的**路由后 DNS 报文缓存**，所有监听器与�
 
 ## 完整配置：启用缓存并验证命中
 
-以下为**可直接运行的完整配置**，开启 64 MiB 缓存与本机 `/stats` 接口，方便直接验证缓存命中：
+以下配置开启 64 MiB 缓存与本机 `/stats` 接口，方便直接验证缓存命中：
 
 ```json
 {
@@ -53,11 +53,11 @@ curl http://127.0.0.1:9153/stats
 
 ```mermaid
 flowchart TD
-  REQ["请求规则选定上游后"] --> ELIG{"允许缓存 (非 cache=false 且可规范化)?"}
+  REQ["请求规则选定上游后"] --> ELIG{"允许缓存 (非 modify.set.cache=false 且可规范化)?"}
   ELIG -->|"否 (绕过)"| UP["查询上游并执行响应规则"]
   ELIG -->|"是"| LOOK{"缓存查找"}
   LOOK -->|"未命中 / 超出 stale_ttl"| UP
-  UP --> STORE["按 TTL 与大小规则写入可复用响应"]
+  UP --> STORE["策略允许时按 TTL 与大小规则缓存"]
   STORE --> RET["返回客户端"]
   LOOK -->|"有效命中 (Fresh)"| PRE{"剩余寿命比例 < prefetch_threshold?"}
   PRE -->|"否"| HIT["恢复 TXID/大小写并递减 TTL"]
@@ -70,7 +70,7 @@ flowchart TD
   STALE --> RET
   BG --> RERUN["从默认路由重跑规则并跳过缓存读"]
   RERUN --> UPD{"键 / 策略版本 / 条目代次一致?"}
-  UPD -->|"是"| CACHEW["更新缓存条目"]
+  UPD -->|"是"| CACHEW["按响应策略与有效期更新、删除或保留条目"]
   UPD -->|"否"| DROP["丢弃结果 (superseded)"]
 ```
 
@@ -90,9 +90,9 @@ flowchart TD
 | `refresh_timeout_ms` | `integer` | `100` | `>= 1`（毫秒） | 后台 stale / prefetch 刷新请求的最大超时时间 |
 | `refresh_concurrency` | `integer \| null` | `2` | `1`–`256` | 全局后台刷新活动上限 `R` |
 
-## 常用配置片段（待合并）
+## 常用配置示例
 
-以下均为**待合并片段**，需合入包含 `listeners` 与 `upstreams` 的顶层配置中。
+以下示例均监听本机 `127.0.0.1:5353`：
 
 ### 生产推荐：启用 serve-stale 与预取
 
@@ -100,6 +100,7 @@ flowchart TD
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "cache": {
       "max_size": 128,
@@ -110,14 +111,33 @@ flowchart TD
       "refresh_concurrency": 2,
       "refresh_timeout_ms": 100
     }
-  }
+  },
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
 }
 ```
 
-### 全量字段参考片段
+### 全量字段参考配置
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "cache": {
       "max_size": 128,
@@ -132,7 +152,25 @@ flowchart TD
       "refresh_concurrency": 2,
       "refresh_timeout_ms": 100
     }
-  }
+  },
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
 }
 ```
 
@@ -144,14 +182,15 @@ flowchart TD
 - **规范化维度**：域名保留 DNS 标签边界并仅折叠 ASCII 大小写；键区分 QTYPE、QCLASS、Flags、传输类别、适用的 UDP 大小以及 EDNS 变体（含 DO 与规范化 ECS）。命中时自动恢复本次请求的 TXID 与 Question 大小写，并递减 TTL。
 - **绕过与不入库**：
   - 请求阶段的本地 `reply`、`reject` 与 `drop` 不查缓存也不入库。
-  - 在规则中设置 `"forward": {"upstream": "internal", "cache": false}` 可让该轮转发跳过读写与刷新。
+  - 在 `forward` 前加入 `{"modify":{"set":{"cache":false}}}` 可让本轮强制回源并跳过缓存写入与刷新。
+  - 在响应 `accept` 或 `reply` 前使用同一动作可按响应内容禁止入库，不影响客户端 TTL。若还需客户端看到零 TTL，可在 `accept` 前设置 `modify.set.ttl: 0`。
   - 响应阶段 `continue` 会丢弃当前中间结果并从下一组重选路由与缓存键（即便后续路径命中，前一步上游仍可能已查询）。
   - 仅改写 ECS 时，即便响应规则包含 `reply`，仍可按改写后的有效请求共享。
 
 ### 有效期、刷新与内存预算
 
 - **不可缓存的答复**：零寿命答复不入库；NXDOMAIN 与 NODATA 必须携带有效 SOA 才可负缓存。截断（TC）、转介、SERVFAIL、REFUSED、认证报文、带 COOKIE 的响应、压缩问题名及其他无法安全复用的报文不共享。首次回源返回给客户端的原始答复不受 `min_ttl` / `max_ttl` 改写。
-- **后台刷新一致性**：后台刷新从默认路由重跑策略并跳过缓存读取，仅当原缓存键、策略版本（policy epoch）与条目代次均未变化时才替换条目。资源快照发布后会推进策略版本，使旧条目失效。
+- **后台刷新一致性**：后台刷新从默认路由重跑策略并跳过缓存读取，仅当原缓存键、策略版本（policy epoch）与条目代次均未变化时才可替换或删除条目。有效刷新答复被响应规则禁止入库或寿命为零时删除旧条目。即使 NXDOMAIN 没有 SOA，响应规则明确禁写时也会删除旧条目。超时和临时失败保留原有过期兜底策略。资源快照发布后会推进策略版本，使旧条目失效。
 - **刷新队列与载荷限额**：设 `R = refresh_concurrency`，最多允许 `1024 × R` 个任务排队，等待与活动刷新共享 `256 KiB × R` 的请求载荷额度（默认 `512 KiB`）。任一额度不足时跳过本次入队，不影响前台命中答复正常返回。
 - **内存评估**：`max_size` 计入条目头、键、报文、对齐与 TTL 表；索引、响应副本与刷新队列另占内存，且各分片独立驱逐。建议结合 `/stats` 中的 `cache.bytes`、`cache.evictions`、`refresh.payload_bytes` 与真实上游请求量评估容量。
 
@@ -159,4 +198,4 @@ flowchart TD
 
 - [全局配置（global）](/cn/configuration/global.md)
 - [监控配置（global.metrics）](/cn/configuration/metrics.md) — 缓存与刷新指标说明
-- [规则动作（rules）](/cn/configuration/rules/actions.md) — `forward.cache` 与 `continue` 语义
+- [规则动作（rules）](/cn/configuration/rules/actions.md) — `modify.set.cache` 与 `continue` 语义

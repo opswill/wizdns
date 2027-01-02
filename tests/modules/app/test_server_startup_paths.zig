@@ -90,7 +90,7 @@ test "integration.server: all-proxied upstreams fail before runtime and logger i
     const cfg = try std.testing.allocator.print(
         \\{{
         \\  "global": {{
-        \\    "log": {{ "level": "err", "output": {s} }},
+        \\    "log": {{ "level": "error", "output": {s} }},
         \\    "metrics": {{ "address": "127.0.0.1", "port": 19153 }}
         \\  }},
         \\  "listeners": [

@@ -26,16 +26,28 @@ pub fn snapshot(self: anytype, allocator: std.mem.Allocator) !snapshots.MetricsS
     const listeners = try snapshotListeners(self, allocator);
     errdefer allocator.free(listeners);
 
-    const upstreams = try snapshotUpstreams(self, allocator);
+    const upstreams, const upstream_groups, const resources, const refresh, const cache_stats = blk: {
+        self.sources_mutex.lockUncancelable(self.io);
+        defer self.sources_mutex.unlock(self.io);
+
+        const upstreams_out = try snapshotUpstreamsLocked(self, allocator);
+        errdefer allocator.free(upstreams_out);
+
+        const upstream_groups_out = try snapshotUpstreamGroupsLocked(self, allocator);
+        errdefer snapshots.freeUpstreamGroups(allocator, upstream_groups_out);
+
+        const resources_out = if (self.resource_source) |source|
+            try source.snapshot_fn(source.ctx, allocator)
+        else
+            try allocator.alloc(snapshots.ResourceSnapshot, 0);
+        errdefer allocator.free(resources_out);
+
+        const refresh_out = if (self.refresh_source) |source| source.snapshot_fn(source.ctx) else null;
+        const cache_out = if (self.cache) |cache| cache.stats() else null;
+        break :blk .{ upstreams_out, upstream_groups_out, resources_out, refresh_out, cache_out };
+    };
     errdefer allocator.free(upstreams);
-
-    const upstream_groups = try snapshotUpstreamGroups(self, allocator);
     errdefer snapshots.freeUpstreamGroups(allocator, upstream_groups);
-
-    const resources = if (self.resource_source) |source|
-        try source.snapshot_fn(source.ctx, allocator)
-    else
-        try allocator.alloc(snapshots.ResourceSnapshot, 0);
     errdefer allocator.free(resources);
 
     const rule_hits = try snapshotRuleHits(self, allocator);
@@ -79,7 +91,7 @@ pub fn snapshot(self: anytype, allocator: std.mem.Allocator) !snapshots.MetricsS
         .upstreams = upstreams,
         .upstream_groups = upstream_groups,
         .resources = resources,
-        .refresh = if (self.refresh_source) |source| source.snapshot_fn(source.ctx) else null,
+        .refresh = refresh,
         .rules = .{
             .evaluations_request = self.evaluations_request_total.load(.monotonic),
             .evaluations_response = self.evaluations_response_total.load(.monotonic),
@@ -99,7 +111,7 @@ pub fn snapshot(self: anytype, allocator: std.mem.Allocator) !snapshots.MetricsS
             .modify = self.action_modify_total.load(.monotonic),
             .continue_count = self.action_continue_total.load(.monotonic),
         },
-        .cache = if (self.cache) |cache| cache.stats() else null,
+        .cache = cache_stats,
         .top_domains = top_domains,
     };
 }
@@ -160,7 +172,7 @@ fn snapshotListeners(self: anytype, allocator: std.mem.Allocator) ![]snapshots.L
     return listeners;
 }
 
-fn snapshotUpstreams(self: anytype, allocator: std.mem.Allocator) ![]snapshots.UpstreamSnapshot {
+fn snapshotUpstreamsLocked(self: anytype, allocator: std.mem.Allocator) ![]snapshots.UpstreamSnapshot {
     const result = try allocator.alloc(snapshots.UpstreamSnapshot, self.upstream_sources.items.len);
     for (self.upstream_sources.items, 0..) |source, idx| {
         result[idx] = source.snapshot_fn(source.ctx);
@@ -168,7 +180,7 @@ fn snapshotUpstreams(self: anytype, allocator: std.mem.Allocator) ![]snapshots.U
     return result;
 }
 
-fn snapshotUpstreamGroups(self: anytype, allocator: std.mem.Allocator) ![]snapshots.UpstreamGroupSnapshot {
+fn snapshotUpstreamGroupsLocked(self: anytype, allocator: std.mem.Allocator) ![]snapshots.UpstreamGroupSnapshot {
     const result = try allocator.alloc(snapshots.UpstreamGroupSnapshot, self.upstream_group_sources.items.len);
     errdefer allocator.free(result);
 

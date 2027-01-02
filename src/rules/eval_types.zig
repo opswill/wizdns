@@ -26,9 +26,9 @@ pub const RequestActionOutcome = struct {
 };
 
 pub const ResponseEvalResult = struct {
+    cache_allowed: bool = true,
     action: ?action_mod.ActionResult = null,
     modified_packet: ?[]u8 = null,
-    effective_rcode: ?u16 = null,
     continue_from_index: ?usize = null,
     continue_mark: ?[]const u8 = null,
 

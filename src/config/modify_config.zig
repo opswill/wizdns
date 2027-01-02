@@ -10,7 +10,7 @@ const SCOPE = "config.parser";
 pub fn freeModifyAction(allocator: std.mem.Allocator, modify: *const types.ModifyAction) void {
     if (modify.set) |set| {
         if (set.rdata) |rdata| {
-            if (rdata.addr) |addr| allocator.free(addr);
+            allocator.free(rdata.addr);
         }
     }
 }
@@ -66,7 +66,7 @@ fn parseModifySet(obj: std.json.ObjectMap, allocator: std.mem.Allocator, path: [
     var set = types.ModifySet{};
     errdefer {
         if (set.rdata) |rdata| {
-            if (rdata.addr) |addr| allocator.free(addr);
+            allocator.free(rdata.addr);
         }
     }
 
@@ -82,6 +82,20 @@ fn parseModifySet(obj: std.json.ObjectMap, allocator: std.mem.Allocator, path: [
             }
             var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
             set.edns = try edns_config.parseEdnsSet(field_val.object, common.formatPath(&pbuf, path, "edns", .{}));
+        } else if (std.mem.eql(u8, key, "cache")) {
+            if (field_val != .bool) {
+                var buf: [common.MAX_PATH_BUF]u8 = undefined;
+                common.reportLoadError(SCOPE, common.formatPath(&buf, path, "cache", .{}), "必须是布尔值", .{});
+                return error.InvalidModifyCacheType;
+            }
+            set.cache = field_val.bool;
+        } else if (std.mem.eql(u8, key, "ttl")) {
+            if (field_val != .integer or field_val.integer < 0 or field_val.integer > @import("../wire/dns/response_record.zig").MAX_TTL) {
+                var buf: [common.MAX_PATH_BUF]u8 = undefined;
+                common.reportLoadError(SCOPE, common.formatPath(&buf, path, "ttl", .{}), "TTL 必须为 0 到 2147483647 的整数", .{});
+                return error.InvalidTTL;
+            }
+            set.ttl = @intCast(field_val.integer);
         } else if (std.mem.eql(u8, key, "rdata")) {
             if (field_val != .object) {
                 var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
@@ -91,13 +105,13 @@ fn parseModifySet(obj: std.json.ObjectMap, allocator: std.mem.Allocator, path: [
             var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
             set.rdata = try parseRdataModify(field_val.object, allocator, common.formatPath(&pbuf, path, "rdata", .{}));
         } else {
-            common.reportLoadError(SCOPE, path, "modify.set 不支持字段 \"{s}\"（仅允许 edns/rdata）", .{key});
+            common.reportLoadError(SCOPE, path, "modify.set 不支持字段 \"{s}\"（仅允许 edns/rdata/ttl/cache）", .{key});
             return error.InvalidModifyAction;
         }
     }
 
     if (obj.count() == 0) {
-        common.reportLoadError(SCOPE, path, "modify.set 必须至少包含一个字段（edns、rdata）", .{});
+        common.reportLoadError(SCOPE, path, "modify.set 必须至少包含一个字段（edns、rdata、ttl、cache）", .{});
         return error.EmptyModifySet;
     }
 
@@ -146,30 +160,12 @@ fn parseModifyRemove(val: std.json.Value, path: []const u8) !types.ModifyRemove 
     return remove;
 }
 
-pub fn parseRdataModify(obj: std.json.ObjectMap, allocator: std.mem.Allocator, path: []const u8) !types.RdataModify {
-    var rdata_modify = types.RdataModify{};
-    errdefer if (rdata_modify.addr) |addr| allocator.free(addr);
-    try common.requireOnlyKnownFields(SCOPE, obj, path, .{ "addr", "ttl" }, "modify.set.rdata");
-
-    if (obj.get("addr")) |addr_val| {
-        var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-        const addr_path = common.formatPath(&pbuf, path, "addr", .{});
-        rdata_modify.addr = try common.parseStringArray(SCOPE, addr_val, allocator, addr_path);
-    }
-
-    if (obj.get("ttl")) |ttl_val| {
-        if (ttl_val != .integer or ttl_val.integer < 0 or ttl_val.integer > @import("../wire/dns/response_record.zig").MAX_TTL) {
-            var pbuf: [common.MAX_PATH_BUF]u8 = undefined;
-            common.reportLoadError(SCOPE, common.formatPath(&pbuf, path, "ttl", .{}), "TTL 必须为 0 到 2147483647 的整数", .{});
-            return error.InvalidTTL;
-        }
-        rdata_modify.ttl = @intCast(ttl_val.integer);
-    }
-
-    if (obj.count() == 0) {
-        common.reportLoadError(SCOPE, path, "rdata modify 必须至少包含一个字段（addr、ttl）", .{});
+fn parseRdataModify(obj: std.json.ObjectMap, allocator: std.mem.Allocator, path: []const u8) !types.RdataModify {
+    try common.requireOnlyKnownFields(SCOPE, obj, path, .{"addr"}, "modify.set.rdata");
+    const addr = obj.get("addr") orelse {
+        common.reportLoadError(SCOPE, path, "缺少 addr 字段", .{});
         return error.EmptyRdataModify;
-    }
-
-    return rdata_modify;
+    };
+    var buf: [common.MAX_PATH_BUF]u8 = undefined;
+    return .{ .addr = try common.parseStringArray(SCOPE, addr, allocator, common.formatPath(&buf, path, "addr", .{})) };
 }

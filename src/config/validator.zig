@@ -10,6 +10,8 @@ const validator_upstreams = @import("validator_upstreams.zig");
 
 const SCOPE = "config.validator";
 
+pub const requiresBootstrapUpstream = validator_upstreams.requiresBootstrapUpstream;
+
 fn reportError(path: []const u8, comptime fmt: []const u8, args: anytype) void {
     common.reportLoadError(SCOPE, path, fmt, args);
 }

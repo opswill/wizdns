@@ -6,7 +6,7 @@
 
 ## 完整配置：快速开启调试日志并追踪查询
 
-以下为**可直接运行的完整配置**，将 `debug` 日志输出到终端，便于排查单次 DNS 查询的完整链路：
+以下配置将 `debug` 日志输出到终端，便于排查单次 DNS 查询的完整链路：
 
 ```json
 {
@@ -53,7 +53,7 @@ dig @127.0.0.1 -p 5353 example.com A
 
 | 字段 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `level` | `string` | 是 | — | 日志级别：`debug` / `info` / `warn` / `error`（也兼容 `err`） |
+| `level` | `string` | 是 | — | 日志级别：`debug` / `info` / `warn` / `error` |
 | `output` | `string` | 否 | `console` | 输出目标。省略、`null` 或 `"console"` 表示输出到终端；其他非空字符串按文件路径处理（不能为空字符串） |
 | `rotate` | `object` | 否 | `null` | 日志轮转配置。仅在文件输出时生效，控制台输出时忽略 |
 
@@ -71,28 +71,47 @@ dig @127.0.0.1 -p 5353 example.com A
 
 ## 日志级别
 
-日志级别按阈值生效，详细程度由高到低为 `debug` > `info` > `warn` > `error`（`err`）：
+日志级别按阈值生效，详细程度由高到低为 `debug` > `info` > `warn` > `error`：
 
 | 级别 | 输出内容 | 适用场景 |
 |---|---|---|
 | `debug` | 全部日志（含请求详情、规则匹配与链路追踪） | 排障调试 |
 | `info` | 启动信息、配置摘要、资源更新、监听器与上游关键状态（含 `warn` / `error`） | **生产环境推荐** |
 | `warn` | 可恢复异常，如超时与重试（含 `error`） | 生产环境 |
-| `error` / `err` | 严重错误，如启动失败、资源加载失败 | 生产环境 |
+| `error` | 严重错误，如启动失败、资源加载失败 | 生产环境 |
 
-## 常用配置片段（待合并）
+## 常用配置示例
 
-以下均为**待合并片段**，需合并到包含 `listeners` 与 `upstreams` 的顶层配置中。
+以下示例均监听本机 `127.0.0.1:5353`：
 
 ### 生产推荐：终端 `info` 日志
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "log": {
       "level": "info"
     }
-  }
+  },
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
 }
 ```
 
@@ -100,6 +119,7 @@ dig @127.0.0.1 -p 5353 example.com A
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "log": {
       "level": "info",
@@ -110,7 +130,25 @@ dig @127.0.0.1 -p 5353 example.com A
         "max_files": 7
       }
     }
-  }
+  },
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
 }
 ```
 

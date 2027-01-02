@@ -90,3 +90,22 @@ test "config.loader: remote options preserve field errors and integer limits" {
         try std.testing.expectError(case.expected, config.loader.load(std.testing.io, std.testing.allocator, path));
     }
 }
+
+test "config.loader: global and global.metrics reject unknown fields with UnknownConfigField" {
+    const tmpdir = @import("../../support/core/tmpdir.zig");
+    var t = tmpdir.Tmp.init();
+    defer t.deinit();
+    const path = try t.pathAlloc(std.testing.allocator, "config.json");
+    defer std.testing.allocator.free(path);
+    const cases = [_]struct { json: []const u8, expected: anyerror }{
+        .{ .json = "{\"global\":123}", .expected = error.InvalidGlobalType },
+        .{ .json = "{\"global\":{\"unknown\":true}}", .expected = error.UnknownConfigField },
+        .{ .json = "{\"global\":{\"metrics\":{\"enabled\":true}}}", .expected = error.UnknownConfigField },
+        .{ .json = "{\"global\":{\"cache\":{\"unknown\":1}}}", .expected = error.UnknownConfigField },
+        .{ .json = "{\"global\":{\"log\":{\"level\":\"info\",\"rotate\":{\"unknown\":1}}}}", .expected = error.UnknownConfigField },
+    };
+    for (cases) |case| {
+        try tmpdir.writeFile(t.dir(), "config.json", case.json);
+        try std.testing.expectError(case.expected, config.loader.load(std.testing.io, std.testing.allocator, path));
+    }
+}

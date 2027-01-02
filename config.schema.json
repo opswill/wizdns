@@ -44,7 +44,7 @@
           "type": "null"
         }
       ],
-      "description": "默认兜底上游名称。未命中规则或未配置 rules 时使用；可引用 upstream.server 或 upstream.group。省略时沿用 bootstrap_upstream，若也省略则使用第一个不带 proxy 的 upstream.server。\n\nEnglish: Default upstream when no rule matches or rules are absent; references an upstream.server or upstream.group. Defaults to bootstrap_upstream, or the first upstream.server without proxy if both are omitted."
+      "description": "默认兜底上游名称。未命中规则或未配置 rules 时使用；可引用 upstream.server 或 upstream.group。省略时沿用 bootstrap_upstream；若无直连 bootstrap 上游，则使用第一个配置的 upstream。\n\nEnglish: Default upstream when no rule matches or rules are absent; references an upstream.server or upstream.group. Defaults to bootstrap_upstream, or the first configured upstream when no direct bootstrap upstream is present."
     },
     "bootstrap_upstream": {
       "anyOf": [
@@ -55,7 +55,7 @@
           "type": "null"
         }
       ],
-      "description": "bootstrap 上游名称，用于解析 SOCKS5 控制面域名（代理地址及 UDP relay）；必须引用不带 proxy 的 upstream.server，不能引用 group。省略时使用第一个不带 proxy 的 upstream.server。\n\nEnglish: Bootstrap upstream for resolving SOCKS5 control-plane hostnames (proxy addresses and UDP relays). Must reference an upstream.server without proxy, never a group. Defaults to the first upstream.server without proxy."
+      "description": "bootstrap 上游名称，用于解析控制面域名（SOCKS5 代理地址、代理返回的 UDP relay 域名，以及直连下载远程资源时的 URL 主机域名）；必须引用不带 proxy 的 upstream.server，不能引用 group。省略时自动使用第一个不带 proxy 的 upstream.server；仅当存在需要域名解析的 SOCKS5 代理（域名代理或可能使用 UDP association 的协议）或远程资源时才必须存在直连 server。\n\nEnglish: Bootstrap upstream for resolving control-plane hostnames (SOCKS5 proxy addresses, proxy-returned UDP relay hostnames, and remote resource URL hostnames on direct downloads). Must reference an upstream.server without proxy, never a group. When omitted, uses the first direct upstream.server without proxy; a direct server is required only when a proxied upstream (domain proxy or UDP-capable protocol) or remote resource requires hostname resolution."
     },
     "rules": {
       "anyOf": [
@@ -95,14 +95,13 @@
   "additionalProperties": false,
   "$defs": {
     "LogLevel": {
-      "description": "日志级别。运行时仅接受 debug/info/warn/error/err。\n\nEnglish: Log level. Runtime accepts only debug/info/warn/error/err.",
+      "description": "日志级别。运行时仅接受 debug/info/warn/error。\n\nEnglish: Log level. Runtime accepts only debug/info/warn/error.",
       "type": "string",
       "enum": [
         "debug",
         "info",
         "warn",
-        "error",
-        "err"
+        "error"
       ]
     },
     "UpstreamProtocolName": {
@@ -149,7 +148,7 @@
               "type": "null"
             }
           ],
-          "description": "Metrics 管理端口配置。只要配置该对象即启用 /metrics、/stats、/health 管理接口。\n\nEnglish: Metrics management port. Configuring this object enables /metrics, /stats and /health."
+          "description": "Metrics 管理端口配置。只要配置该对象即启用 /metrics、/stats 管理接口。\n\nEnglish: Metrics management port. Configuring this object enables /metrics and /stats."
         }
       },
       "additionalProperties": false
@@ -1391,8 +1390,17 @@
                 "properties": {
                   "set": {
                     "type": "object",
-                    "required": [
-                      "rdata"
+                    "anyOf": [
+                      {
+                        "required": [
+                          "rdata"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "ttl"
+                        ]
+                      }
                     ]
                   }
                 }
@@ -1491,11 +1499,6 @@
           "properties": {
             "upstream": {
               "type": "string"
-            },
-            "cache": {
-              "type": "boolean",
-              "default": true,
-              "description": "false 使本轮转发跳过缓存读取、写入和刷新。\n\nEnglish: Set to false to skip cache reads, writes and refreshes for this forwarding step."
             }
           },
           "required": [
@@ -2040,21 +2043,18 @@
         },
         "rdata": {
           "$ref": "#/$defs/ModifySetRdata"
+        },
+        "cache": {
+          "type": "boolean",
+          "description": "请求阶段设为 false 跳过本轮缓存读写和刷新。响应阶段设为 false 禁止最终答复入库。\n\nEnglish: In requests, false bypasses cache reads, writes and refresh for this step. In responses, false prevents storing the final answer."
+        },
+        "ttl": {
+          "$ref": "#/$defs/ReplyTtl",
+          "description": "仅响应阶段。改写 Answer 中普通记录及负响应 Authority 中 SOA 的 TTL（秒）。\n\nEnglish: Response only. Set the TTL in seconds on ordinary Answer records and Authority SOA records in negative responses."
         }
       },
-      "anyOf": [
-        {
-          "required": [
-            "edns"
-          ]
-        },
-        {
-          "required": [
-            "rdata"
-          ]
-        }
-      ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "minProperties": 1
     },
     "ModifySetEdns": {
       "type": "object",
@@ -2080,24 +2080,12 @@
           "minItems": 1,
           "maxItems": 2,
           "description": "仅用于响应阶段。可分别提供一个 IPv4 和一个 IPv6 地址；每个地址族最多一个。\n\nEnglish: Response phase only. May provide one IPv4 and one IPv6 address; at most one per address family."
-        },
-        "ttl": {
-          "$ref": "#/$defs/ReplyTtl"
         }
       },
-      "anyOf": [
-        {
-          "required": [
-            "addr"
-          ]
-        },
-        {
-          "required": [
-            "ttl"
-          ]
-        }
-      ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "addr"
+      ]
     },
     "ModifyRemove": {
       "description": "允许删除的路径白名单。当前仅支持 edns.ecs。\n\nEnglish: Allowed removal paths; currently only edns.ecs.",
@@ -3086,7 +3074,7 @@
                   "type": "string",
                   "format": "uri",
                   "pattern": "^https?://",
-                  "description": "远程 URL（HTTP 或 HTTPS）。资源会被下载并缓存在本地。\n\nEnglish: Remote HTTP/HTTPS URL. Content is downloaded and cached locally.",
+                  "description": "远程 URL（HTTP 或 HTTPS）。资源会被下载并缓存在本地。未配置 proxy 且 URL 主机为域名时，通过 bootstrap_upstream 解析主机域名。\n\nEnglish: Remote HTTP/HTTPS URL. Content is downloaded and cached locally. When proxy is omitted and the URL host is a domain name, it is resolved through bootstrap_upstream.",
                   "examples": [
                     "https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/anti-ad-domains.txt",
                     "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",

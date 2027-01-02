@@ -17,16 +17,23 @@ pub inline fn process(
     resource_manager: ?*ResourceManager,
     actions: []const predicates_mod.CompiledAction,
 ) !eval_types.RequestActionOutcome {
-    if (actions.len != 0) switch (actions[0]) {
+    var cache_allowed = true;
+    var remaining = actions;
+    while (remaining.len != 0) : (remaining = remaining[1..]) switch (remaining[0]) {
         .@"continue" => |*mark| return continueRule(evaluation.allocator, evaluation.context.marks, mark),
-        .forward => |fwd| return forward(evaluation.context.request_id orelse "", fwd, null),
-        .reject_drop, .reject_rcode => return reject(evaluation.context.request_id orelse "", &actions[0]),
-        else => {},
+        .forward => |fwd| return forward(evaluation.context.request_id orelse "", fwd, null, cache_allowed),
+        .reject_drop, .reject_rcode => return reject(evaluation.context.request_id orelse "", &remaining[0]),
+        .modify => |mod| {
+            if (mod.packet_action != null) break;
+            cache_allowed = mod.cache orelse cache_allowed;
+            metrics_observe.noteAction(.modify);
+        },
+        else => break,
     };
-    return processEditsAndTerminal(evaluation, resource_manager, actions);
+    return processEditsAndTerminal(evaluation, resource_manager, remaining, cache_allowed);
 }
 
-fn forward(request_id: []const u8, fwd: @FieldType(predicates_mod.CompiledAction, "forward"), modified: ?[]u8) eval_types.RequestActionOutcome {
+fn forward(request_id: []const u8, fwd: @FieldType(predicates_mod.CompiledAction, "forward"), modified: ?[]u8, cache_allowed: bool) eval_types.RequestActionOutcome {
     const upstream = fwd.upstream;
     logger.debugWithId(SCOPE, request_id, "执行动作: type=forward upstream={s}", .{upstream});
     metrics_observe.noteForwardAction(upstream);
@@ -34,7 +41,7 @@ fn forward(request_id: []const u8, fwd: @FieldType(predicates_mod.CompiledAction
         .action = .{ .forward = .{ .named = upstream } },
         .modified_packet = modified,
         .forward_target_index = fwd.target_index,
-        .cache_allowed = fwd.cache,
+        .cache_allowed = cache_allowed,
     };
 }
 
@@ -80,17 +87,24 @@ fn processEditsAndTerminal(
     evaluation: *const request_match.Evaluation,
     resource_manager: ?*ResourceManager,
     actions: []const predicates_mod.CompiledAction,
+    initial_cache_allowed: bool,
 ) !eval_types.RequestActionOutcome {
     const context = evaluation.context;
     const result_allocator = evaluation.allocator;
     const request_id = context.request_id orelse "";
+    var cache_allowed = initial_cache_allowed;
     var edits: action_mod.PacketEdits = .{};
     defer edits.deinit(result_allocator);
 
     for (actions) |*compiled| {
         switch (compiled.*) {
             .modify => |mod| {
-                if (try edits.apply(mod.action, .{
+                cache_allowed = mod.cache orelse cache_allowed;
+                const packet_action = mod.packet_action orelse {
+                    metrics_observe.noteAction(.modify);
+                    continue;
+                };
+                if (try edits.apply(packet_action, .{
                     .dns_packet = context.request_packet orelse return error.NoDnsPacket,
                     .compiled_ecs = mod.ecs,
                     .edns_opt = context.request_edns,
@@ -99,7 +113,7 @@ fn processEditsAndTerminal(
                 }, if (mod.has_following_modify) .header_only else .none)) metrics_observe.noteAction(.modify);
             },
             .@"continue" => |*mark| return continueRule(result_allocator, context.marks, mark),
-            .forward => |fwd| return forward(request_id, fwd, edits.takePacket()),
+            .forward => |fwd| return forward(request_id, fwd, edits.takePacket(), cache_allowed),
             .reply => |rep_info| {
                 const rep = rep_info.action.*;
                 if (rep.resource) |res_name| {

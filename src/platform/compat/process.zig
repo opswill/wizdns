@@ -119,8 +119,13 @@ const macos_process = if (builtin.os.tag == .macos)
             pti_priority: i32,
         };
 
+        pub const PROC_PIDLISTFDS: c_int = 1;
         pub const PROC_PIDTASKINFO: c_int = 4;
-        extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *anyopaque, buffer_size: c_int) c_int;
+        pub const proc_fdinfo = extern struct {
+            proc_fd: i32,
+            proc_fdtype: u32,
+        };
+        extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: ?*anyopaque, buffer_size: c_int) c_int;
 
         pub const KERN_SUCCESS: kern_return_t = 0;
         pub const MACH_TASK_BASIC_INFO: integer_t = 20;
@@ -201,6 +206,7 @@ pub fn readProcessStatus(io: std.Io) !ProcessStatus {
 pub fn readProcessFd(io: std.Io) !ProcessFdStats {
     return switch (builtin.os.tag) {
         .linux => readProcessFdLinux(io),
+        .macos => readProcessFdMacos(),
         else => error.UnsupportedPlatform,
     };
 }
@@ -312,6 +318,17 @@ fn readProcessThreadsMacos() !ProcessThreadStats {
     const size = @sizeOf(macos_process.proc_taskinfo);
     if (macos_process.proc_pidinfo(std.c.getpid(), macos_process.PROC_PIDTASKINFO, 0, &info, size) != size) return error.ProcessQueryFailed;
     return .{ .thread_count = @intCast(info.pti_threadnum) };
+}
+
+fn readProcessFdMacos() !ProcessFdStats {
+    const bytes = macos_process.proc_pidinfo(std.c.getpid(), macos_process.PROC_PIDLISTFDS, 0, null, 0);
+    if (bytes < 0) return error.ProcessQueryFailed;
+    const limits = try std.posix.getrlimit(.NOFILE);
+    return .{
+        .open_count = @intCast(@divTrunc(bytes, @as(c_int, @sizeOf(macos_process.proc_fdinfo)))),
+        .soft_limit = normalizeRlimit(limits.cur),
+        .hard_limit = normalizeRlimit(limits.max),
+    };
 }
 
 fn readProcessCpuMacos() !ProcessCpuStats {

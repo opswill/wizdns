@@ -81,30 +81,6 @@ pub fn parseRcode(rcode_str: []const u8) !u8 {
     return error.InvalidRcode;
 }
 
-fn applyRdataSetOp(
-    rdata_modify: types.RdataModify,
-    context: *ModifyContext,
-    current_packet: *[]const u8,
-    modified_packet: *?[]u8,
-) !void {
-    const request_id = context.request_id;
-    logger.debugWithId(SCOPE, request_id, "执行修改动作: kind=rdata", .{});
-
-    const modified = try packet_builder.modifyRdata(
-        current_packet.*,
-        null,
-        null,
-        rdata_modify.addr,
-        rdata_modify.ttl,
-        context.allocator,
-    );
-
-    if (modified_packet.*) |old| context.allocator.free(old);
-    modified_packet.* = modified;
-    current_packet.* = modified;
-    logger.debugWithId(SCOPE, request_id, "修改动作完成: kind=rdata packet_len={d}", .{modified.len});
-}
-
 fn applyEdnsOps(
     remove_ecs: bool,
     set_ecs: ?[]const u8,
@@ -168,8 +144,9 @@ pub fn executeModifyAction(
     var current_packet = context.dns_packet;
 
     if (modify_action.set) |set_ops| {
-        if (set_ops.rdata) |rdata_modify| {
-            try applyRdataSetOp(rdata_modify, context, &current_packet, &modified_packet);
+        if (set_ops.rdata != null or set_ops.ttl != null) {
+            modified_packet = try packet_builder.modifyRecords(current_packet, if (set_ops.rdata) |rd| rd.addr else null, set_ops.ttl, context.allocator);
+            current_packet = modified_packet.?;
         }
     }
 

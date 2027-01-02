@@ -5,10 +5,10 @@ const logger = @import("../observability/logger.zig");
 
 const SCOPE = "query.metrics";
 
-pub fn noteFinalResponse(listener_name: ?[]const u8, response_size: usize, effective_rcode: u16) void {
+pub fn noteFinalResponseByIndex(listener_idx: ?usize, response_size: usize, effective_rcode: u16) void {
     if (metrics_registry.metricsCollector()) |collector| {
         collector.observeResponseSize(response_size);
-        collector.noteFinalResponse(listener_name, effective_rcode);
+        collector.noteFinalResponseByIndex(listener_idx, effective_rcode);
     }
 }
 

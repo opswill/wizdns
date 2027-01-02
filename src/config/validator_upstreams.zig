@@ -106,14 +106,59 @@ fn validateServerTlsConfig(protocol_type: dns_transport.Protocol, tls: types.TLS
     }
 }
 
+pub fn serverRequiresBootstrap(server: @FieldType(types.Upstream, "server")) bool {
+    const proxy = server.proxy orelse return false;
+    if (!dns_resolve.isIpAddress(proxy.address)) return true;
+
+    // SOCKS5 UDP ASSOCIATE replies may carry a domain-name relay address (ATYP_DOMAIN),
+    // so any proxied server that can use UDP/QUIC needs a bootstrap resolver.
+    const protocol_type = dns_transport.Protocol.fromConfigString(server.protocol) orelse return false;
+    return switch (protocol_type) {
+        .udp, .doq, .doh3 => true,
+        .tcp, .dot, .doh1, .doh2 => false,
+        .doh => dohAllowsH3(server.tls),
+    };
+}
+
+fn dohAllowsH3(tls_opt: ?types.TLSConfig) bool {
+    const tls = tls_opt orelse return true;
+    const protocols = tls.alpn_protocols orelse return true;
+    for (protocols) |token| {
+        if (alpn.classifyDohVersion(token)) |info| {
+            if (info.version == .h3) return true;
+        }
+    }
+    return false;
+}
+
+fn remoteResourceRequiresBootstrap(src: types.RemoteSource) bool {
+    if (src.proxy) |proxy| {
+        return !dns_resolve.isIpAddress(proxy.address);
+    }
+    const uri = std.Uri.parse(src.url) catch return false;
+    var host_buf: [512]u8 = undefined;
+    const host_raw = wire.http_authority.uriHost(uri, &host_buf) catch return true;
+    return !dns_resolve.isIpAddress(host_raw);
+}
+
+pub fn requiresBootstrapUpstream(cfg: *const types.Config) bool {
+    for (cfg.upstreams) |up| {
+        if (up == .server and serverRequiresBootstrap(up.server)) return true;
+    }
+    for (cfg.resources) |res| {
+        if (res.source == .remote and remoteResourceRequiresBootstrap(res.source.remote)) return true;
+    }
+    return false;
+}
+
 pub fn validateUpstreams(cfg: *const types.Config, index: *UpstreamIndex) !void {
     const has_direct_server = try validateNames(cfg, index);
     try validateServers(cfg);
     try validateGroups(cfg, index);
     try validateDefaultAndBootstrap(cfg, index);
 
-    if (!has_direct_server) {
-        reportError("upstreams", "必须至少配置一个不使用 proxy 的 upstream.server，作为 bootstrap 上游", .{});
+    if (!has_direct_server and requiresBootstrapUpstream(cfg)) {
+        reportError("upstreams", "当前配置存在需要域名解析的 SOCKS5 代理或远程资源，必须至少配置一个不使用 proxy 的 upstream.server，作为 bootstrap 上游", .{});
         return error.NoDirectServerUpstream;
     }
 }

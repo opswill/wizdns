@@ -5,6 +5,7 @@ const compat_atomic = @import("../platform/mod.zig").compat.atomic;
 const config_types = @import("../config/mod.zig").types;
 const platform = @import("../platform/mod.zig");
 const cache_mod = @import("../cache/mod.zig");
+const logger = @import("logger.zig");
 const metrics_atomic = @import("metrics_atomic.zig");
 const metrics_recording = @import("metrics_recording.zig");
 const metrics_collector_snapshot = @import("metrics_collector_snapshot.zig");
@@ -15,6 +16,8 @@ const snapshots = @import("metrics_snapshots.zig");
 
 const dns_resolve = platform.compat.dns_resolve;
 const compat_time = platform.compat.time;
+
+const SCOPE = "observability.metrics";
 
 pub const TOP_DOMAIN_LIMIT = buckets.TOP_DOMAIN_LIMIT;
 
@@ -54,6 +57,7 @@ pub const sizeBucketUpperBoundBytes = snapshots.sizeBucketUpperBoundBytes;
 
 const metrics_process = @import("metrics_process.zig");
 const metrics_top_domains = @import("metrics_top_domains.zig");
+pub const TOP_DOMAIN_DECAY_UPDATES = metrics_top_domains.TOP_DOMAIN_DECAY_UPDATES;
 
 pub const UpstreamSnapshotFn = metrics_sources.UpstreamSnapshotFn;
 pub const UpstreamGroupSnapshotFn = metrics_sources.UpstreamGroupSnapshotFn;
@@ -93,6 +97,7 @@ pub const MetricsCollector = struct {
     listeners: []ListenerEntry,
     listener_index: std.StringHashMap(usize),
     listener_runtime_mutex: std.Io.Mutex = .init,
+    sources_mutex: std.Io.Mutex = .init,
     rule_names: [][]const u8,
     upstream_names: [][]const u8,
     upstream_action_forward_counts: []compat_atomic.Value(u64),
@@ -258,6 +263,10 @@ pub const MetricsCollector = struct {
                 return;
             }
         }
+        logger.err(SCOPE, "listener runtime metrics 槽位已满，忽略注册: listener={s} capacity={d}", .{
+            listener_name,
+            self.listeners[idx].runtime_sources.len,
+        });
     }
 
     pub fn detachListenerRuntime(self: *MetricsCollector, listener_name: []const u8, ctx: *anyopaque) void {
@@ -275,6 +284,8 @@ pub const MetricsCollector = struct {
     }
 
     pub fn attachUpstream(self: *MetricsCollector, ctx: *anyopaque, snapshot_fn: UpstreamSnapshotFn) !void {
+        self.sources_mutex.lockUncancelable(self.io);
+        defer self.sources_mutex.unlock(self.io);
         try self.upstream_sources.append(self.allocator, .{
             .ctx = ctx,
             .snapshot_fn = snapshot_fn,
@@ -282,6 +293,8 @@ pub const MetricsCollector = struct {
     }
 
     pub fn attachUpstreamGroup(self: *MetricsCollector, ctx: *anyopaque, snapshot_fn: UpstreamGroupSnapshotFn) !void {
+        self.sources_mutex.lockUncancelable(self.io);
+        defer self.sources_mutex.unlock(self.io);
         try self.upstream_group_sources.append(self.allocator, .{
             .ctx = ctx,
             .snapshot_fn = snapshot_fn,
@@ -289,11 +302,15 @@ pub const MetricsCollector = struct {
     }
 
     pub fn clearUpstreamSources(self: *MetricsCollector) void {
+        self.sources_mutex.lockUncancelable(self.io);
+        defer self.sources_mutex.unlock(self.io);
         self.upstream_sources.clearRetainingCapacity();
         self.upstream_group_sources.clearRetainingCapacity();
     }
 
     pub fn attachResourceSource(self: *MetricsCollector, ctx: *anyopaque, snapshot_fn: ResourceSnapshotFn) void {
+        self.sources_mutex.lockUncancelable(self.io);
+        defer self.sources_mutex.unlock(self.io);
         self.resource_source = .{
             .ctx = ctx,
             .snapshot_fn = snapshot_fn,
@@ -301,10 +318,14 @@ pub const MetricsCollector = struct {
     }
 
     pub fn detachResourceSource(self: *MetricsCollector) void {
+        self.sources_mutex.lockUncancelable(self.io);
+        defer self.sources_mutex.unlock(self.io);
         self.resource_source = null;
     }
 
     pub fn attachRefreshSource(self: *MetricsCollector, ctx: *anyopaque, snapshot_fn: RefreshSnapshotFn) void {
+        self.sources_mutex.lockUncancelable(self.io);
+        defer self.sources_mutex.unlock(self.io);
         self.refresh_source = .{
             .ctx = ctx,
             .snapshot_fn = snapshot_fn,
@@ -312,15 +333,39 @@ pub const MetricsCollector = struct {
     }
 
     pub fn detachRefreshSource(self: *MetricsCollector) void {
+        self.sources_mutex.lockUncancelable(self.io);
+        defer self.sources_mutex.unlock(self.io);
         self.refresh_source = null;
+    }
+
+    pub fn attachCache(self: *MetricsCollector, store: ?*cache_mod.packet_store.PacketStore) void {
+        self.sources_mutex.lockUncancelable(self.io);
+        defer self.sources_mutex.unlock(self.io);
+        self.cache = store;
+    }
+
+    pub fn detachCache(self: *MetricsCollector) void {
+        self.attachCache(null);
+    }
+
+    pub fn resolveListenerIndex(self: *const MetricsCollector, listener_name: ?[]const u8) ?usize {
+        return metrics_recording.resolveListenerIndex(self, listener_name);
     }
 
     pub fn noteRequest(self: *MetricsCollector, listener_name: ?[]const u8, source_addr: ?dns_resolve.Address, qtype: u16) void {
         metrics_recording.noteRequest(self, listener_name, source_addr, qtype);
     }
 
+    pub fn noteRequestByIndex(self: *MetricsCollector, listener_idx: ?usize, source_addr: ?dns_resolve.Address, qtype: u16) void {
+        metrics_recording.noteRequestByIndex(self, listener_idx, source_addr, qtype);
+    }
+
     pub fn noteFinalResponse(self: *MetricsCollector, listener_name: ?[]const u8, rcode: u16) void {
         metrics_recording.noteFinalResponse(self, listener_name, rcode);
+    }
+
+    pub fn noteFinalResponseByIndex(self: *MetricsCollector, listener_idx: ?usize, rcode: u16) void {
+        metrics_recording.noteFinalResponseByIndex(self, listener_idx, rcode);
     }
 
     pub fn noteAction(self: *MetricsCollector, action: ActionKind) void {
@@ -374,6 +419,10 @@ pub const MetricsCollector = struct {
 
     pub fn observeRequestDuration(self: *MetricsCollector, listener_name: ?[]const u8, duration_ns: u64) void {
         metrics_recording.observeRequestDuration(self, listener_name, duration_ns);
+    }
+
+    pub fn observeRequestDurationByIndex(self: *MetricsCollector, listener_idx: ?usize, duration_ns: u64) void {
+        metrics_recording.observeRequestDurationByIndex(self, listener_idx, duration_ns);
     }
 
     pub fn observeRequestSize(self: *MetricsCollector, size_bytes: usize) void {

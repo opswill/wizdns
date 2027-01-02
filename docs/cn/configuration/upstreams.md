@@ -17,9 +17,9 @@
 
 ---
 
-## 快速开始（完整可运行配置）
+## 快速开始
 
-以下为**完整可运行配置**，在本机 `127.0.0.1:5353` 监听，定义直连 UDP 服务器与加密 DoT 服务器组成 `failover` 主备组，并显式指定 `default_upstream` 与 `bootstrap_upstream`：
+以下配置监听本机 `127.0.0.1:5353`，将直连 UDP 服务器与加密 DoT 服务器组成 `failover` 主备组，并显式指定 `default_upstream` 与 `bootstrap_upstream`：
 
 ```json
 {
@@ -89,7 +89,7 @@ dig @127.0.0.1 -p 5353 example.com A
 flowchart TD
   Q["查询进入转发阶段"] --> R{"规则指定 upstream?"}
   R -->|"是"| T["目标 server 或 group"]
-  R -->|"否"| D["default_upstream（省略时沿用 bootstrap_upstream）"]
+  R -->|"否"| D["default_upstream（省略时沿用 bootstrap_upstream，无则取首个上游）"]
   D --> T
   T -->|"group（至少 2 个 server，禁止嵌套）"| S["按策略调度 (failover / round_robin / race / random / qname_hash / least_inflight / adaptive_score)"]
   T -->|"server"| U["单 server 预算 (query_concurrency = U, 默认 64)"]
@@ -165,9 +165,9 @@ flowchart TD
 
 ---
 
-## 常见场景示例（完整可运行配置）
+## 常见场景示例
 
-以下各标签页均为**完整可运行配置**，默认监听 `127.0.0.1:5353`（最后一个带代理的示例需先在本机 `1080` / `1081` 端口运行 SOCKS5 代理）：
+以下示例均监听 `127.0.0.1:5353`（最后一个带代理的示例需先在本机 `1080` / `1081` 端口运行 SOCKS5 代理）：
 
 <!-- tabs:start -->
 
@@ -508,9 +508,9 @@ flowchart TD
 
 ### 路由与校验约定
 
-- `upstreams` 必须是数组，且至少配置一个不使用 `proxy` 的直连 `server`，供 bootstrap 域名解析使用。
-- `default_upstream` 可选，指定规则未命中或未配置 `rules[]` 时的默认兜底上游；可引用 `server` 或 `group`。省略时沿用 `bootstrap_upstream`。
-- `bootstrap_upstream` 可选，用于解析 SOCKS5 控制面域名（`server.proxy.address`、代理返回的 UDP relay 域名，以及远程资源的 `proxy.address`）；必须引用不带 `proxy` 的直连 `server`，**不能引用 `group`**。省略时使用第一个不带 `proxy` 的直连 `server`。
+- `upstreams` 必须是数组，至少包含一个上游；当配置存在需要域名解析的 SOCKS5 代理（`proxy.address` 为域名，或 `udp`/`doq`/允许 `h3` 的 `doh` 等可能使用 UDP association 的代理上游）或远程资源（直连下载的 URL 主机为域名，或远程资源 `proxy.address` 为域名）时，必须至少配置一个不使用 `proxy` 的直连 `server` 作为 bootstrap 上游。
+- `default_upstream` 可选，指定规则未命中或未配置 `rules[]` 时的默认兜底上游；可引用 `server` 或 `group`。省略时沿用 `bootstrap_upstream`；若无直连 bootstrap 上游，则使用第一个配置的 upstream。
+- `bootstrap_upstream` 可选，用于解析控制面域名（`server.proxy.address`、代理返回的 UDP relay 域名、远程资源的 `proxy.address`，以及直连下载远程资源时的 URL 主机域名）；必须引用不带 `proxy` 的直连 `server`，**不能引用 `group`**。省略时自动使用第一个不带 `proxy` 的直连 `server`；若当前配置无需 bootstrap 域名解析，也可以不配置直连 `server`。
 - 所有上游（`server` 与 `group`）的 `name` 必须全局唯一。
 - `upstreams[*].server.address` 仅支持 IPv4/IPv6 字面量，不支持域名。
 - `udp` / `tcp` 上游不允许配置 `tls`（必须省略或为 `null`）；`dot` / `doh` / `doq` 省略 `tls` 时自动生成安全默认配置。
@@ -557,7 +557,7 @@ flowchart TD
 
 ## 常见错误
 
-- **缺少直连 bootstrap 上游**：所有 `server` 都配置了 `proxy`，或 `bootstrap_upstream` 引用了 `group` / 带 `proxy` 的 `server`。
+- **缺少直连 bootstrap 上游**：配置了需要域名解析的 SOCKS5 代理（域名代理或可能使用 UDP association 的代理协议）或远程资源但所有 `server` 都配置了 `proxy`，或 `bootstrap_upstream` 引用了 `group` / 带 `proxy` 的 `server`。
 - **upstream 名称重复**：`server.name` 与 `group.name` 之间存在重名。
 - **server 地址写成域名**：`server.address` 仅支持 IPv4/IPv6 字面量。
 - **明文协议误配 `tls`**：`udp` / `tcp` 上游配置了非空的 `tls`。

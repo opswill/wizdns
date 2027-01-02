@@ -139,6 +139,13 @@ test "wire.cache_packet: distinguishes RFC 2308 negative responses from referral
     const referral = try buildReferral(allocator, query);
     defer allocator.free(referral);
 
+    for ([_][]const u8{ nxdomain, nodata }) |packet| {
+        const edited = try wizdns.wire.dns.builder.modifyRecords(packet, null, 0, allocator);
+        defer allocator.free(edited);
+        try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, edited[query.len + 6 ..][0..4], .big));
+        try std.testing.expectEqualSlices(u8, packet[query.len + 10 ..], edited[query.len + 10 ..]);
+        try std.testing.expectError(error.ZeroLifetime, cache_packet.analyze(edited, 1, 300, null, &offsets));
+    }
     const nx = try cache_packet.analyze(nxdomain, 1, 300, null, &offsets);
     try std.testing.expectEqual(.nxdomain, nx.classification);
     try std.testing.expectEqual(@as(u32, 60), nx.lifetime);
@@ -159,6 +166,39 @@ test "wire.cache_packet: complete negative packet expires with its shortest RR" 
     const analysis = try cache_packet.analyze(response, 1, 300, null, &offsets);
     try std.testing.expectEqual(.nxdomain, analysis.classification);
     try std.testing.expectEqual(@as(u32, 10), analysis.lifetime);
+}
+
+test "wire.dns: signed alias NODATA matches cache and TTL edits respect the effective RCODE" {
+    const dns = wizdns.wire.dns;
+    const a = std.testing.allocator;
+    const query = try buildDnsQuery(a, 1, "alias.example", 1);
+    defer a.free(query);
+    const base = try buildCnameSoaResponse(a, query, 10, 60);
+    defer a.free(base);
+    const sig = "\xc0\x0c\x00\x2e\x00\x01\x00\x00\x00\x3c\x00\x14\x00\x05" ++ @as([18]u8, @splat(0));
+    const opt = "\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x00";
+    const soa = base.len - 36;
+    const packet = try std.mem.concat(a, u8, &.{ base[0..soa], sig, base[soa..], opt });
+    defer a.free(packet);
+    packet[3] &= 0xf0;
+    packet[7] = 2;
+    packet[11] = 1;
+    var offsets: cache_packet.TtlOffsets = undefined;
+    for ([_]u16{ 1, 5, 255, 1 }, [_]u8{ 0, 0, 0, 1 }) |qt, extended| {
+        std.mem.writeInt(u16, packet[query.len - 4 ..][0..2], qt, .big);
+        packet[packet.len - 6] = extended;
+        const nodata = qt == 1 and extended == 0;
+        try std.testing.expectEqual(nodata, dns.response_classify.isNoDataPacket(packet, extended));
+        const edited = try dns.builder.modifyRecords(packet, null, 7, a);
+        defer a.free(edited);
+        const soa_ttl = std.mem.readInt(u32, edited[soa + sig.len + 6 ..][0..4], .big);
+        try std.testing.expectEqual(@as(u32, if (nodata) 7 else 120), soa_ttl);
+        if (nodata) {
+            const result = try cache_packet.analyze(edited, qt, 300, null, &offsets);
+            try std.testing.expectEqual(.nodata, result.classification);
+            try std.testing.expectEqual(7, result.lifetime);
+        }
+    }
 }
 
 test "wire.cache_packet: cached negative SOA TTL honors the effective lifetime" {
@@ -243,6 +283,7 @@ test "wire.cache_packet: excludes OPT pseudo TTL and rejects TSIG" {
     std.mem.writeInt(u16, tsig[base.len + 3 ..][0..2], 255, .big);
     std.mem.writeInt(u32, tsig[base.len + 5 ..][0..4], 0, .big);
     std.mem.writeInt(u16, tsig[base.len + 9 ..][0..2], 0, .big);
+    try std.testing.expectError(error.AuthenticatedPacket, wizdns.wire.dns.builder.modifyRecords(tsig, null, 60, allocator));
     try std.testing.expectError(error.UncacheableResponse, cache_packet.analyze(tsig, 1, 300, null, &offsets));
 }
 

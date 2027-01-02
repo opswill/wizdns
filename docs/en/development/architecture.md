@@ -144,6 +144,7 @@ flowchart TD
 ### Rules, resources, and DNS caching
 - Request rules and routing run before cache lookup by effective query, listener, logical upstream, and rule group. Hits skip upstream and response rules, restore TXID and Question case, and age TTLs.
 - Only final reusable forwarded answers are stored; direct local rule replies are never cached. Response `continue` selects a new route and key. `resources` and `rules` keep no separate result caches; resource reloads invalidate stale cache entries via policy epochs.
+- Request `modify.set.cache=false` bypasses reads, writes and refresh for this step. Response `false` prevents storage of the final answer. Valid refresh answers with zero lifetime or storage disabled invalidate only the same key, policy epoch and generation.
 
 ### Memory, errors, and logging
 - Pass `std.mem.Allocator` explicitly, roll back partial initialization with `errdefer`, and treat failure/shutdown paths with the same rigor as success paths.

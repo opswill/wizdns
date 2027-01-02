@@ -46,6 +46,20 @@ test "server.resolveLogSettings: invalid level fails instead of falling back" {
     };
 
     try std.testing.expectError(error.InvalidLogLevel, log_settings.resolveLogSettings(cfg_global));
+
+    const err_alias = @import("wizdns").config.types.Global{
+        .cache = null,
+        .log = .{ .level = "err" },
+    };
+    try std.testing.expectError(error.InvalidLogLevel, log_settings.resolveLogSettings(err_alias));
+
+    const err_valid = @import("wizdns").config.types.Global{
+        .cache = null,
+        .log = .{ .level = "error" },
+    };
+    const resolved = try log_settings.resolveLogSettings(err_valid);
+    try std.testing.expect(resolved.enabled);
+    try std.testing.expectEqual(@import("wizdns").observability.logger.Level.err, resolved.level);
 }
 
 test "server.resolveLogSettings: configured log without output keeps null output" {

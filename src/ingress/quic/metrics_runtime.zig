@@ -56,6 +56,6 @@ fn aggregate(queues: anytype, peak: *std.atomic.Value(usize)) runtime_metrics.Qu
         value.addActivity(state);
         value.max_len = state.max_len;
     }
-    value.peak = runtime_metrics.observePeak(peak, value.depth);
+    value.peak = @max(value.peak, runtime_metrics.observePeak(peak, value.depth));
     return value;
 }

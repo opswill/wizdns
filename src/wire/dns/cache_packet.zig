@@ -78,13 +78,13 @@ pub fn analyze(response: []const u8, requested_type: u16, negative_max_ttl: u32,
     const lifetime = switch (classification) {
         .positive => if (facts.min_ttl == std.math.maxInt(u32)) return error.UncacheableResponse else facts.min_ttl,
         .nxdomain, .nodata => @min(
-            facts.soa_lifetime orelse return error.UncacheableResponse,
+            facts.soa_lifetime orelse return error.MissingNegativeSoa,
             negative_max_ttl,
             facts.min_ttl,
         ),
         .referral, .temporary_failure => return error.UncacheableResponse,
     };
-    if (lifetime == 0) return error.UncacheableResponse;
+    if (lifetime == 0) return error.ZeroLifetime;
 
     return .{
         .classification = classification,
@@ -143,7 +143,7 @@ fn scan(
     for (0..header.ancount) |_| {
         const rr = try dns.wire_scan.scanResourceRecord(response, &pos);
         if (rr.rtype == TYPE_OPT) return error.UncacheableResponse;
-        if (rr.rtype == requested_type) facts.has_requested_answer = true;
+        if (dns.response_classify.answersQuestion(requested_type, rr.rtype)) facts.has_requested_answer = true;
         try noteTtl(rr, &facts, offsets);
     }
     for (0..header.nscount) |_| {

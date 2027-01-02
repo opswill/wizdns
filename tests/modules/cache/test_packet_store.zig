@@ -378,3 +378,42 @@ test "stale cache patches only the copy and stops serving outside the window" {
     try std.testing.expect(try store.lookup("k", packet, epoch, a) == null);
     try std.testing.expectEqual(1, store.stats().expired_misses);
 }
+
+test "refresh invalidates only its own generation on zero TTL or response policy" {
+    const a = std.testing.allocator;
+    var options = cacheOptions(4, 1024 * 1024);
+    options.min_ttl = 30;
+    options.stale_ttl = 300;
+    const store = try wizdns.cache.packet_store.PacketStore.init(a, options);
+    defer store.deinit();
+    const query = try buildDnsQuery(a, 1, "refresh.example", 1);
+    defer a.free(query);
+    const answer = try buildAResponse(a, query, 60);
+    defer a.free(answer);
+    const zero = try buildAResponse(a, query, 0);
+    defer a.free(zero);
+    const epoch = wizdns.cache.policy_epoch.current();
+    try std.testing.expect(!try store.store("key", zero, 1, .{ .policy_epoch = epoch }));
+    const nx = try wizdns.wire.dns.buildRejectResponse(query, 3, a);
+    defer a.free(nx);
+    for ([_][]const u8{ answer, nx, zero }, [_]bool{ false, false, true }) |response, allow| {
+        try std.testing.expect(try store.store("key", answer, 1, .{ .policy_epoch = epoch }));
+        const hit = (try store.lookup("key", query, epoch, a)).?;
+        defer a.free(hit.packet);
+        try std.testing.expectError(error.Superseded, store.store("key", response, 1, .{ .policy_epoch = epoch, .expected_generation = hit.generation - 1, .allow_store = allow }));
+        try std.testing.expectError(error.Superseded, store.store("key", response, 1, .{ .policy_epoch = epoch + 1, .expected_generation = hit.generation, .allow_store = allow }));
+        const write = wizdns.cache.packet_store.PacketStore.Write{ .policy_epoch = epoch, .expected_generation = hit.generation, .allow_store = allow };
+        const failure = try wizdns.wire.dns.buildRejectResponse(query, 2, a);
+        defer a.free(failure);
+        try std.testing.expect(!try store.store("key", failure, 1, write));
+        failure[2] |= 0x02;
+        failure[3] = 0x83;
+        try std.testing.expect(!try store.store("key", failure, 1, write));
+        try std.testing.expect(!try store.store("key", nx, 1, .{ .policy_epoch = epoch, .expected_generation = hit.generation }));
+        try std.testing.expect(store.refreshCurrent("key", epoch, hit.generation));
+        try std.testing.expect(!try store.store("key", response, 1, write));
+        try std.testing.expect(!store.refreshCurrent("key", epoch, hit.generation));
+        try std.testing.expectEqual(0, store.stats().entries);
+        try std.testing.expectEqual(0, store.stats().total_bytes);
+    }
+}

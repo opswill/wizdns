@@ -93,6 +93,8 @@ pub fn Mailbox(comptime Submit: type, comptime Cancel: type, comptime Terminal: 
             slots: []Slot,
             messages: []QueuedMessage,
             free_head: u32 = 0,
+            message_count: usize = 0,
+            message_peak: usize = 0,
             mutex: std.Io.Mutex = .init,
 
             pub fn init(allocator: std.mem.Allocator, capacity: u32) !Storage {
@@ -120,7 +122,6 @@ pub fn Mailbox(comptime Submit: type, comptime Cancel: type, comptime Terminal: 
         message_tail: usize = std.math.maxInt(usize),
         message_count: usize = 0,
         published_pending: std.atomic.Value(usize) = .init(0),
-        message_peak: usize = 0,
         message_dropped: usize = 0,
         publishers: LifetimeGate = .{},
         live: usize = 0,
@@ -333,6 +334,7 @@ pub fn Mailbox(comptime Submit: type, comptime Cancel: type, comptime Terminal: 
                 slot.pending -= 1;
             }
             self.message_count -= count;
+            self.storage.message_count -= count;
             self.published_pending.store(self.message_count, .seq_cst);
             if (self.message_count == 0) self.message_tail = std.math.maxInt(usize);
             return count;
@@ -364,7 +366,7 @@ pub fn Mailbox(comptime Submit: type, comptime Cancel: type, comptime Terminal: 
             defer self.mutex.unlock(std.Options.debug_io);
             return .{
                 .depth = self.message_count,
-                .peak = self.message_peak,
+                .peak = self.storage.message_peak,
                 .dropped = self.message_dropped,
                 .max_len = self.storage.messages.len,
                 .oldest_age_ms = if (self.message_count == 0) 0 else metrics.queueAgeMs(self.storage.messages[self.message_head].enqueued_ns),
@@ -404,8 +406,9 @@ pub fn Mailbox(comptime Submit: type, comptime Cancel: type, comptime Terminal: 
             }
             self.message_tail = index;
             self.message_count += 1;
+            self.storage.message_count += 1;
+            self.storage.message_peak = @max(self.storage.message_peak, self.storage.message_count);
             self.published_pending.store(self.message_count, .seq_cst);
-            self.message_peak = @max(self.message_peak, self.message_count);
         }
 
         fn wake(waker: anytype) ?anyerror {

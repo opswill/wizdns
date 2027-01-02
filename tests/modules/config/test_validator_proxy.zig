@@ -239,3 +239,179 @@ test "config.validator: remote resource proxy follows upstream proxy auth rules"
         try config.validator.validate(&cfg, allocator);
     }
 }
+
+test "config.validator: ip-proxied tcp/dot/non-h3 doh upstreams do not require direct bootstrap" {
+    const allocator = std.testing.allocator;
+    const lst = minimalListener(53615);
+    const h2_alpn = [_][]const u8{"h2"};
+    const h1_h2_alpn = [_][]const u8{ "h2", "http/1.1" };
+
+    const valid_cases = [_]config.types.Upstream{
+        .{ .server = .{
+            .name = "proxied-tcp",
+            .protocol = "tcp",
+            .address = "1.1.1.1",
+            .port = 53,
+            .proxy = .{ .address = "127.0.0.1", .port = 1080 },
+        } },
+        .{ .server = .{
+            .name = "proxied-dot",
+            .protocol = "dot",
+            .address = "1.1.1.1",
+            .port = 853,
+            .proxy = .{ .address = "::1", .port = 1080 },
+        } },
+        .{ .server = .{
+            .name = "proxied-doh-h2",
+            .protocol = "doh",
+            .address = "1.1.1.1",
+            .port = 443,
+            .tls = .{ .alpn_protocols = &h2_alpn },
+            .proxy = .{ .address = "127.0.0.1", .port = 1080 },
+        } },
+        .{ .server = .{
+            .name = "proxied-doh-h1-h2",
+            .protocol = "doh",
+            .address = "1.1.1.1",
+            .port = 443,
+            .tls = .{ .alpn_protocols = &h1_h2_alpn },
+            .proxy = .{ .address = "127.0.0.1", .port = 1080 },
+        } },
+    };
+
+    for (valid_cases) |up| {
+        const cfg = config.types.Config{
+            .listeners = &[_]config.types.Listener{lst},
+            .upstreams = &[_]config.types.Upstream{up},
+            .rules = &[_]config.types.Rule{},
+            .resources = &[_]config.types.ResourceConfig{},
+            .global = null,
+        };
+        try std.testing.expect(!config.validator.requiresBootstrapUpstream(&cfg));
+        try config.validator.validate(&cfg, allocator);
+    }
+}
+
+test "config.validator: udp/doq/h3-capable proxied upstreams require direct bootstrap" {
+    const allocator = std.testing.allocator;
+    const lst = minimalListener(53616);
+    const h3_alpn = [_][]const u8{ "h3", "h2" };
+
+    const requiring_cases = [_]config.types.Upstream{
+        .{ .server = .{
+            .name = "proxied-udp",
+            .protocol = "udp",
+            .address = "1.1.1.1",
+            .port = 53,
+            .proxy = .{ .address = "127.0.0.1", .port = 1080 },
+        } },
+        .{ .server = .{
+            .name = "proxied-doq",
+            .protocol = "doq",
+            .address = "1.1.1.1",
+            .port = 853,
+            .proxy = .{ .address = "127.0.0.1", .port = 1080 },
+        } },
+        .{ .server = .{
+            .name = "proxied-doh-default",
+            .protocol = "doh",
+            .address = "1.1.1.1",
+            .port = 443,
+            .proxy = .{ .address = "127.0.0.1", .port = 1080 },
+        } },
+        .{ .server = .{
+            .name = "proxied-doh-h3",
+            .protocol = "doh",
+            .address = "1.1.1.1",
+            .port = 443,
+            .tls = .{ .alpn_protocols = &h3_alpn },
+            .proxy = .{ .address = "127.0.0.1", .port = 1080 },
+        } },
+        .{ .server = .{
+            .name = "proxied-tcp-domain",
+            .protocol = "tcp",
+            .address = "1.1.1.1",
+            .port = 53,
+            .proxy = .{ .address = "proxy.local", .port = 1080 },
+        } },
+    };
+
+    for (requiring_cases) |up| {
+        const cfg = config.types.Config{
+            .listeners = &[_]config.types.Listener{lst},
+            .upstreams = &[_]config.types.Upstream{up},
+            .rules = &[_]config.types.Rule{},
+            .resources = &[_]config.types.ResourceConfig{},
+            .global = null,
+        };
+        try std.testing.expect(config.validator.requiresBootstrapUpstream(&cfg));
+        try std.testing.expectError(error.NoDirectServerUpstream, config.validator.validate(&cfg, allocator));
+    }
+}
+
+test "config.validator: remote resource bootstrap requirement follows direct domain and proxy host" {
+    const allocator = std.testing.allocator;
+    const lst = minimalListener(53617);
+    const proxied_tcp = config.types.Upstream{ .server = .{
+        .name = "proxied-tcp",
+        .protocol = "tcp",
+        .address = "1.1.1.1",
+        .port = 53,
+        .proxy = .{ .address = "127.0.0.1", .port = 1080 },
+    } };
+
+    // Direct remote download with domain URL requires bootstrap.
+    {
+        const cfg = config.types.Config{
+            .listeners = &[_]config.types.Listener{lst},
+            .upstreams = &[_]config.types.Upstream{proxied_tcp},
+            .resources = &[_]config.types.ResourceConfig{.{
+                .name = "remote-direct-domain",
+                .type = .remote,
+                .format = .domain_list,
+                .source = .{ .remote = .{
+                    .url = "https://example.com/list.txt",
+                } },
+            }},
+        };
+        try std.testing.expect(config.validator.requiresBootstrapUpstream(&cfg));
+        try std.testing.expectError(error.NoDirectServerUpstream, config.validator.validate(&cfg, allocator));
+    }
+
+    // Remote download via IP SOCKS5 proxy resolves target hostname remotely and needs no bootstrap.
+    {
+        const cfg = config.types.Config{
+            .listeners = &[_]config.types.Listener{lst},
+            .upstreams = &[_]config.types.Upstream{proxied_tcp},
+            .resources = &[_]config.types.ResourceConfig{.{
+                .name = "remote-ip-proxy",
+                .type = .remote,
+                .format = .domain_list,
+                .source = .{ .remote = .{
+                    .url = "https://example.com/list.txt",
+                    .proxy = .{ .address = "127.0.0.1", .port = 1080 },
+                } },
+            }},
+        };
+        try std.testing.expect(!config.validator.requiresBootstrapUpstream(&cfg));
+        try config.validator.validate(&cfg, allocator);
+    }
+
+    // Direct remote download with IP literal URL needs no bootstrap.
+    for ([_][]const u8{ "http://127.0.0.1:8080/list.txt", "http://[::1]:8080/list.txt" }) |url| {
+        const cfg = config.types.Config{
+            .listeners = &[_]config.types.Listener{lst},
+            .upstreams = &[_]config.types.Upstream{proxied_tcp},
+            .resources = &[_]config.types.ResourceConfig{.{
+                .name = "remote-direct-ip",
+                .type = .remote,
+                .format = .domain_list,
+                .source = .{ .remote = .{
+                    .url = url,
+                } },
+            }},
+        };
+        try std.testing.expect(!config.validator.requiresBootstrapUpstream(&cfg));
+        try config.validator.validate(&cfg, allocator);
+    }
+}

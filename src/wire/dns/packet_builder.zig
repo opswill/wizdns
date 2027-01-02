@@ -5,6 +5,7 @@ const framing = @import("framing.zig");
 const packet_parser = @import("packet_reader.zig");
 const wire_scan = @import("wire_scan.zig");
 const edns = @import("edns/mod.zig");
+const response_classify = @import("response_classify.zig");
 const ip_literal = @import("ip_literal.zig");
 
 pub const DnsPacketBuilder = struct {
@@ -169,6 +170,7 @@ pub fn modifyEdns(
     var pos = try wire_scan.questionSectionEnd(original_packet, header.qdcount);
     for (0..@as(usize, header.ancount) + header.nscount) |_| {
         const rr = try wire_scan.scanResourceRecord(original_packet, &pos);
+        try checkEditable(rr.rtype);
         if (rr.rtype == 41) return error.InvalidEdnsOptSection;
     }
     try builder.sections.appendSlice(allocator, original_packet[framing.HEADER_BYTES..pos]);
@@ -182,6 +184,7 @@ pub fn modifyEdns(
     var skipped_opt = false;
     for (0..header.arcount) |_| {
         const rr = try wire_scan.scanResourceRecord(original_packet, &pos);
+        try checkEditable(rr.rtype);
         if (rr.rtype == 41) {
             skipped_opt = true;
             continue;
@@ -283,11 +286,13 @@ fn appendDecompressedRecord(
     std.mem.writeInt(u16, out.items[rdlength_idx..][0..2], @intCast(rdata_out_len), .big);
 }
 
-/// Rewrite address records in the answer section.
-pub fn modifyRdata(
+fn checkEditable(rtype: u16) !void {
+    if (rtype == 24 or rtype == 250) return error.AuthenticatedPacket;
+}
+
+/// Rewrite answer TTLs and addresses in one copy. Negative TTLs live on the Authority SOA.
+pub fn modifyRecords(
     original_packet: []const u8,
-    rr_type: ?u16,
-    match_addrs: ?[]const []const u8,
     new_addrs: ?[]const []const u8,
     new_ttl: ?u32, // Null preserves the original TTL.
     allocator: std.mem.Allocator,
@@ -313,64 +318,48 @@ pub fn modifyRdata(
     const header = try packet_parser.parseHeader(original_packet);
     var result = try allocator.dupe(u8, original_packet);
     errdefer allocator.free(result);
-    var pos = try wire_scan.questionSectionEnd(original_packet, header.qdcount);
-
+    var pos: usize = 12;
+    var qtype: u16 = 0;
+    for (0..header.qdcount) |_| qtype = (try wire_scan.scanQuestion(original_packet, &pos)).qtype;
+    var has_requested_answer = false;
     for (0..header.ancount) |_| {
         const rr = try wire_scan.scanResourceRecord(original_packet, &pos);
+        try checkEditable(rr.rtype);
+        if (response_classify.answersQuestion(qtype, rr.rtype)) has_requested_answer = true;
         const rdata = original_packet[rr.rdata_start..rr.rdata_end];
         if ((rr.rtype == 1 and rdata.len != 4) or (rr.rtype == 28 and rdata.len != 16)) {
             return error.InvalidRdataLength;
         }
 
-        // Determine whether this RR should be modified. When replacement addresses are provided,
-        // only modify records whose address family has a configured replacement so a single-family
-        // rewrite (e.g. IPv4-only addr + ttl) never mutates the other family's TTL.
-        var should_modify = false;
-        const family_eligible = if (new_addrs != null)
-            (rr.rtype == 1 and new_ip4 != null) or (rr.rtype == 28 and new_ip6 != null)
-        else
-            (rr.rtype == 1 or rr.rtype == 28);
-
-        if ((rr_type == null or rr_type.? == rr.rtype) and family_eligible) {
-            if (match_addrs) |addrs| {
-                should_modify = matchIpAddress(rr.rtype, rdata, addrs);
-            } else {
-                should_modify = true;
-            }
-        }
-
-        if (should_modify) {
-            if (new_ttl) |ttl| std.mem.writeInt(u32, result[rr.ttl_offset..][0..4], ttl, .big);
-            if (rr.rtype == 1) {
-                if (new_ip4) |addr| @memcpy(result[rr.rdata_start..rr.rdata_end], &addr);
-            } else if (new_ip6) |addr| {
-                @memcpy(result[rr.rdata_start..rr.rdata_end], &addr);
-            }
+        if (rr.rtype == 41) return error.InvalidEdnsOptSection;
+        if (new_ttl) |ttl| std.mem.writeInt(u32, result[rr.ttl_offset..][0..4], ttl, .big);
+        if (rr.rtype == 1) {
+            if (new_ip4) |addr| @memcpy(result[rr.rdata_start..rr.rdata_end], &addr);
+        } else if (rr.rtype == 28) {
+            if (new_ip6) |addr| @memcpy(result[rr.rdata_start..rr.rdata_end], &addr);
         }
     }
 
+    const authority_start = pos;
+    const edit_soa = new_ttl != null and header.qdcount == 1 and header.nscount != 0 and switch (response_classify.classifyWithSoa(header.rcode, has_requested_answer)) {
+        .nodata, .nxdomain => true,
+        else => false,
+    };
     for (0..header.nscount) |_| {
-        try wire_scan.skipResourceRecord(original_packet, &pos);
+        const rr = try wire_scan.scanResourceRecord(original_packet, &pos);
+        try checkEditable(rr.rtype);
+        if (rr.rtype == 41) return error.InvalidEdnsOptSection;
+        if (edit_soa and rr.rtype == 6) std.mem.writeInt(u32, result[rr.ttl_offset..][0..4], new_ttl.?, .big);
     }
+    const authority_end = pos;
     for (0..header.arcount) |_| {
-        try wire_scan.skipResourceRecord(original_packet, &pos);
+        const rr = try wire_scan.scanResourceRecord(original_packet, &pos);
+        try checkEditable(rr.rtype);
+        // Extended errors are known only after scanning Authority.
+        if (edit_soa and rr.rtype == 41 and rr.ttl >> 24 != 0) {
+            @memcpy(result[authority_start..authority_end], original_packet[authority_start..authority_end]);
+        }
     }
     if (pos != original_packet.len) return error.TrailingPacketData;
-
     return result;
-}
-
-fn matchIpAddress(rtype: u16, rdata: []const u8, match_addrs: []const []const u8) bool {
-    for (match_addrs) |addr_str| {
-        if (rtype == 1 and rdata.len == 4) {
-            // IPv4
-            const expected = ip_literal.parseIpv4(addr_str) catch continue;
-            if (std.mem.eql(u8, rdata, &expected)) return true;
-        } else if (rtype == 28 and rdata.len == 16) {
-            // IPv6
-            const expected = ip_literal.parseIpv6(addr_str) catch continue;
-            if (std.mem.eql(u8, rdata, &expected)) return true;
-        }
-    }
-    return false;
 }

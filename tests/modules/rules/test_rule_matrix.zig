@@ -180,7 +180,7 @@ test "rules: response rule matrix preserves modify accept continue and drop sema
     const allocator = std.testing.allocator;
 
     const modify_actions = &[_]config_types.Action{
-        .{ .modify = .{ .set = .{ .rdata = .{ .addr = &[_][]const u8{"5.6.7.8"}, .ttl = 120 } } } },
+        .{ .modify = .{ .set = .{ .rdata = .{ .addr = &[_][]const u8{"5.6.7.8"} }, .ttl = 120 } } },
         .{ .accept = {} },
     };
     const reject_actions = &[_]config_types.Action{.{ .reject = .{ .rcode = "SERVFAIL" } }};

@@ -1,5 +1,6 @@
 // Shared QUIC listener packet ingress and dirty connection flushing.
 
+const metrics_lib = @import("../../observability/metrics.zig");
 const metrics_registry = @import("../../observability/metrics_registry.zig");
 const logger = @import("../../observability/logger.zig");
 const listener_utils = @import("../../runtime/listener/mod.zig");
@@ -9,6 +10,15 @@ const platform = @import("../../platform/mod.zig");
 const compat_socket = platform.compat.socket;
 const dns_resolve = platform.compat.dns_resolve;
 const ngtcp2 = platform.bindings.quic;
+
+pub fn markClosed(conn: anytype, reason: metrics_lib.ListenerCloseReason) void {
+    const Conn = @TypeOf(conn.*);
+    if (@hasDecl(Conn, "markClosedWithReason")) {
+        conn.markClosedWithReason(reason);
+    } else {
+        conn.markClosed();
+    }
+}
 
 pub fn requestFlush(conn: anytype) void {
     if ((conn.closed and !conn.pending_packet.hasPending()) or conn.dirty_queued) return;
@@ -56,7 +66,7 @@ pub fn PacketIngress(
                 const c = new_connection_fn(ctx, conns, route, peer_storage, peer_len, hd.dcid, hd.scid, retry) catch return;
                 pending_qualification = false;
                 conns.routes.commit(route, c, quic_runtime.CidKey.fromCid(c.server_scid)) catch {
-                    c.markClosed();
+                    markClosed(c, .internal_error);
                     c.deinit();
                     return;
                 };
@@ -81,18 +91,18 @@ pub fn PacketIngress(
             const rv = ngtcp2.conn_read_pkt(c.conn, &path, &pi, buf.ptr, buf.len, ts);
             if (rv == ngtcp2.c.NGTCP2_ERR_RETRY) {
                 sendRetryIfInitial(ctx.sender, route, &ctx.retry_secret, peer_storage, peer_len, buf);
-                c.markClosed();
+                markClosed(c, .completed);
                 return;
             }
             if (rv < 0) {
                 if (rv == ngtcp2.c.NGTCP2_ERR_DISCARD_PKT) {
                     // expected
                 } else if (rv == ngtcp2.c.NGTCP2_ERR_CLOSING or rv == ngtcp2.c.NGTCP2_ERR_DRAINING) {
-                    c.markClosed();
+                    markClosed(c, .peer_eof);
                 } else {
                     if (rv == ngtcp2.c.NGTCP2_ERR_DROP_CONN) {
                         logTlsFailureIfPresent(c, peer_storage, peer_len);
-                        c.markClosed();
+                        markClosed(c, .protocol_error);
                     } else {
                         const close_error = quic_runtime.transportCloseError(c.conn, rv);
                         closeConnection(c, c.close_error orelse close_error) catch |err| {
@@ -121,7 +131,8 @@ pub fn PacketIngress(
 
 pub fn deinitConnection(conn: anytype) void {
     if (metrics_registry.metricsCollector()) |collector| {
-        collector.noteConnectionClosed(conn.listener_name, .other);
+        const reason: metrics_lib.ListenerCloseReason = if (@hasField(@TypeOf(conn.*), "close_reason")) conn.close_reason else .other;
+        collector.noteConnectionClosed(conn.listener_name, reason);
     }
     conn.deinit();
 }
@@ -133,7 +144,7 @@ pub fn closeConnection(conn: anytype, close_error: ngtcp2.c.ngtcp2_ccerr) !void 
     var pi: ngtcp2.PacketInfo = undefined;
     @memset(@as([*]u8, @ptrCast(&pi))[0..@sizeOf(ngtcp2.PacketInfo)], 0);
     const size = ngtcp2.c.ngtcp2_conn_write_connection_close(conn.conn, &path, &pi, &buf, buf.len, &close_error, ngtcp2.timestamp());
-    conn.markClosed();
+    markClosed(conn, .protocol_error);
     if (size < 0) return error.WriteCloseFailed;
     if (size == 0) return;
     try conn.pending_packet.store(&path, buf[0..@intCast(size)]);

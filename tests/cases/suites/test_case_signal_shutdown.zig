@@ -62,12 +62,12 @@ fn shutdown(fault: ?process_trace.Fault) !void {
         sockets[connected] = try connect(port);
         connected += 1;
     }
-    try client.sendAll(sockets[0], "GET /health HTTP/1.1\r\n", compat.net.makeDeadlineNs(2000));
-    const health = try connect(ports[2]);
-    defer socket.close(health);
-    try client.sendAll(health, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", compat.net.makeDeadlineNs(2000));
+    try client.sendAll(sockets[0], "GET /stats HTTP/1.1\r\n", compat.net.makeDeadlineNs(2000));
+    const stats_sock = try connect(ports[2]);
+    defer socket.close(stats_sock);
+    try client.sendAll(stats_sock, "GET /stats HTTP/1.1\r\nHost: localhost\r\n\r\n", compat.net.makeDeadlineNs(2000));
     var response: [16]u8 = undefined;
-    try client.recvExact(health, &response, compat.net.makeDeadlineNs(2000));
+    try client.recvExact(stats_sock, &response, compat.net.makeDeadlineNs(2000));
     try std.testing.expect(std.mem.indexOf(u8, &response, "200 OK") != null);
     try client.sendAll(sockets[2], "\x16\x03\x03\x00", compat.net.makeDeadlineNs(2000));
     try client.sendAll(sockets[3], "\x00", compat.net.makeDeadlineNs(2000));

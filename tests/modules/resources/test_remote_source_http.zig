@@ -407,6 +407,25 @@ test "resources.remote: redirects share one download timeout" {
     ));
 }
 
+test "resources.remote: redirect to hostname requires bootstrap even from a literal IP" {
+    const response = "HTTP/1.1 302 Found\r\nLocation: http://localhost:80/data\r\nConnection: close\r\n\r\n";
+    const responses = [_][]const u8{response};
+    const delays = [_]?u64{0};
+    var server = try ResponseServer.init(std.testing.allocator, &responses, &delays, null);
+    defer server.deinit() catch |err| std.debug.panic("resource HTTP fixture failed: {t}", .{err});
+
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/redirect", .{server.port});
+    defer std.testing.allocator.free(url);
+    try std.testing.expectError(error.MissingBootstrapResolver, remote.load(
+        std.testing.io,
+        std.testing.allocator,
+        .{ .url = url, .timeout = "1s", .update_interval = "0" },
+        TEST_TIMEOUT_MS,
+        "remote-redirect-bootstrap",
+        null,
+    ));
+}
+
 test "resources.remote: redirect rejects non-http scheme even with explicit port" {
     const response = "HTTP/1.1 302 Found\r\nLocation: ftp://127.0.0.1:21/data\r\nConnection: close\r\n\r\n";
     const responses = [_][]const u8{response};

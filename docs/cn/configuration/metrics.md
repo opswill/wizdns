@@ -1,18 +1,17 @@
 # 监控配置（global.metrics）
 
-`global.metrics` 用于启用 WizDNS 的 HTTP/1.1 管理观测端口，提供三个固定只读路径：
+`global.metrics` 用于启用 WizDNS 的 HTTP/1.1 管理观测端口，提供两个固定只读路径：
 
 | 路径 | Content-Type | 用途 |
 |---|---|---|
-| `GET /metrics` | `text/plain; version=0.0.4` | Prometheus 文本格式，适合 Prometheus、VictoriaMetrics、Grafana Agent 等采集 |
+| `GET /metrics` | `text/plain; version=0.0.4; charset=utf-8` | Prometheus 文本格式，适合 Prometheus、VictoriaMetrics、Grafana Agent 等采集 |
 | `GET /stats` | `application/json` | 面向人工排查的 JSON 摘要，包含 Top Domains 等高基数信息 |
-| `GET /health` | `application/json` | 轻量健康检查，固定返回 `{"status":"ok"}`（仅表示管理端口可用，不代表上游可用） |
 
 > 只要配置了 `global.metrics` 对象（即使是 `{}`）即启用管理端口，无需 `enabled` 字段；省略或设为 `null` 时关闭。
 
 ## 完整配置：启用本机管理端口并验证
 
-以下为**可直接运行的完整配置**，以默认地址端口 `127.0.0.1:9153` 开启管理接口：
+以下配置以默认地址端口 `127.0.0.1:9153` 开启管理接口：
 
 ```json
 {
@@ -41,11 +40,10 @@
 }
 ```
 
-启动 WizDNS 后，先发送一次测试查询，再访问三个只读端点验证：
+启动 WizDNS 后，先发送一次测试查询，再访问两个只读端点验证：
 
 ```sh
 dig @127.0.0.1 -p 5353 example.com A
-curl http://127.0.0.1:9153/health
 curl http://127.0.0.1:9153/stats
 curl http://127.0.0.1:9153/metrics
 ```
@@ -57,18 +55,37 @@ curl http://127.0.0.1:9153/metrics
 | `address` | `string` | 否 | `127.0.0.1` | 管理端口监听地址，必须是合法 IPv4 或 IPv6 字面量 |
 | `port` | `integer` | 否 | `9153` | 管理端口监听端口，范围 `1`–`65535`，不得与同地址的 TCP 类 listener 冲突 |
 
-### 自定义监听地址与端口（待合并片段）
+### 自定义监听地址与端口
 
-以下为**待合并片段**，需合入包含 `listeners` 与 `upstreams` 的顶层配置中。默认仅绑定 `127.0.0.1`，如需内网采集可改为内网网卡 IP：
+默认仅绑定 `127.0.0.1:9153`，如需内网采集可将 `global.metrics.address` 改为内网网卡 IP：
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "metrics": {
       "address": "127.0.0.1",
       "port": 9153
     }
-  }
+  },
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
 }
 ```
 
@@ -83,8 +100,8 @@ curl http://127.0.0.1:9153/metrics
 
 ## 快速定位故障在哪一段
 
-1. 请求 `/health`。若无法连接，检查是否启用了 `global.metrics` 以及地址与端口是否正确。
-2. 向 DNS 监听器发送一次测试查询，对比前后 `/stats` 中的 `dns` 和 `listeners` 计数（`/health` 成功仅表示管理端口可达）。
+1. 请求 `/stats`。若无法连接，检查是否启用了 `global.metrics` 以及地址与端口是否正确。
+2. 向 DNS 监听器发送一次测试查询，对比前后 `/stats` 中的 `dns` 和 `listeners` 计数。
 3. 若监听器收到请求但上游计数未变，先排查本地回复、拒绝和缓存命中；若上游计数增加却无可用答复，排查超时、失败与并发拒绝，再结合[查询日志](/cn/configuration/log.md)追踪单次请求。
 
 ## 核心观测维度与压力指标
@@ -128,8 +145,8 @@ WizDNS 覆盖以下观测维度：
 
 | 模块 | `/stats` 与 Prometheus 前缀 | 关键指标与说明 |
 |---|---|---|
-| 缓存 | `cache` / `wizdns_cache_*` | `hits` 与 `misses` 仅计实际查找，`bypasses` 单列；`hit_rate` 在 JSON 为百分比字符串、在 Prometheus 为 `0`–`1` 比例；`uncacheable` 计拒存答复，`allocation_failures` 计分配失败。命中交付最终答复，但此前步骤可能已因 `continue` 回源。 |
-| 后台刷新 | `refresh` / `wizdns_refresh_*` | 开启 `stale_ttl` 或 `prefetch_threshold` 时暴露排队数、活动数、`payload_bytes`、`peak_payload_bytes`、`payload_limit_bytes`；`processed_total` 计出队数；终态含 `stored_total`、`superseded_total`、`uncacheable_total`、`timeout_total`、`canceled_total`、`failed_total`；`payload_rejected_total` 已计入 `rejected_total`。 |
+| 缓存 | `cache` / `wizdns_cache_*` | `hits` 与 `misses` 仅计实际查找，`bypasses` 单列，包含请求阶段禁用缓存的轮次；`hit_rate` 在 JSON 为百分比字符串、在 Prometheus 为 `0`–`1` 比例；`uncacheable` 计存储层拒存的答复。前台响应规则禁止写入时不会增加 `bypasses` 或 `uncacheable`。`allocation_failures` 计分配失败。命中交付最终答复，但此前步骤可能已因 `continue` 回源。 |
+| 后台刷新 | `refresh` / `wizdns_refresh_*` | 开启 `stale_ttl` 或 `prefetch_threshold` 时暴露排队数、活动数、`payload_bytes`、`peak_payload_bytes`、`payload_limit_bytes`；`processed_total` 计出队数；终态含 `stored_total`、`superseded_total`、`uncacheable_total`、`timeout_total`、`canceled_total`、`failed_total`；有效刷新答复因响应策略或零寿命而使旧条目失效时计入 `uncacheable_total`。`payload_rejected_total` 已计入 `rejected_total`。 |
 
 ## 安全建议与常见排错
 

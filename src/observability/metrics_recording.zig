@@ -18,7 +18,7 @@ const QtypeBucket = buckets.QtypeBucket;
 const RcodeBucket = buckets.RcodeBucket;
 const RulePhase = buckets.RulePhase;
 
-fn resolveListenerIndex(self: anytype, listener_name: ?[]const u8) ?usize {
+pub fn resolveListenerIndex(self: anytype, listener_name: ?[]const u8) ?usize {
     const name = listener_name orelse return null;
     return self.listener_index.get(name);
 }
@@ -28,19 +28,23 @@ fn resolveUpstreamIndex(self: anytype, upstream_name: []const u8) ?usize {
 }
 
 pub fn noteRequest(self: anytype, listener_name: ?[]const u8, source_addr: ?dns_resolve.Address, qtype: u16) void {
+    noteRequestByIndex(self, resolveListenerIndex(self, listener_name), source_addr, qtype);
+}
+
+pub fn noteRequestByIndex(self: anytype, listener_idx: ?usize, source_addr: ?dns_resolve.Address, qtype: u16) void {
     _ = self.requests_total.fetchAdd(1, .monotonic);
 
     const family = AddressFamily.fromAddress(source_addr);
     const qtype_bucket = QtypeBucket.fromQtype(qtype);
-    const listener_idx = resolveListenerIndex(self, listener_name);
-    const protocol: ListenerProtocol = if (listener_idx) |idx| self.listeners[idx].protocol else .other;
+    const valid_idx: ?usize = if (listener_idx) |idx| if (idx < self.listeners.len) idx else null else null;
+    const protocol: ListenerProtocol = if (valid_idx) |idx| self.listeners[idx].protocol else .other;
     const protocol_idx = @backingInt(protocol);
     const family_idx = @backingInt(family);
     const qtype_idx = @backingInt(qtype_bucket);
 
     _ = self.requests_by_protocol[protocol_idx].fetchAdd(1, .monotonic);
 
-    if (listener_idx) |idx| {
+    if (valid_idx) |idx| {
         _ = self.listeners[idx].requests_total.fetchAdd(1, .monotonic);
         _ = self.listeners[idx].requests_by_family[family_idx].fetchAdd(1, .monotonic);
         _ = self.listeners[idx].requests_by_qtype[qtype_idx].fetchAdd(1, .monotonic);
@@ -51,12 +55,18 @@ pub fn noteRequest(self: anytype, listener_name: ?[]const u8, source_addr: ?dns_
 }
 
 pub fn noteFinalResponse(self: anytype, listener_name: ?[]const u8, rcode: u16) void {
+    noteFinalResponseByIndex(self, resolveListenerIndex(self, listener_name), rcode);
+}
+
+pub fn noteFinalResponseByIndex(self: anytype, listener_idx: ?usize, rcode: u16) void {
     const rcode_bucket = RcodeBucket.fromRcode(rcode);
     _ = self.responses_total.fetchAdd(1, .monotonic);
     _ = self.responses_by_rcode[@backingInt(rcode_bucket)].fetchAdd(1, .monotonic);
-    if (resolveListenerIndex(self, listener_name)) |idx| {
-        _ = self.listeners[idx].responses_total.fetchAdd(1, .monotonic);
-        _ = self.listeners[idx].responses_by_rcode[@backingInt(rcode_bucket)].fetchAdd(1, .monotonic);
+    if (listener_idx) |idx| {
+        if (idx < self.listeners.len) {
+            _ = self.listeners[idx].responses_total.fetchAdd(1, .monotonic);
+            _ = self.listeners[idx].responses_by_rcode[@backingInt(rcode_bucket)].fetchAdd(1, .monotonic);
+        }
     }
 }
 
@@ -133,12 +143,18 @@ pub fn noteConnectionClosed(self: anytype, listener_name: []const u8, reason: Li
 }
 
 pub fn observeRequestDuration(self: anytype, listener_name: ?[]const u8, duration_ns: u64) void {
+    observeRequestDurationByIndex(self, resolveListenerIndex(self, listener_name), duration_ns);
+}
+
+pub fn observeRequestDurationByIndex(self: anytype, listener_idx: ?usize, duration_ns: u64) void {
     metrics_atomic.observeDurationHistogram(&self.request_duration_counts, duration_ns);
     _ = self.request_duration_sum_ns.fetchAdd(duration_ns, .monotonic);
 
-    if (resolveListenerIndex(self, listener_name)) |idx| {
-        metrics_atomic.observeDurationHistogram(&self.listeners[idx].request_duration_counts, duration_ns);
-        _ = self.listeners[idx].request_duration_sum_ns.fetchAdd(duration_ns, .monotonic);
+    if (listener_idx) |idx| {
+        if (idx < self.listeners.len) {
+            metrics_atomic.observeDurationHistogram(&self.listeners[idx].request_duration_counts, duration_ns);
+            _ = self.listeners[idx].request_duration_sum_ns.fetchAdd(duration_ns, .monotonic);
+        }
     }
 }
 

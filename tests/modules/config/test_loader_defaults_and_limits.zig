@@ -256,7 +256,7 @@ test "config.loader: listener rejects unknown fields" {
     try std.testing.expectError(error.UnknownConfigField, config.loader.load(std.testing.io, allocator, path));
 }
 
-test "config.loader: reject unknown cache fields and non-boolean forward.cache" {
+test "config.loader: reject unknown cache fields and removed forward.cache" {
     var t = tmpdir.Tmp.init();
     defer t.deinit();
     const path = try tmpConfigPath(std.testing.allocator, &t);
@@ -266,7 +266,7 @@ test "config.loader: reject unknown cache fields and non-boolean forward.cache" 
     );
     try std.testing.expectError(error.UnknownConfigField, config.loader.load(std.testing.io, std.testing.allocator, path));
     try tmpdir.writeFile(t.dir(), "config.json",
-        \\{"rules":[{"name":"r","request":[{"match":{"qname":{"full":["a.test"]}},"actions":[{"forward":{"upstream":"u","cache":0}}]}]}]}
+        \\{"rules":[{"name":"r","request":[{"match":{"qname":{"full":["a.test"]}},"actions":[{"forward":{"upstream":"u","cache":false}}]}]}]}
     );
-    try std.testing.expectError(error.InvalidForwardCacheType, config.loader.load(std.testing.io, std.testing.allocator, path));
+    try std.testing.expectError(error.UnknownConfigField, config.loader.load(std.testing.io, std.testing.allocator, path));
 }

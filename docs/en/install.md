@@ -83,10 +83,11 @@ dig @127.0.0.1 -p 1053 example.com A
 
 ## Serve clients on your LAN
 
-Below is a **configuration fragment (not a complete standalone file)**. Replace `listeners` in the [Quick Start](/en/quick-start.md) configuration with this fragment while keeping `upstreams`:
+Save the following configuration as `config.json` to serve both UDP and TCP on LAN IP `192.168.1.10:53` and forward queries to `1.1.1.1:53`:
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "listeners": [
     {
       "name": "lan-udp",
@@ -99,6 +100,16 @@ Below is a **configuration fragment (not a complete standalone file)**. Replace 
       "protocol": "tcp",
       "address": "192.168.1.10",
       "port": 53
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
     }
   ]
 }

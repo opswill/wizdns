@@ -14,9 +14,9 @@ Supported protocols (`port` must be explicit; listed ports are conventional valu
 
 ---
 
-## Quick start (complete runnable configuration)
+## Quick start
 
-The following **complete runnable configuration** requires no root privileges or certificates and listens on `127.0.0.1:5353` over both UDP and TCP:
+This configuration requires no root privileges or certificates and listens on `127.0.0.1:5353` over both UDP and TCP:
 
 ```json
 {
@@ -117,13 +117,13 @@ Default `worker_count` when omitted:
 
 ---
 
-## Common protocol examples (complete runnable configurations)
+## Common protocol examples
 
-Each tab below is a **complete runnable configuration** using standard production ports (for non-root testing, change `address` to `"127.0.0.1"` and ports to `5353` / `8853` / `8443`; encrypted protocols require valid PEM certificate and key files):
+The examples below use standard production ports (for non-root testing, change `address` to `"127.0.0.1"` and ports to `5353` / `8853` / `8443`; encrypted protocols require valid PEM certificate and key files):
 
 <!-- tabs:start -->
 
-#### **Multi-protocol (UDP + DoT + DoH)**
+#### **UDP**
 
 ```json
 {
@@ -134,28 +134,32 @@ Each tab below is a **complete runnable configuration** using standard productio
       "protocol": "udp",
       "address": "0.0.0.0",
       "port": 53
-    },
+    }
+  ],
+  "upstreams": [
     {
-      "name": "dot-main",
-      "protocol": "dot",
-      "address": "0.0.0.0",
-      "port": 853,
-      "tls": {
-        "cert_file": "certs/fullchain.pem",
-        "key_file": "certs/privkey.pem",
-        "min_version": "1.2"
+      "server": {
+        "name": "ali-udp-v4",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
       }
-    },
+    }
+  ]
+}
+```
+
+#### **TCP**
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
     {
-      "name": "doh-main",
-      "protocol": "doh",
+      "name": "tcp-main",
+      "protocol": "tcp",
       "address": "0.0.0.0",
-      "port": 443,
-      "tls": {
-        "cert_file": "certs/fullchain.pem",
-        "key_file": "certs/privkey.pem",
-        "alpn_protocols": ["h2", "http/1.1"]
-      }
+      "port": 53
     }
   ],
   "upstreams": [
@@ -312,6 +316,70 @@ Each tab below is a **complete runnable configuration** using standard productio
       "tls": {
         "cert_file": "certs/fullchain.pem",
         "key_file": "certs/privkey.pem"
+      }
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "ali-udp-v4",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
+      }
+    }
+  ]
+}
+```
+
+#### **Multi-protocol (all protocols)**
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
+    {
+      "name": "udp-main",
+      "protocol": "udp",
+      "address": "0.0.0.0",
+      "port": 53
+    },
+    {
+      "name": "tcp-main",
+      "protocol": "tcp",
+      "address": "0.0.0.0",
+      "port": 53
+    },
+    {
+      "name": "dot-main",
+      "protocol": "dot",
+      "address": "0.0.0.0",
+      "port": 853,
+      "tls": {
+        "cert_file": "certs/fullchain.pem",
+        "key_file": "certs/privkey.pem",
+        "min_version": "1.2"
+      }
+    },
+    {
+      "name": "doq-main",
+      "protocol": "doq",
+      "address": "0.0.0.0",
+      "port": 853,
+      "tls": {
+        "cert_file": "certs/fullchain.pem",
+        "key_file": "certs/privkey.pem"
+      }
+    },
+    {
+      "name": "doh-main",
+      "protocol": "doh",
+      "address": "0.0.0.0",
+      "port": 443,
+      "tls": {
+        "cert_file": "certs/fullchain.pem",
+        "key_file": "certs/privkey.pem",
+        "alpn_protocols": ["h3", "h2", "http/1.1"]
       }
     }
   ],

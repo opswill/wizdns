@@ -73,12 +73,11 @@ fn writeUpstreamJson(upstream: metrics.UpstreamSnapshot, writer: anytype) !void 
     try writeJsonString(writer, upstream.circuit_state.asString());
     try writer.writeAll(",\"runtime\":{\"state\":");
     try writeJsonString(writer, upstream.runtime_state.asString());
-    try writer.print(",\"generation\":{d},\"driver_count\":{d},\"lane_count\":{d},\"inflight\":{d},\"last_used_seconds\":{d:.6},\"warm_total\":{d},\"create_fail_total\":{d},\"pressure_count\":{d}", .{
+    try writer.print(",\"generation\":{d},\"driver_count\":{d},\"lane_count\":{d},\"idle_seconds\":{d:.6},\"warm_total\":{d},\"create_fail_total\":{d},\"pressure_count\":{d}", .{
         upstream.runtime_generation,
         upstream.runtime_driver_count,
         upstream.runtime_lane_count,
-        upstream.inflight,
-        @as(f64, @floatFromInt(upstream.runtime_last_used_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s)),
+        @as(f64, @floatFromInt(upstream.runtime_idle_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s)),
         upstream.runtime_warm_total,
         upstream.runtime_create_fail_total,
         upstream.runtime_pressure_count,

@@ -21,9 +21,9 @@ Supported formats (`format`):
 
 ---
 
-## Quick start (complete runnable configuration)
+## Quick start
 
-The following **complete runnable configuration** requires no root privileges, external files or remote downloads. It uses an inline `hosts` resource to answer an internal name directly and an inline `domain_list` resource to block ad domains:
+This configuration requires no root privileges, external files, or remote downloads. It uses an inline `hosts` resource to answer an internal name directly and an inline `domain_list` resource to block ad domains:
 
 ```json
 {
@@ -209,23 +209,56 @@ A `reply` action can also reference a resource via `reply.resource` (string) to 
 
 > `reply.resource` currently supports only `hosts` and `zone_file`. See the [reply action](/en/configuration/rules/actions.md) for supported Zone RR types.
 
-**Configuration fragment** (merge into the top-level `rules[]` array):
+The following example references the `ad-domains` resource to block matching queries:
 
 ```json
 {
-  "name": "match-ad-domains",
-  "request": [
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
     {
-      "match": {
-        "qname": {
-          "resource": ["ad-domains"]
-        }
-      },
-      "actions": [
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "ali-udp-v4",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
+      }
+    }
+  ],
+  "resources": [
+    {
+      "name": "ad-domains",
+      "type": "inline",
+      "format": "domain_list",
+      "source": {
+        "data": ["ads.example.com", "*.tracker.example.com"]
+      }
+    }
+  ],
+  "rules": [
+    {
+      "name": "match-ad-domains",
+      "request": [
         {
-          "reject": {
-            "rcode": "NXDOMAIN"
-          }
+          "match": {
+            "qname": {
+              "resource": ["ad-domains"]
+            }
+          },
+          "actions": [
+            {
+              "reject": {
+                "rcode": "NXDOMAIN"
+              }
+            }
+          ]
         }
       ]
     }
@@ -235,7 +268,7 @@ A `reply` action can also reference a resource via `reply.resource` (string) to 
 
 ---
 
-## Common scenario examples (complete runnable configurations)
+## Common scenario examples
 
 Each tab below is a **complete configuration** listening on `127.0.0.1:5353`. The `inline` tabs and `local + hosts` (on Linux/macOS) run out of the box; `local + zone_file` requires creating the referenced file, and remote templates using `example.com` require replacing the URL and proxy address with real values:
 
@@ -668,7 +701,8 @@ Each tab below is a **complete configuration** listening on `127.0.0.1:5353`. Th
 - On initial load, if a `remote` resource has cached data on disk, WizDNS starts with the cache and fetches fresh content asynchronously in the background. Without a cache, a failed initial download stops startup.
 - **Snapshot and cache atomicity**: Downloaded content is published and written to the disk cache only after parsing and index construction succeed; invalid content preserves the previous snapshot and cache. Cache updates invalidate old conditional-request metadata (ETag / Last-Modified) before replacing content; if invalidation fails, old content is retained, and if writing new metadata fails, the next download omits stale conditional headers.
 - **Cache isolation and cleanup**: Disk caches are isolated by full resource name and URL. After a remote update is activated and written to disk, stale `.cache` and `.meta` files no longer referenced by the current configuration are removed from that directory (startup waits until all resources are registered; download, parse or write failures do not trigger cleanup). Use separate `cache_path` directories for WizDNS instances with different configurations.
-- **SOCKS5 proxy**: `remote.source.proxy` `username` and `password` must both be present or both absent (1–255 UTF-8 bytes each). Proxy hostnames are resolved through `bootstrap_upstream` (or the first direct `upstream.server` without `proxy` if omitted).
+- **Hostname resolution and SOCKS5 proxy**: `remote.source.proxy` `username` and `password` must both be present or both absent (1–255 UTF-8 bytes each). Direct downloads with a domain URL host and proxies with a domain `proxy.address` are resolved through `bootstrap_upstream` (or the first direct `upstream.server` without `proxy` if omitted). When `proxy.address` is an IP literal, the target URL hostname is resolved remotely by the SOCKS5 proxy and no local bootstrap upstream is required.
+- Direct IPv4 and IPv6 URLs such as `http://[::1]:8080/list.txt` need no DNS lookup. If a redirect points to a hostname, the download requires a direct bootstrap upstream. Without one, the download fails without consulting system DNS.
 - Loaded resources stay in memory for queries. After editing local files or updating remote content, wait for a successful automatic reload or restart WizDNS before rules use the new data. Publishing a new snapshot advances the cache policy epoch.
 
 ### Format parsing and escaping details

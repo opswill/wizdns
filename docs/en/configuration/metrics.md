@@ -1,18 +1,17 @@
 # Monitoring (global.metrics)
 
-`global.metrics` enables the WizDNS HTTP/1.1 management port with three fixed read-only endpoints:
+`global.metrics` enables the WizDNS HTTP/1.1 management port with two fixed read-only endpoints:
 
 | Endpoint | Content-Type | Purpose |
 |---|---|---|
-| `GET /metrics` | `text/plain; version=0.0.4` | Prometheus text format for Prometheus, VictoriaMetrics, Grafana Agent, and similar scrapers |
+| `GET /metrics` | `text/plain; version=0.0.4; charset=utf-8` | Prometheus text format for Prometheus, VictoriaMetrics, Grafana Agent, and similar scrapers |
 | `GET /stats` | `application/json` | Human-readable JSON summary, including high-cardinality data such as Top Domains |
-| `GET /health` | `application/json` | Lightweight health check returning `{"status":"ok"}` (confirms management port reachability only, not upstream DNS health) |
 
 > Configuring the `global.metrics` object (even `{}`) enables the management port—no `enabled` field is needed. Omitting it or setting it to `null` disables the port.
 
 ## Complete configuration: enable local monitoring and verify
 
-Below is a **complete, runnable configuration** enabling the management port on its default `127.0.0.1:9153`:
+This configuration enables the management port on its default `127.0.0.1:9153`:
 
 ```json
 {
@@ -41,11 +40,10 @@ Below is a **complete, runnable configuration** enabling the management port on 
 }
 ```
 
-Start WizDNS, send a test DNS query, and verify all three read-only endpoints:
+Start WizDNS, send a test DNS query, and verify both read-only endpoints:
 
 ```sh
 dig @127.0.0.1 -p 5353 example.com A
-curl http://127.0.0.1:9153/health
 curl http://127.0.0.1:9153/stats
 curl http://127.0.0.1:9153/metrics
 ```
@@ -57,18 +55,37 @@ curl http://127.0.0.1:9153/metrics
 | `address` | `string` | No | `127.0.0.1` | Management HTTP bind address; must be a valid IPv4 or IPv6 literal |
 | `port` | `integer` | No | `9153` | Management HTTP port (`1`–`65535`); must not conflict with any TCP-using listener on an overlapping address |
 
-### Custom bind address and port (fragment to merge)
+### Custom bind address and port
 
-This is a **fragment to merge** into a top-level configuration that includes `listeners` and `upstreams`. It binds to `127.0.0.1` by default; change `address` to a private interface IP if remote scraping is needed:
+It binds to `127.0.0.1:9153` by default; change `global.metrics.address` to a private interface IP if remote scraping is needed:
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "metrics": {
       "address": "127.0.0.1",
       "port": 9153
     }
-  }
+  },
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
 }
 ```
 
@@ -83,8 +100,8 @@ In `/stats`, the `dns` object holds query summaries and Top Domains; `listeners`
 
 ## Locate a failure first
 
-1. Request `/health`. If unreachable, verify that `global.metrics` is configured and confirm the bind address and port.
-2. Send one test DNS query to a listener and compare `dns` and `listeners` in `/stats` before and after (`/health` only verifies the management port).
+1. Request `/stats`. If unreachable, verify that `global.metrics` is configured and confirm the bind address and port.
+2. Send one test DNS query to a listener and compare `dns` and `listeners` in `/stats` before and after.
 3. If the listener received the query but upstream counts stayed flat, check local replies, rejections, and cache hits. If upstream requests increased without a valid answer, inspect timeouts, failures, and concurrency rejections, then trace the query in the [logs](/en/configuration/log.md).
 
 ## Core metrics categories and pressure indicators
@@ -128,8 +145,8 @@ In short: listener admission capacity bounds accepted foreground work, upstream 
 
 | Module | `/stats` & Prometheus prefix | Key metrics and notes |
 |---|---|---|
-| Cache | `cache` / `wizdns_cache_*` | `hits` and `misses` count actual lookups; `bypasses` is separate. `hit_rate` is a `%` string in JSON and a `0`–`1` ratio in Prometheus. `uncacheable` counts refused answers; `allocation_failures` counts allocation errors. A hit returns the final answer, though an earlier step may have queried upstream before `continue`. |
-| Background refresh | `refresh` / `wizdns_refresh_*` | Exposed when `stale_ttl` or `prefetch_threshold` is enabled: queued/active counts, `payload_bytes`, `peak_payload_bytes`, `payload_limit_bytes`. `processed_total` counts dequeued jobs; terminal outcomes are `stored_total`, `superseded_total`, `uncacheable_total`, `timeout_total`, `canceled_total`, `failed_total`; `payload_rejected_total` is included in `rejected_total`. |
+| Cache | `cache` / `wizdns_cache_*` | `hits` and `misses` count actual lookups; `bypasses` includes request policy bypasses. `hit_rate` is a `%` string in JSON and a `0`–`1` ratio in Prometheus. `uncacheable` counts answers refused by storage. A foreground response policy that prevents storage increments neither `bypasses` nor `uncacheable`. `allocation_failures` counts allocation errors. A hit returns the final answer, though an earlier step may have queried upstream before `continue`. |
+| Background refresh | `refresh` / `wizdns_refresh_*` | Exposed when `stale_ttl` or `prefetch_threshold` is enabled: queued/active counts, `payload_bytes`, `peak_payload_bytes`, `payload_limit_bytes`. `processed_total` counts dequeued jobs; terminal outcomes are `stored_total`, `superseded_total`, `uncacheable_total`, `timeout_total`, `canceled_total`, `failed_total`; invalidating an old entry due to response policy or zero lifetime counts toward `uncacheable_total`. `payload_rejected_total` is included in `rejected_total`. |
 
 ## Security and troubleshooting
 

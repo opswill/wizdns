@@ -10,6 +10,7 @@ pub const TOP_DOMAIN_SKETCH_DEPTH: usize = 4;
 pub const TOP_DOMAIN_SKETCH_WIDTH: usize = 2048;
 pub const TOP_DOMAIN_SAMPLE_MASK: u64 = 0b111;
 const TOP_DOMAIN_SAMPLE_RATE: u64 = TOP_DOMAIN_SAMPLE_MASK + 1;
+pub const TOP_DOMAIN_DECAY_UPDATES: u64 = 65536;
 
 const TOP_DOMAIN_LIMIT = buckets.TOP_DOMAIN_LIMIT;
 const TopDomainEntry = snapshots.TopDomainEntry;
@@ -38,24 +39,37 @@ pub const TopDomainTracker = struct {
     sketch: [TOP_DOMAIN_SKETCH_DEPTH][TOP_DOMAIN_SKETCH_WIDTH]u64 = @splat(@splat(0)),
     entries: [TOP_DOMAIN_LIMIT]TrackedTopDomain = @splat(.{}),
     sample_counter: compat_atomic.Value(u64) = compat_atomic.Value(u64).init(0),
+    updates_since_decay: u64 = 0,
+    decayed_observed_total: u64 = 0,
 
     pub fn observeSampled(self: *TopDomainTracker, io: std.Io, qname: []const u8) void {
         const seq = self.sample_counter.fetchAdd(1, .monotonic);
         if ((std.hash.Wyhash.hash(0, std.mem.asBytes(&seq)) & TOP_DOMAIN_SAMPLE_MASK) != 0) return;
-        self.observeEstimate(io, qname, @intCast(TOP_DOMAIN_SAMPLE_RATE));
+        self.observeEstimate(io, qname, @intCast(TOP_DOMAIN_SAMPLE_RATE), false);
     }
 
     pub fn observe(self: *TopDomainTracker, io: std.Io, qname: []const u8) void {
         _ = self.sample_counter.fetchAdd(1, .monotonic);
-        self.observeEstimate(io, qname, 1);
+        self.observeEstimate(io, qname, 1, true);
     }
 
-    fn observeEstimate(self: *TopDomainTracker, io: std.Io, qname: []const u8, weight: u64) void {
+    fn observeEstimate(self: *TopDomainTracker, io: std.Io, qname: []const u8, weight: u64, blocking: bool) void {
         var normalized_buf: [dns_name.MAX_PRESENTATION_BYTES]u8 = undefined;
         const normalized = dns_name.normalizeLowerWithoutTrailingDotInto(qname, &normalized_buf) catch return;
 
-        self.mutex.lockUncancelable(io);
+        if (blocking) {
+            self.mutex.lockUncancelable(io);
+        } else if (!self.mutex.tryLock()) {
+            return;
+        }
         defer self.mutex.unlock(io);
+
+        self.updates_since_decay += 1;
+        if (self.updates_since_decay >= TOP_DOMAIN_DECAY_UPDATES) {
+            self.decayLocked();
+            self.updates_since_decay = 0;
+        }
+        self.decayed_observed_total = self.decayed_observed_total +| weight;
 
         var estimate: u64 = std.math.maxInt(u64);
         var primary_hash: u64 = 0;
@@ -106,7 +120,7 @@ pub const TopDomainTracker = struct {
             const mutex = @constCast(&self.mutex);
             mutex.lockUncancelable(io);
             defer mutex.unlock(io);
-            const observed_total = self.sample_counter.load(.monotonic);
+            const observed_total = self.decayed_observed_total;
 
             for (&self.entries) |*entry| {
                 if (!entry.occupied) continue;
@@ -148,6 +162,21 @@ pub const TopDomainTracker = struct {
             produced += 1;
         }
         return result;
+    }
+
+    fn decayLocked(self: *TopDomainTracker) void {
+        for (&self.sketch) |*row| {
+            for (row) |*counter| counter.* >>= 1;
+        }
+        self.decayed_observed_total >>= 1;
+        for (&self.entries) |*entry| {
+            if (!entry.occupied) continue;
+            entry.estimate >>= 1;
+            if (entry.estimate == 0) {
+                entry.occupied = false;
+                entry.domain_len = 0;
+            }
+        }
     }
 
     fn trackAt(self: *TopDomainTracker, slot: usize, qname: []const u8, hash: u64, estimate: u64) void {

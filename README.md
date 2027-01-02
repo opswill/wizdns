@@ -44,8 +44,8 @@
 | **两阶段规则引擎** | 支持请求阶段（域名、客户端 IP、查询类型、监听器、标志位、EDNS、时间段、标记）与响应阶段（响应码、标志位、Answer/Authority/Additional 记录）匹配；动作涵盖 `forward`、`reply`、`reject`（错误码或静默 `drop`）、`modify`、`continue` 与 `accept`。 |
 | **多源外部资源** | 支持 `inline`、`local`（可自动重载）与 `remote`（可定时更新与本地缓存）三类来源，内置 `hosts`、`domain_list`、`addr_list`、`sing_box`（SRS v1–v5）、`adguard` 与 `zone_file` 六种格式。 |
 | **多策略上游组** | 将多个独立 `server` 组合为 `group`（不支持嵌套），支持 `failover`、`race`、`round_robin`、`random`、`qname_hash`、`least_inflight` 与 `adaptive_score`，内置异常隔离与探测恢复。 |
-| **路由后统一缓存** | 按逻辑上游与有效查询复用最终答复，支持 RFC 2308 负缓存、过期返回（`stale_ttl`）、后台预取（`prefetch_threshold`），并可在单条转发中通过 `cache: false` 绕过。 |
-| **观测与配置校验** | 内置分级日志（`debug`/`info`/`warn`/`error`/`err`）与按大小/按天 gzip 轮转；开启 `global.metrics` 后提供 `/metrics`（Prometheus）、`/stats`（JSON）与 `/health`；提供中英文 [config.schema.json](config.schema.json)。 |
+| **路由后统一缓存** | 按逻辑上游与有效查询复用最终答复，支持 RFC 2308 负缓存、过期返回（`stale_ttl`）、后台预取（`prefetch_threshold`），可通过 `modify.set.cache` 控制本轮读写。 |
+| **观测与配置校验** | 内置分级日志（`debug`/`info`/`warn`/`error`）与按大小/按天 gzip 轮转；开启 `global.metrics` 后提供 `/metrics`（Prometheus）与 `/stats`（JSON）；提供中英文 [config.schema.json](config.schema.json)。 |
 
 ---
 
@@ -136,10 +136,10 @@ flowchart TD
   REQ -- "reject(drop)" --> DROP["静默丢弃"]
   REQ -- "forward / default_upstream" --> CACHE{"DNS 缓存命中?"}
   CACHE -- "命中" --> RET
-  CACHE -- "未命中或 cache: false" --> UP["查询上游 (server / group)"]
+  CACHE -- "未命中或请求绕过" --> UP["查询上游 (server / group)"]
   UP --> RESP["响应规则 (rules.response)"]
   RESP -- "continue (可选 mark)" --> REQ
-  RESP -- "完成" --> STORE["写入缓存 (若可复用)"] --> RET
+  RESP -- "完成" --> STORE["策略允许时缓存可复用答复"] --> RET
 ```
 
 ### 顶层配置结构
@@ -286,7 +286,7 @@ flowchart TD
 启动后可逐项验证：
 - **拦截规则**：`dig @127.0.0.1 -p 5353 ads.example.com A` → 返回 `NXDOMAIN`
 - **分流与默认组**：`dig @127.0.0.1 -p 5353 example.cn A`（走 `ali-udp`）、`dig @127.0.0.1 -p 5353 example.com A`（走 `global-failover`）
-- **健康与统计**：`curl http://127.0.0.1:9153/health`、`curl http://127.0.0.1:9153/stats`
+- **监控与统计**：`curl http://127.0.0.1:9153/metrics`、`curl http://127.0.0.1:9153/stats`
 
 </details>
 

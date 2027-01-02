@@ -9,7 +9,7 @@
 
 ## 快速上手示例
 
-下面是一个**可直接运行的完整配置**：监听 `127.0.0.1:5353`，拦截 `ads.example.com`（返回 `NXDOMAIN`），将 `.cn` 域名分流到阿里 DNS，其余查询默认走 Cloudflare DoH：
+以下示例监听 `127.0.0.1:5353`，拦截 `ads.example.com`（返回 `NXDOMAIN`），将 `.cn` 域名分流到阿里 DNS，其余查询默认走 Cloudflare DoH：
 
 ```json
 {
@@ -107,8 +107,8 @@ dig @127.0.0.1 -p 5353 example.com A
 一次 DNS 查询经过规则引擎时按以下顺序推进：
 
 1. **请求阶段**：按数组顺序评估 `rules[*].request`，命中第一个匹配的步骤后执行其 `actions`。所有规则均未接管时回退到[默认上游](/cn/configuration/upstreams.md)。
-2. **本地结束或查缓存**：请求阶段的 `reply` / `reject` 直接返回客户端，不查上游也不入缓存；命中 `forward` 且未设置 `cache: false` 时，先查全局 DNS 缓存，命中直接返回。
-3. **上游查询与响应阶段**：缓存未命中时查询目标上游。收到答复后，**仅执行**请求阶段选中该上游的那条规则组内的 `response`。处理完成后，可复用的转发答复写入缓存并返回客户端。
+2. **本地结束或查缓存**：请求阶段的 `reply` / `reject` 直接返回客户端，不查上游也不入缓存；命中 `forward` 且请求阶段未设置 `modify.set.cache: false` 时，先查全局 DNS 缓存，命中直接返回。
+3. **上游查询与响应阶段**：缓存未命中时查询目标上游。收到答复后，**仅执行**请求阶段选中该上游的那条规则组内的 `response`。处理完成后返回最终答复，仅在两个阶段都允许时缓存可复用的答复。
 4. **跨规则跳转（`continue`）**：保留已累积的 `mark` 集合、丢弃当前规则组内的 `modify` 修改，并从**下一条规则**重新匹配原始请求。响应阶段触发 `continue` 时还会丢弃当前上游答复，后续再次 `forward` 会按新路由重新查缓存。
 
 ```mermaid
@@ -130,12 +130,12 @@ flowchart TD
   CACHE -- "否" --> UP["向上游查询并收到答复"]
 
   UP --> HASRESP{"命中规则包含 response？"}
-  HASRESP -- "否" --> SAVE["可复用答复入缓存"] --> OUT
+  HASRESP -- "否" --> SAVE["策略允许时缓存可复用答复"] --> OUT
   HASRESP -- "是" --> RESP["评估该规则的 response 步骤"]
 
   RESP --> RACT{"末尾动作（未命中则默认 accept）"}
-  RACT -- "accept" --> SAVE
-  RACT -- "reply / reject" --> H
+  RACT -- "accept / reply" --> SAVE
+  RACT -- "reject" --> H
   RACT -- "continue" --> J
 ```
 
@@ -205,4 +205,4 @@ flowchart TD
 
 - [Match 条件参考](/cn/configuration/rules/match.md) — 请求与响应阶段所有匹配条件速查与详解
 - [Action 动作参考](/cn/configuration/rules/actions.md) — `forward` / `reply` / `reject` / `modify` / `continue` / `accept`
-- [规则示例与常见错误](/cn/configuration/rules/examples.md) — 完整可运行场景、反例对照与排错速查表
+- [规则示例与常见错误](/cn/configuration/rules/examples.md) — 常见场景示例、反例对照与排错速查表

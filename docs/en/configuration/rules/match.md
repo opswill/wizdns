@@ -236,7 +236,7 @@ These names are also accepted by `reject.rcode` and `reply.rcode`:
 | RCODE | Value | Description |
 |---|---|---|
 | `NOERROR` | 0 | No error |
-| `NODATA` | 0 | **Response matching only**: `NOERROR` with empty Answer and SOA in Authority (maps to `NOERROR` in actions) |
+| `NODATA` | 0 | **Response matching only**: `NOERROR` with an SOA in Authority and no requested type in Answer, e.g. an A query answered with only CNAME and RRSIG (maps to `NOERROR` in actions) |
 | `FORMERR` | 1 | Format error |
 | `SERVFAIL` | 2 | Server failure |
 | `NXDOMAIN` | 3 | Name does not exist |

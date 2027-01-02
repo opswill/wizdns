@@ -4,7 +4,7 @@ WizDNS 使用单个 JSON 配置文件（默认路径为 `config.json`），通�
 
 ## 最小可运行配置
 
-以下是一份**可直接运行的完整配置**，监听本机 `127.0.0.1:5353` 并将查询转发至 `1.1.1.1:53`（可替换为当前网络可达的 DNS 服务器）：
+以下示例监听本机 `127.0.0.1:5353` 并将查询转发至 `1.1.1.1:53`（可替换为当前网络可达的 DNS 服务器）：
 
 ```json
 {
@@ -50,8 +50,8 @@ dig @127.0.0.1 -p 5353 example.com A
 | `global` | `object` | 否 | 全部关闭 | 全局运行参数（[日志](/cn/configuration/log.md)、[缓存](/cn/configuration/cache.md)、[监控](/cn/configuration/metrics.md)） |
 | `listeners` | `array` | 是 | — | 入站监听器列表（至少 1 项），支持 UDP / TCP / DoT / DoH / DoH3 / DoQ |
 | `upstreams` | `array` | 是 | — | 上游列表（至少 1 项），每项为 `server` 或 `group`（禁止 group 嵌套） |
-| `default_upstream` | `string` | 否 | 沿用 `bootstrap_upstream` | 未命中规则或未配置 `rules` 时的默认转发目标，可引用 `server` 或 `group` |
-| `bootstrap_upstream` | `string` | 否 | 第一个直连 `server` | 用于解析 SOCKS5 代理地址与 UDP relay 域名；必须引用不带 `proxy` 的 `server`，不能引用 `group` |
+| `default_upstream` | `string` | 否 | 沿用 `bootstrap_upstream`（无则取首个上游） | 未命中规则或未配置 `rules` 时的默认转发目标，可引用 `server` 或 `group` |
+| `bootstrap_upstream` | `string` | 否 | 第一个直连 `server`（按需必需） | 用于解析 SOCKS5 代理/UDP relay 域名及远程资源直连 URL 域名；必须引用不带 `proxy` 的 `server`，不能引用 `group` |
 | `rules` | `array` | 否 | `[]` | 查询路由与改写规则，按顺序求值，首个终止动作生效 |
 | `resources` | `array` | 否 | `[]` | 外部资源（域名列表、IP 列表、hosts、zone_file 等），供规则按名称引用 |
 
@@ -87,11 +87,11 @@ flowchart TD
 建议先运行[快速开始](/cn/quick-start.md)或上方的最小配置，再按需增量调整：
 
 1. 在 `listeners` 中配置客户端连接的地址、端口和协议（至少 1 个）。
-2. 在 `upstreams` 中至少配置一个直连 `server`。若添加了 `group`，需在 `default_upstream` 或规则的 `forward` 中引用组名才会生效。
+2. 在 `upstreams` 中配置至少一个上游（若使用需解析域名的 SOCKS5 代理或远程资源，需包含至少一个直连 `server`）。若添加了 `group`，需在 `default_upstream` 或规则的 `forward` 中引用组名才会生效。
 3. 需要分流或本地答复时添加 `rules`；使用外部列表时先在 `resources` 定义数据源，再在规则中按名称引用。
 4. 保存并重启 WizDNS。编辑器可校验字段类型与结构，启动时还会校验名称引用、端口冲突和协议组合等运行时约束。
 
-> **片段合并说明**：配置文档中仅包含 `global`、`rules` 等单个顶层字段的 JSON 均为**待合并片段**，不能单独运行，需合并到同一个顶层对象中；已有同名字段时直接编辑原字段，避免重复键。
+> **配置示例说明**：各章节中的配置示例均为可直接保存运行的完整配置；仅 [Match 条件参考](/cn/configuration/rules/match.md) 与 [Action 动作参考](/cn/configuration/rules/actions.md) 中的语法示例展示单个 `match` / `actions` 子句。组合多个示例时，将各顶层字段合并到同一个 JSON 对象中，避免重复键。
 >
 > **编辑器 Schema 提示**：在顶层声明 `"$schema"` 可获得中英文双语字段补全与校验（配置加载器会忽略该字段）。在本地克隆仓库中编辑时可写 `"./config.schema.json"`；使用发布包时可指向对应版本的远程 Schema URL。
 

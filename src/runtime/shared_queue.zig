@@ -16,6 +16,7 @@ pub fn Queue(comptime Item: type) type {
             slots: []Slot,
             free_head: usize = 0,
             used: usize = 0,
+            peak: usize = 0,
             mutex: std.Io.Mutex = .init,
 
             pub fn init(allocator: std.mem.Allocator, capacity: usize) !Storage {
@@ -37,7 +38,6 @@ pub fn Queue(comptime Item: type) type {
         tail: usize = none,
         count: usize = 0,
         published_count: std.atomic.Value(usize) = .init(0),
-        peak: usize = 0,
         dropped: usize = 0,
 
         pub const PushState = enum { queued, full };
@@ -74,7 +74,7 @@ pub fn Queue(comptime Item: type) type {
             self.count += items.len;
             self.published_count.store(self.count, .seq_cst);
             storage.used += items.len;
-            self.peak = @max(self.peak, self.count);
+            storage.peak = @max(storage.peak, storage.used);
             return notify;
         }
 
@@ -109,7 +109,7 @@ pub fn Queue(comptime Item: type) type {
             defer self.storage.mutex.unlock(std.Options.debug_io);
             return .{
                 .depth = self.count,
-                .peak = self.peak,
+                .peak = self.storage.peak,
                 .dropped = self.dropped,
                 .max_len = self.storage.slots.len,
                 .oldest_age_ms = if (self.head == none) 0 else metrics.queueAgeMs(self.storage.slots[self.head].enqueued_ns),

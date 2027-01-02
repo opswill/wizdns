@@ -6,7 +6,7 @@ WizDNS provides a unified, **post-routing DNS answer cache** with a single capac
 
 ## Complete configuration: enable caching and verify hits
 
-Below is a **complete, runnable configuration** with a 64 MiB cache and the local `/stats` endpoint so you can verify cache hits immediately:
+This configuration enables a 64 MiB cache and the local `/stats` endpoint so you can verify cache hits immediately:
 
 ```json
 {
@@ -53,11 +53,11 @@ Request rules select the logical upstream and effective query first. Eligible re
 
 ```mermaid
 flowchart TD
-  REQ["After request rules select upstream"] --> ELIG{"Cache eligible (not cache=false, normalizable)?"}
+  REQ["After request rules select upstream"] --> ELIG{"Cache eligible (not modify.set.cache=false, normalizable)?"}
   ELIG -->|"No (bypass)"| UP["Query upstream and run response rules"]
   ELIG -->|"Yes"| LOOK{"Cache lookup"}
   LOOK -->|"Miss / beyond stale_ttl"| UP
-  UP --> STORE["Store reusable response per TTL and size rules"]
+  UP --> STORE["Store eligible answers when policy allows"]
   STORE --> RET["Return to client"]
   LOOK -->|"Fresh hit"| PRE{"Remaining ratio < prefetch_threshold?"}
   PRE -->|"No"| HIT["Restore TXID/case and age TTL"]
@@ -70,7 +70,7 @@ flowchart TD
   STALE --> RET
   BG --> RERUN["Rerun rules from default route (skip cache read)"]
   RERUN --> UPD{"Same key, policy epoch, and generation?"}
-  UPD -->|"Yes"| CACHEW["Update cache entry"]
+  UPD -->|"Yes"| CACHEW["Update, remove or retain per policy and lifetime"]
   UPD -->|"No"| DROP["Discard result (superseded)"]
 ```
 
@@ -90,9 +90,9 @@ flowchart TD
 | `refresh_timeout_ms` | `integer` | `100` | `>= 1` (ms) | Maximum duration for background stale/prefetch refresh requests |
 | `refresh_concurrency` | `integer \| null` | `2` | `1`–`256` | Process-wide active background refresh limit `R` |
 
-## Common configuration fragments (to merge)
+## Common configurations
 
-The snippets below are **fragments to merge** into a top-level configuration containing `listeners` and `upstreams`.
+The examples below listen on localhost `127.0.0.1:5353`:
 
 ### Production recommendation: serve-stale and prefetch
 
@@ -100,6 +100,7 @@ Refresh hot domains in the background before expiry and keep serving stale answe
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "cache": {
       "max_size": 128,
@@ -110,14 +111,33 @@ Refresh hot domains in the background before expiry and keep serving stale answe
       "refresh_concurrency": 2,
       "refresh_timeout_ms": 100
     }
-  }
+  },
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
 }
 ```
 
-### Full field reference fragment
+### Full field reference configuration
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "cache": {
       "max_size": 128,
@@ -132,7 +152,25 @@ Refresh hot domains in the background before expiry and keep serving stale answe
       "refresh_concurrency": 2,
       "refresh_timeout_ms": 100
     }
-  }
+  },
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
 }
 ```
 
@@ -144,14 +182,15 @@ Refresh hot domains in the background before expiry and keep serving stale answe
 - **Normalization**: Domain names preserve DNS label boundaries and fold ASCII case only. Keys distinguish QTYPE, QCLASS, flags, transport class, applicable UDP size, and EDNS variants (including DO and normalized ECS). Hits restore the current request's TXID and Question case and age TTLs.
 - **Bypasses and exclusions**:
   - Request-phase local `reply`, `reject`, and `drop` actions skip cache lookup and storage.
-  - Setting `"forward": {"upstream": "internal", "cache": false}` bypasses cache reads, writes, and refreshes for that step.
+  - Insert `{"modify":{"set":{"cache":false}}}` before `forward` to bypass cache reads, writes and refresh for this step.
+  - Use the same action before response `accept` or `reply` to prevent storage based on response content without changing client TTLs. To also send zero TTLs, set `modify.set.ttl: 0` before `accept`.
   - A response-phase `continue` discards the intermediate result and selects a new route and cache key from the next rule group (earlier upstreams may still have been queried even if a later step hits).
   - An ECS-only modification still allows sharing by the modified effective request even when a response rule contains a `reply`.
 
 ### Lifetime, refresh, and memory budget
 
 - **Uncacheable responses**: Zero-lifetime answers are never stored; NXDOMAIN and NODATA require a valid SOA for negative caching. Truncated (TC), referral, SERVFAIL, REFUSED, authenticated packets, COOKIE responses, compressed question names, and other unsafe messages are not shared. The initial upstream response returned to the client is not rewritten by `min_ttl` or `max_ttl`.
-- **Refresh consistency**: Background refreshes rerun rules from the default route without reading the cache, and only replace the entry if the original key, policy epoch, and entry generation all still match. Publishing a new resource snapshot advances the policy epoch and invalidates older entries.
+- **Refresh consistency**: Background refreshes rerun rules from the default route without reading the cache, and only replace the entry if the original key, policy epoch, and entry generation all still match. The same guards apply to deletion. A valid refresh answer with zero lifetime or a response policy forbidding storage removes the old entry. An explicit storage ban also removes the old entry for NXDOMAIN without an SOA. Timeouts and transient failures preserve the existing stale policy. Publishing a new resource snapshot advances the policy epoch and invalidates older entries.
 - **Refresh queue and payload budget**: With `R = refresh_concurrency`, up to `1024 × R` jobs can wait, and waiting plus active jobs share a `256 KiB × R` request payload limit (`512 KiB` by default). Reaching either limit skips enqueueing while leaving the foreground cache hit unaffected.
 - **Memory sizing**: `max_size` accounts for entry headers, keys, packets, alignment, and TTL tables; indexes, response copies, and refresh queues use additional memory, and each shard evicts independently. Monitor `cache.bytes`, `cache.evictions`, `refresh.payload_bytes` in `/stats`, and actual upstream query volume when sizing the cache.
 
@@ -159,4 +198,4 @@ Refresh hot domains in the background before expiry and keep serving stale answe
 
 - [Global settings (global)](/en/configuration/global.md)
 - [Monitoring (global.metrics)](/en/configuration/metrics.md) — cache and refresh metrics
-- [Rule actions (rules)](/en/configuration/rules/actions.md) — `forward.cache` and `continue` behavior
+- [Rule actions (rules)](/en/configuration/rules/actions.md) — `modify.set.cache` and `continue` behavior

@@ -426,7 +426,21 @@ pub const PacketStore = struct {
         };
     }
 
+    fn invalidateRefresh(self: *PacketStore, key: []const u8, policy_epoch: u64, generation: u64) !void {
+        const hash = std.hash.Wyhash.hash(self.hash_seed, key);
+        const shard = self.shardForHash(hash);
+        const adapter = PrehashedStringAdapter{ .hash_value = hash };
+        shard.lock.lockUncancelable(std.Options.debug_io);
+        defer shard.lock.unlock(std.Options.debug_io);
+        const entry = shard.map.getAdapted(key, adapter) orelse return error.Superseded;
+        if (entry.generation != generation or entry.policy_epoch != policy_epoch or epoch.current() != policy_epoch) return error.Superseded;
+        shard.remove(entry, adapter);
+        shard.counters.entries.store(shard.map.count(), .monotonic);
+        shard.counters.total_bytes.store(shard.bytes, .monotonic);
+    }
+
     pub const Write = struct {
+        allow_store: bool = true,
         policy_epoch: u64,
         expected_generation: ?u64 = null,
         layout: ?ResponseLayout = null,
@@ -440,15 +454,27 @@ pub const PacketStore = struct {
         write: Write,
     ) !bool {
         const policy_epoch = write.policy_epoch;
-        if (response.len > self.options.max_entry_size) {
+        const oversized = response.len > self.options.max_entry_size;
+        if (oversized and write.expected_generation == null) {
             _ = self.uncacheable.fetchAdd(1, .monotonic);
             return false;
         }
         var offsets: cache_packet.TtlOffsets = undefined;
-        const analysis = cache_packet.analyze(response, requested_type, self.options.negative_max_ttl, write.layout, &offsets) catch {
+        const analysis = cache_packet.analyze(response, requested_type, self.options.negative_max_ttl, write.layout, &offsets) catch |err| {
+            if (err == error.ZeroLifetime or (!write.allow_store and err == error.MissingNegativeSoa)) {
+                if (write.expected_generation) |generation| try self.invalidateRefresh(key, policy_epoch, generation);
+            }
             _ = self.uncacheable.fetchAdd(1, .monotonic);
             return false;
         };
+        if (!write.allow_store) {
+            if (write.expected_generation) |generation| try self.invalidateRefresh(key, policy_epoch, generation);
+            return false;
+        }
+        if (oversized) {
+            _ = self.uncacheable.fetchAdd(1, .monotonic);
+            return false;
+        }
         const hash = std.hash.Wyhash.hash(self.hash_seed, key);
         const shard = self.shardForHash(hash);
         const map_ctx = SeededStringContext{ .seed = self.hash_seed };

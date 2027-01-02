@@ -534,7 +534,7 @@ test "query.operation: cache refresh preserves original query and write intent" 
         var alternate = rules[0];
         alternate.request = &.{.{
             .match = original.match,
-            .actions = &.{ original.actions[0], .{ .forward = .{ .upstream = "primary", .cache = reply } } },
+            .actions = &.{ original.actions[0], .{ .modify = .{ .set = .{ .cache = reply } } }, .{ .forward = .{ .upstream = "primary" } } },
         }};
         if (reply) alternate.response = &.{.{
             .match = .{ .rcode = &.{"SERVFAIL"} },
@@ -568,6 +568,29 @@ test "query.operation: cache refresh preserves original query and write intent" 
     try std.testing.expect(refresh.outcome == .superseded);
     const other = try @import("../../support/cache_options.zig").key("udp-main", "primary", null, query, .datagram);
     try std.testing.expect(try store.lookup(other, query, refresh.policy_epoch, allocator) == null);
+    try std.testing.expectEqual(1, store.stats().entries);
+
+    var no_store = rules[0];
+    no_store.response = &.{.{
+        .match = .{ .rcode = &.{"NOERROR"} },
+        .actions = &.{ .{ .modify = .{ .set = .{ .cache = false } } }, .accept },
+    }};
+    var refresh_engine = try wizdns.rules.RuleEngine.init(&.{no_store}, null, allocator);
+    defer refresh_engine.deinit();
+    dispatcher.rules_engine = &refresh_engine;
+    var active = operation.Operation.init();
+    defer active.deinit();
+    var pending = try active.startForwardOnly(input);
+    defer pending.deinit();
+    try std.testing.expect(pending == .pending_upstream);
+    var final = active.resumeUpstream(pending.pending_upstream.request.generation, .{ .ok = .{
+        .body = ResponseBody.borrowed(response),
+        .effective_rcode = 0,
+    } });
+    defer final.deinit();
+    try std.testing.expect(final == .final_response);
+    try std.testing.expectEqual(.uncacheable, refresh.outcome);
+    try std.testing.expectEqual(0, store.stats().entries);
 }
 
 test "query.operation: default route rebuilds keys after asynchronous completion" {

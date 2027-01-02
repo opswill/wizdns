@@ -6,7 +6,7 @@
 
 ## Complete configuration: enable debug logging and trace a query
 
-Below is a **complete, runnable configuration** that writes `debug` logs to the console so you can trace a single DNS query end to end:
+This configuration writes `debug` logs to the console so you can trace a single DNS query end to end:
 
 ```json
 {
@@ -53,7 +53,7 @@ Locate the completion line by domain name in the console output, then follow the
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `level` | `string` | Yes | — | Log level: `debug` / `info` / `warn` / `error` (`err` is also accepted) |
+| `level` | `string` | Yes | — | Log level: `debug` / `info` / `warn` / `error` |
 | `output` | `string` | No | `console` | Destination. Omitted, `null`, or `"console"` writes to the terminal; any other non-empty string is treated as a file path (empty strings are rejected) |
 | `rotate` | `object` | No | `null` | Rotation settings; applies only to file output and is ignored for console output |
 
@@ -71,28 +71,47 @@ Available when `output` is a file path. Historical logs are compressed into `.gz
 
 ## Log levels
 
-Log levels act as thresholds from most to least detailed: `debug` > `info` > `warn` > `error` (`err`):
+Log levels act as thresholds from most to least detailed: `debug` > `info` > `warn` > `error`:
 
 | Level | Output | Use case |
 |---|---|---|
 | `debug` | All logs, including request details, rule matching, and trace spans | Troubleshooting |
 | `info` | Startup info, config summary, resource updates, key listener/upstream states (includes `warn` / `error`) | **Recommended for production** |
 | `warn` | Recoverable issues such as timeouts and retries (includes `error`) | Production |
-| `error` / `err` | Serious failures such as startup or resource loading errors | Production |
+| `error` | Serious failures such as startup or resource loading errors | Production |
 
-## Common configuration fragments (to merge)
+## Common configurations
 
-The snippets below are **fragments to merge** into a top-level configuration that includes `listeners` and `upstreams`.
+The examples below listen on localhost `127.0.0.1:5353`:
 
 ### Production default: console `info` logging
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "log": {
       "level": "info"
     }
-  }
+  },
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
 }
 ```
 
@@ -100,6 +119,7 @@ The snippets below are **fragments to merge** into a top-level configuration tha
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "log": {
       "level": "info",
@@ -110,7 +130,25 @@ The snippets below are **fragments to merge** into a top-level configuration tha
         "max_files": 7
       }
     }
-  }
+  },
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
 }
 ```
 

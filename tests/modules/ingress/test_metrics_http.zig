@@ -66,7 +66,7 @@ test "ingress.metrics_http: snapshot routes reset the response and match the med
 
     const Case = struct { request: []const u8, media: []const u8, prefix: []const u8 };
     for ([_]Case{
-        .{ .request = "GET /metrics HTTP/1.1\r\n\r\n", .media = "text/plain; version=0.0.4", .prefix = "# HELP wizdns_info " },
+        .{ .request = "GET /metrics HTTP/1.1\r\n\r\n", .media = "text/plain; version=0.0.4; charset=utf-8", .prefix = "# HELP wizdns_info " },
         .{ .request = "GET /stats HTTP/1.1\r\n\r\n", .media = "application/json", .prefix = "{\"server\":" },
     }) |case| {
         var offset: usize = 17;
@@ -80,9 +80,9 @@ test "ingress.metrics_http: snapshot routes reset the response and match the med
 }
 
 test "ingress.metrics_http: route classification" {
-    try std.testing.expectEqual(metrics_http_response.Route.health, metrics_http_response.routeForPath("/health"));
     try std.testing.expectEqual(metrics_http_response.Route.metrics, metrics_http_response.routeForPath("/metrics"));
     try std.testing.expectEqual(metrics_http_response.Route.stats, metrics_http_response.routeForPath("/stats"));
+    try std.testing.expectEqual(metrics_http_response.Route.not_found, metrics_http_response.routeForPath("/health"));
     try std.testing.expectEqual(metrics_http_response.Route.not_found, metrics_http_response.routeForPath("/unknown"));
 }
 
@@ -120,7 +120,7 @@ fn runMetricsServer(addr: dns_resolve.Address, collector: *metrics_lib.MetricsCo
     };
 }
 
-test "ingress.metrics_http: slow client does not block health request" {
+test "ingress.metrics_http: slow client does not block stats request" {
     try compat_signal.init();
     defer compat_signal.deinit();
 
@@ -151,12 +151,12 @@ test "ingress.metrics_http: slow client does not block health request" {
     const idle_sock = try connectLoopback(addr);
     defer compat_socket.close(idle_sock);
 
-    const health_sock = try connectLoopback(addr);
-    defer compat_socket.close(health_sock);
-    try compat_net.sendAll(health_sock, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", compat_net.makeDeadlineNs(1000));
+    const stats_sock = try connectLoopback(addr);
+    defer compat_socket.close(stats_sock);
+    try compat_net.sendAll(stats_sock, "GET /stats HTTP/1.1\r\nHost: localhost\r\n\r\n", compat_net.makeDeadlineNs(1000));
 
     var buf: [256]u8 = undefined;
-    const response = try recvSomeWithin(health_sock, 1000, &buf);
+    const response = try recvSomeWithin(stats_sock, 1000, &buf);
     try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK"));
 
     var pending = [_]compat_poll.pollfd{.{ .fd = slow_sock, .events = @intCast(compat_poll.POLL.IN), .revents = 0 }};
@@ -202,7 +202,7 @@ test "ingress.metrics_http: oversized request headers return 431" {
 
     var request: [4096]u8 = undefined;
     @memset(&request, 'A');
-    const prefix = "GET /health HTTP/1.1\r\nX-Large: ";
+    const prefix = "GET /stats HTTP/1.1\r\nX-Large: ";
     @memcpy(request[0..prefix.len], prefix);
     try compat_net.sendAll(sock, &request, compat_net.makeDeadlineNs(1000));
 

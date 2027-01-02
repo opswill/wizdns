@@ -83,10 +83,11 @@ dig @127.0.0.1 -p 1053 example.com A
 
 ## 为局域网提供服务
 
-下方为**配置片段（不可单独保存为完整配置）**。将[快速开始](/cn/quick-start.md)完整配置中的 `listeners` 替换为该片段，保留 `upstreams`：
+将以下配置保存为 `config.json`，在局域网 IP `192.168.1.10` 的 UDP 与 TCP `53` 端口同时提供服务，并将查询转发至 `1.1.1.1:53`：
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "listeners": [
     {
       "name": "lan-udp",
@@ -99,6 +100,16 @@ dig @127.0.0.1 -p 1053 example.com A
       "protocol": "tcp",
       "address": "192.168.1.10",
       "port": 53
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
     }
   ]
 }

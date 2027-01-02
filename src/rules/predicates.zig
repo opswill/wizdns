@@ -149,12 +149,12 @@ pub const CompiledResponseMatch = union(enum) {
 
 pub const CompiledAction = union(enum) {
     @"continue": ?CompiledMark,
-    forward: struct { upstream: []const u8, target_index: u32, cache: bool },
+    forward: struct { upstream: []const u8, target_index: u32 },
     reject_drop: void,
     reject_rcode: struct { token: []const u8, code: ?u8 },
     reject_invalid: void,
     reply: struct { action: *const types.ReplyAction, code: ?u8, bound_resource: ?*Resource },
-    modify: struct { action: *const types.ModifyAction, ecs: ?packet.edns.EcsOption, has_following_modify: bool },
+    modify: struct { packet_action: ?*const types.ModifyAction, cache: ?bool, ecs: ?packet.edns.EcsOption, has_following_modify: bool },
     accept: void,
 };
 
@@ -359,7 +359,8 @@ pub const Predicates = struct {
         if (actions.len == 0) return .{};
         const start: u32 = @intCast(self.actions.items.len);
         try self.actions.ensureUnusedCapacity(self.allocator, actions.len);
-        for (actions, 0..) |*action, i| {
+        var last_packet_edit: ?usize = null;
+        for (actions) |*action| {
             const compiled: CompiledAction = switch (action.*) {
                 .@"continue" => |cont| .{ .@"continue" = if (cont.mark) |mark| CompiledMark.init(mark) else null },
                 .forward => |fwd| blk: {
@@ -368,7 +369,7 @@ pub const Predicates = struct {
                         entry.value_ptr.* = @intCast(self.forward_targets.items.len);
                         try self.forward_targets.append(self.allocator, fwd.upstream);
                     }
-                    break :blk .{ .forward = .{ .upstream = fwd.upstream, .target_index = entry.value_ptr.*, .cache = fwd.cache } };
+                    break :blk .{ .forward = .{ .upstream = fwd.upstream, .target_index = entry.value_ptr.* } };
                 },
                 .accept => .accept,
                 .reject => |rej| if (rej.drop orelse false)
@@ -399,14 +400,17 @@ pub const Predicates = struct {
                             }
                         }
                     }
-                    var has_following_modify = false;
-                    for (actions[i + 1 ..]) |later| {
-                        if (later == .modify) {
-                            has_following_modify = true;
-                            break;
-                        }
+                    const packet_action = if (mod.editsPacket()) mod else null;
+                    if (packet_action != null) {
+                        if (last_packet_edit) |idx| self.actions.items[idx].modify.has_following_modify = true;
+                        last_packet_edit = self.actions.items.len;
                     }
-                    break :blk .{ .modify = .{ .action = mod, .ecs = compiled_ecs, .has_following_modify = has_following_modify } };
+                    break :blk .{ .modify = .{
+                        .packet_action = packet_action,
+                        .cache = if (mod.set) |set| set.cache else null,
+                        .ecs = compiled_ecs,
+                        .has_following_modify = false,
+                    } };
                 },
             };
             self.actions.appendAssumeCapacity(compiled);

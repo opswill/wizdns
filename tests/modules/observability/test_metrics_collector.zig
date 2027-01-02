@@ -112,6 +112,7 @@ test "observability.metrics: top domain estimates exceed 32-bit request counts" 
 
     const previous: u64 = std.math.maxInt(u32);
     collector.top_domains.sample_counter.store(previous, .monotonic);
+    collector.top_domains.decayed_observed_total = previous;
     for (&collector.top_domains.sketch) |*row| @memset(row, previous);
     collector.observeDomain("long-running.example");
 
@@ -278,4 +279,55 @@ test "observability.metrics: top domains retain long escaped labels" {
     defer snapshot.deinit(a);
     try std.testing.expectEqual(1, snapshot.top_domains.len);
     try std.testing.expectEqualStrings(buf[0 .. len - 1], snapshot.top_domains[0].domain);
+}
+
+test "observability.metrics: top domains decay periodically so stale entries do not stay pinned" {
+    const a = std.testing.allocator;
+    const collector = try metrics.MetricsCollector.init(std.testing.io, a, &.{}, &.{}, &.{});
+    defer collector.deinit();
+
+    // Seed an entry with count 1 and another with count 4, then advance right up to decay.
+    collector.observeDomain("stale-once.example");
+    for (0..4) |_| collector.observeDomain("hot-before.example");
+    collector.top_domains.updates_since_decay = metrics.TOP_DOMAIN_DECAY_UPDATES - 1;
+    collector.observeDomain("fresh.example");
+
+    var snapshot = try collector.snapshot(a);
+    defer snapshot.deinit(a);
+    // Count-1 entry decayed to 0 and was evicted; count-4 entry decayed to 2.
+    var saw_stale = false;
+    var hot_queries: ?u64 = null;
+    var fresh_queries: ?u64 = null;
+    for (snapshot.top_domains) |entry| {
+        if (std.mem.eql(u8, entry.domain, "stale-once.example")) saw_stale = true;
+        if (std.mem.eql(u8, entry.domain, "hot-before.example")) hot_queries = entry.queries;
+        if (std.mem.eql(u8, entry.domain, "fresh.example")) fresh_queries = entry.queries;
+    }
+    try std.testing.expect(!saw_stale);
+    try std.testing.expectEqual(@as(?u64, 2), hot_queries);
+    try std.testing.expectEqual(@as(?u64, 1), fresh_queries);
+}
+
+test "observability.metrics: listener index fast path matches named recording" {
+    const a = std.testing.allocator;
+    const listeners = [_]config_types.Listener{.{
+        .name = "udp-fast",
+        .protocol = "udp",
+        .address = "127.0.0.1",
+        .port = 5353,
+    }};
+    const collector = try metrics.MetricsCollector.init(std.testing.io, a, &listeners, &.{}, &.{});
+    defer collector.deinit();
+
+    const idx = collector.resolveListenerIndex("udp-fast");
+    try std.testing.expectEqual(@as(?usize, 0), idx);
+    collector.noteRequestByIndex(idx, null, 1);
+    collector.observeRequestDurationByIndex(idx, 2 * std.time.ns_per_ms);
+    collector.noteFinalResponseByIndex(idx, 0);
+
+    var snapshot = try collector.snapshot(a);
+    defer snapshot.deinit(a);
+    try std.testing.expectEqual(@as(u64, 1), snapshot.listeners[0].requests);
+    try std.testing.expectEqual(@as(u64, 1), snapshot.listeners[0].responses);
+    try std.testing.expectEqual(@as(u64, 1), snapshot.listeners[0].request_duration.count);
 }

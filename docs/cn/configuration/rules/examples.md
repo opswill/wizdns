@@ -1,6 +1,6 @@
 # 规则示例与常见错误
 
-本文提供**可直接运行的完整配置**（全部监听 `127.0.0.1:5353`，无需 root 权限即可测试）以及**无效反例**与**校验排错速查表**。关于规则结构与流程，请参阅 [规则配置（rules）](/cn/configuration/rules/overview.md)。
+本文提供常见场景的规则配置示例（全部监听 `127.0.0.1:5353`，无需 root 权限即可测试），以及**无效反例**与**校验排错速查表**。关于规则结构与流程，请参阅 [规则配置（rules）](/cn/configuration/rules/overview.md)。
 
 ---
 
@@ -11,14 +11,14 @@
 | 分流路由与条件组合 | `qname`、`qtype`、`source_addr`、`and`/`or`/`not`、`forward` | 按域名、记录类型与来源网段选择不同上游 |
 | 广告拦截与本地直答 | `reject`、`reply`（可扩展为 `resource`） | 拦截广告域名返回 `NXDOMAIN`，内网域名直接返回固定 IP |
 | 响应阶段失败回退 | `response`、`rcode`、`continue` + `mark`、`accept` | 主上游返回 `SERVFAIL` 时自动回退到备用上游 |
-| 添加 ECS 与改写 TTL | `modify`（请求 ECS / 响应 RDATA TTL）、`forward`、`accept` | 为 CDN 域名附加 ECS，并将上游响应 TTL 统一改写为 60 秒 |
+| 添加 ECS 与改写 TTL | `modify`（请求 ECS / 响应 TTL）、`forward`、`accept` | 为 CDN 域名附加 ECS，并将上游响应 TTL 统一改写为 60 秒 |
 | 按时间段路由 | `time_range`、`forward` | 工作日 09:00–18:00 走指定上游，其余时间回退默认上游 |
 
 > 调试命中分支时，可在配置中开启 `debug` 日志，参见 [日志配置（log）](/cn/configuration/log.md)。
 
 ---
 
-## 完整可运行示例
+## 场景示例
 
 <!-- tabs:start -->
 
@@ -360,7 +360,7 @@ dig @127.0.0.1 -p 5353 www.example.com A
 
 #### **添加 ECS 与改写响应 TTL**
 
-请求阶段为 `example.com` 附加 ECS（`1.2.3.0/24`，上游是否采纳取决于上游支持），响应阶段将 `A` / `AAAA` 记录的 TTL 统一改写为 `60` 秒后 `accept`。
+请求阶段为 `example.com` 附加 ECS（`1.2.3.0/24`，上游是否采纳取决于上游支持），响应阶段匹配到 `A` / `AAAA` 时将整个 Answer 的 TTL 统一改写为 `60` 秒后 `accept`。
 
 ```json
 {
@@ -434,9 +434,7 @@ dig @127.0.0.1 -p 5353 www.example.com A
             {
               "modify": {
                 "set": {
-                  "rdata": {
-                    "ttl": 60
-                  }
+                  "ttl": 60
                 }
               }
             },
@@ -564,7 +562,7 @@ dig @127.0.0.1 -p 5353 example.com A
 }
 ```
 
-**反例 3：动作阶段越界或缺少终止动作**（请求阶段禁止 `modify.set.rdata` / `accept`，且 `modify` 不能作为最后一个动作）
+**反例 3：动作阶段越界或缺少终止动作**（请求阶段禁止 `modify.set.ttl` / `modify.set.rdata` / `accept`，且 `modify` 不能作为最后一个动作）
 
 ```json
 {
@@ -596,7 +594,7 @@ dig @127.0.0.1 -p 5353 example.com A
 | 请求阶段 `rcode` 写了 `NODATA` | `NODATA` 仅属于响应阶段语义 | 仅在 `response[*].match.rcode` 中使用 `NODATA` |
 | `actions` 为空或末尾是 `modify` | 缺少动作，或最后一个动作不是终止动作 / `continue` | 确保 `actions` 非空且末尾为终止动作或 `continue` |
 | 终止动作或 `continue` 不在末尾 | 终止动作或 `continue` 后仍有其他动作 | 将其移至 `actions` 最后一个元素 |
-| 动作阶段不合法 | 请求阶段用 `accept` / `modify.set.rdata`，或响应阶段用 `forward` | 核对 [动作对比速查表](/cn/configuration/rules/actions.md#动作对比速查表) |
+| 动作阶段不合法 | 请求阶段用 `accept` / `modify.set.ttl` / `modify.set.rdata`，或响应阶段用 `forward` | 核对 [动作对比速查表](/cn/configuration/rules/actions.md#动作对比速查表) |
 | `continue.mark` 为空或重复 | `continue.mark` 须非空且全局唯一 | 为每个 `continue.mark` 分配唯一非空名称 |
 | `reject` 字段冲突 | 同时写了 `rcode` 与 `drop`、两者均省略或写了 `"drop": false` | 仅保留 `rcode` 或 `"drop": true` 之一 |
 | `modify` 冲突或为空 | 同时对 `edns.ecs` 执行 `set` 与 `remove`，或 `set`/`remove` 均省略 | 仅保留一种操作并至少配置一个有效修改项 |

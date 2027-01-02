@@ -236,7 +236,7 @@
 | RCODE | 数值 | 说明 |
 |---|---|---|
 | `NOERROR` | 0 | 无错误 |
-| `NODATA` | 0 | **仅响应匹配**：`NOERROR`、Answer 为空且 Authority 含 SOA（action 中映射为 `NOERROR`） |
+| `NODATA` | 0 | **仅响应匹配**：`NOERROR`、Answer 不含所请求类型且 Authority 含 SOA，例如查询 A 时 Answer 仅含 CNAME 和 RRSIG（action 中映射为 `NOERROR`） |
 | `FORMERR` | 1 | 格式错误 |
 | `SERVFAIL` | 2 | 服务器失败 |
 | `NXDOMAIN` | 3 | 域名不存在 |

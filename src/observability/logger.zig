@@ -34,7 +34,7 @@ pub const Level = enum {
         if (std.mem.eql(u8, s, "debug")) return .debug;
         if (std.mem.eql(u8, s, "info")) return .info;
         if (std.mem.eql(u8, s, "warn")) return .warn;
-        if (std.mem.eql(u8, s, "error") or std.mem.eql(u8, s, "err")) return .err;
+        if (std.mem.eql(u8, s, "error")) return .err;
         return error.InvalidLogLevel;
     }
 };

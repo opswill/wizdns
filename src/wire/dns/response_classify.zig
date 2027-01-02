@@ -29,24 +29,27 @@ pub fn classify(facts: Facts) Classification {
     return .temporary_failure;
 }
 
+pub fn answersQuestion(qtype: u16, rtype: u16) bool {
+    return qtype == rtype or qtype == rr_types.QueryType.ANY.toU16();
+}
+
+pub fn classifyWithSoa(effective_rcode: u16, has_requested_answer: bool) Classification {
+    return classify(.{
+        .effective_rcode = effective_rcode,
+        .has_requested_answer = has_requested_answer,
+        .has_authority_soa = true,
+        .has_authority_ns = false,
+    });
+}
+
 pub fn isNoDataPacket(packet: []const u8, extended_rcode: u8) bool {
     const header = packet_reader.parseHeader(packet) catch return false;
-    const effective_rcode = (@as(u16, extended_rcode) << 4) | header.rcode;
-    if (effective_rcode != rcode.NOERROR or header.qdcount == 0) return false;
+    if (extended_rcode != 0 or header.rcode != rcode.NOERROR or header.qdcount != 1 or header.nscount == 0) return false;
     var pos: usize = 12;
-    const first_q = wire_scan.scanQuestion(packet, &pos) catch return false;
-    for (1..header.qdcount) |_| {
-        _ = wire_scan.scanQuestion(packet, &pos) catch return false;
-    }
-    const cname_type = rr_types.QueryType.CNAME.toU16();
-    const any_type = rr_types.QueryType.ANY.toU16();
-    if (header.ancount != 0) {
-        // RFC 2308 section 2.2: CNAME chain in Answer without requested RR type + Authority SOA is NODATA.
-        if (first_q.qtype == cname_type or first_q.qtype == any_type) return false;
-        for (0..header.ancount) |_| {
-            const rr = wire_scan.scanResourceRecord(packet, &pos) catch return false;
-            if (rr.rtype != cname_type) return false;
-        }
+    const question = wire_scan.scanQuestion(packet, &pos) catch return false;
+    for (0..header.ancount) |_| {
+        const rr = wire_scan.scanResourceRecord(packet, &pos) catch return false;
+        if (answersQuestion(question.qtype, rr.rtype)) return false;
     }
     for (0..header.nscount) |_| {
         const rr = wire_scan.scanResourceRecord(packet, &pos) catch return false;

@@ -1,41 +1,43 @@
-### Global settings (global)
+# Global Settings (global)
 
-`global` configures WizDNS runtime settings through three sections:
+`global` configures WizDNS runtime capabilities through three independent sections: logging, caching, and monitoring.
 
-| Section | Purpose | Behavior when omitted |
+| Section | Purpose | Behavior when omitted or `null` |
 |---|---|---|
-| `global.log` | Log level, output destination and rotation | Logging disabled |
-| `global.cache` | Shared DNS answer cache | Disabled by default. Set `max_entries` or `max_size` to enable |
-| `global.metrics` | Expose `/metrics`, `/stats` and `/health` management endpoints | Management endpoints disabled |
+| [`global.log`](/en/configuration/log.md) | Log level, output destination, and rotation | Runtime logging disabled (config and startup errors still print to the terminal) |
+| [`global.cache`](/en/configuration/cache.md) | Shared DNS answer cache and background refresh | Caching disabled (`{}` also disables it; set `max_entries` or `max_size` to enable) |
+| [`global.metrics`](/en/configuration/metrics.md) | Exposes `/metrics`, `/stats`, and `/health` management endpoints | Management endpoints disabled (`{}` enables them with defaults) |
 
----
+## Complete configuration: logging, caching, and local monitoring
 
-### Structure example
+Below is a **complete, runnable configuration** enabling console `info` logging, a 64 MiB cache, and the local management port (`127.0.0.1:9153`):
 
 ```json
 {
-  "$schema": "./config.schema.json",
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "log": {
       "level": "info"
     },
-    "metrics": {},
-    "cache": {}
+    "cache": {
+      "max_size": 64
+    },
+    "metrics": {}
   },
   "listeners": [
     {
-      "name": "udp-main",
+      "name": "local",
       "protocol": "udp",
-      "address": "0.0.0.0",
-      "port": 53
+      "address": "127.0.0.1",
+      "port": 5353
     }
   ],
   "upstreams": [
     {
       "server": {
-        "name": "ali-udp-v4",
+        "name": "dns",
         "protocol": "udp",
-        "address": "223.5.5.5",
+        "address": "1.1.1.1",
         "port": 53
       }
     }
@@ -43,11 +45,19 @@
 }
 ```
 
-### Full settings
+Start WizDNS, send a test query, and inspect the stats summary:
+
+```sh
+dig @127.0.0.1 -p 5353 example.com A
+curl http://127.0.0.1:9153/stats
+```
+
+## Advanced fragment: file rotation, full cache, and monitoring (to merge)
+
+This is a **fragment to merge**—replace the top-level `global` object in the complete configuration above (it cannot run standalone). Ensure the working directory is writable, and switch `level` back to `info` after debugging.
 
 ```json
 {
-  "$schema": "./config.schema.json",
   "global": {
     "log": {
       "level": "debug",
@@ -79,19 +89,21 @@
 }
 ```
 
----
+## Concurrency budget model
 
-### Concurrency settings
+WizDNS uses independent capacity budgets for listeners, upstreams, and background cache refreshes:
 
-- `listeners[*].worker_count` configures listener processing parallelism; `listeners[*].query_concurrency` is the foreground query limit shared by all workers and enabled transports of that listener.
-- Configure each upstream server's capacity with `upstreams[*].server.query_concurrency`.
-- Configure cache background refresh capacity with `global.cache.refresh_concurrency`.
-- These three capacities are independent. Use concurrency, rejection and timeout counters in `/metrics` and `/stats` to identify bottlenecks before adjusting the corresponding setting.
+| Capacity dimension | Field | Default | Max | Notes |
+|---|---|---|---|---|
+| Listener parallelism | `listeners[*].worker_count` | UDP `1`; TCP / DoT / DoQ / DoH3 `2`; stream DoH `4` | `256` | Controls worker parallelism; does not increase `query_concurrency` |
+| Listener foreground queries (`Q`) | `listeners[*].query_concurrency` | `512` | `262144` | Hard limit shared by all workers and enabled transports of one listener (includes cache hits and local rule replies); connection limit is tracked separately and initialized to `Q` |
+| Upstream queries (`U`) | `upstreams[*].server.query_concurrency` | `64` | `4096` | Per-server concurrency limit |
+| Cache background refreshes (`R`) | `global.cache.refresh_concurrency` | `2` | `256` | Process-wide active stale/prefetch refresh limit |
 
----
+> Before tuning, check concurrency, rejection, and timeout counters in `/metrics` and `/stats` to pinpoint the actual bottleneck.
 
-### Related documentation
+## Related documentation
 
-- [Logging (global.log)](/en/configuration/log.md) — log levels, file output and rotation
-- [Caching (global.cache)](/en/configuration/cache.md) — cache settings and tuning
-- [Monitoring (global.metrics)](/en/configuration/metrics.md) — Prometheus, `/stats` and health checks
+- [Logging (global.log)](/en/configuration/log.md) — log levels, file output, and rotation
+- [Caching (global.cache)](/en/configuration/cache.md) — cache keys, TTLs, serve-stale, and prefetch
+- [Monitoring (global.metrics)](/en/configuration/metrics.md) — Prometheus, `/stats`, and health checks

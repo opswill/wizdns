@@ -1,14 +1,120 @@
-#### Caching (global.cache)
+# Caching (global.cache)
 
-Omit `global.cache`, set it to `null`, or use `{}` to disable caching. Set `"cache": {"max_size": 64}` for a shared 64 MiB entry budget. All listeners and upstreams share capacity. Both limits apply when you configure entry count and size.
+WizDNS provides a unified, **post-routing DNS answer cache** with a single capacity budget shared across all listeners and upstreams, supporting negative caching, serve-stale, and background prefetch.
 
-Request rules run first. Lookup uses the listener, logical upstream, rule group and effective query, including on the default route. Source address, time and marks participate in rule evaluation. Clients with equivalent policy and effective queries can share entries. Switching members within a group preserves the key.
+> Omitting `global.cache`, setting it to `null`, or using `{}` disables caching. When any cache option is configured, you must specify at least one of `max_entries` or `max_size`; when both are set, both limits are enforced.
 
-Names retain DNS label boundaries and fold ASCII case only. Keys distinguish QTYPE, QCLASS, flags, transport class, applicable UDP size and EDNS variants including DO and normalized ECS. Hits restore the current TXID and Question case, age TTLs and skip upstream queries and response rules.
+## Complete configuration: enable caching and verify hits
 
-Local request replies, rejects and drops skip lookup. Use `"forward": {"upstream": "internal", "cache": false}` to skip reads, writes and refreshes for this step. A response `continue` discards the intermediate result and selects a new route and key. Earlier upstreams may still be queried even if a later step hits. An ECS-only edit allows reuse by effective request even when a response rule contains a `reply`.
+Below is a **complete, runnable configuration** with a 64 MiB cache and the local `/stats` endpoint so you can verify cache hits immediately:
 
-#### Example
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "global": {
+    "cache": {
+      "max_size": 64
+    },
+    "metrics": {}
+  },
+  "listeners": [
+    {
+      "name": "local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
+}
+```
+
+Start WizDNS, run the same query twice, and inspect `/stats` after each query:
+
+```sh
+dig @127.0.0.1 -p 5353 example.com A +noedns
+curl http://127.0.0.1:9153/stats
+```
+
+On a fresh, otherwise idle instance, a reusable answer increments `cache.misses` on the first query and `cache.hits` on the second while still fresh. If hits do not increase, check `bypasses` (skipped lookups) and `uncacheable` (answers that could not be stored), then inspect TTLs and rules. The command uses `+noedns` to avoid EDNS option differences.
+
+## Cache flow
+
+Request rules select the logical upstream and effective query first. Eligible requests then look up the cache and, on a hit, reuse the final post-response answer while skipping upstream queries and response rules.
+
+```mermaid
+flowchart TD
+  REQ["After request rules select upstream"] --> ELIG{"Cache eligible (not cache=false, normalizable)?"}
+  ELIG -->|"No (bypass)"| UP["Query upstream and run response rules"]
+  ELIG -->|"Yes"| LOOK{"Cache lookup"}
+  LOOK -->|"Miss / beyond stale_ttl"| UP
+  UP --> STORE["Store reusable response per TTL and size rules"]
+  STORE --> RET["Return to client"]
+  LOOK -->|"Fresh hit"| PRE{"Remaining ratio < prefetch_threshold?"}
+  PRE -->|"No"| HIT["Restore TXID/case and age TTL"]
+  PRE -->|"Yes"| HITP["Restore TXID/case and age TTL"]
+  HITP --> BG["Enqueue background refresh (bounded by refresh_concurrency)"]
+  HIT --> RET
+  HITP --> RET
+  LOOK -->|"Expired within stale_ttl (Stale)"| STALE["Serve stale answer (TTL = stale_reply_ttl)"]
+  STALE --> BG
+  STALE --> RET
+  BG --> RERUN["Rerun rules from default route (skip cache read)"]
+  RERUN --> UPD{"Same key, policy epoch, and generation?"}
+  UPD -->|"Yes"| CACHEW["Update cache entry"]
+  UPD -->|"No"| DROP["Discard result (superseded)"]
+```
+
+## Field reference
+
+| Field | Type | Default | Range | Description |
+|---|---|---|---|---|
+| `max_entries` | `integer \| null` | `null` (unlimited) | `>= 1` | Maximum cached entry count; required if `max_size` is not set |
+| `max_size` | `integer \| null` | `null` (unlimited) | `>= 1` (MiB) | Cache entry memory budget in MiB; not a total process memory limit |
+| `max_entry_size` | `integer` | `65535` | `12`–`65535` (bytes) | Maximum size of a single DNS response eligible for caching |
+| `min_ttl` | `integer` | `0` | `0`–`2147483647` (s) | Minimum positive-response TTL; `0` respects original TTL, `> 0` extends nonzero positive TTLs; negative responses are never extended. Must be `<= max_ttl` when `max_ttl > 0` |
+| `max_ttl` | `integer` | `86400` | `0`–`2147483647` (s) | Maximum TTL cap; `0` means unlimited |
+| `negative_max_ttl` | `integer` | `300` | `0`–`2147483647` (s) | RFC 2308 negative-cache TTL cap (`0` disables negative caching); effective TTL is the minimum of SOA TTL, SOA.MINIMUM, nonzero `max_ttl`, this value, and the shortest ordinary RR TTL in the complete negative response |
+| `stale_ttl` | `integer \| null` | `null` (disabled) | `>= 1` (s) | Window after expiration during which stale answers are served and background refresh is attempted (also applies to negative cache) |
+| `prefetch_threshold` | `number \| null` | `null` (disabled) | `(0, 1]` | Triggers background prefetch on access when remaining lifetime ratio is strictly below this threshold |
+| `stale_reply_ttl` | `integer` | `30` | `0`–`2147483647` (s) | TTL written to records when serving an expired (stale) response |
+| `refresh_timeout_ms` | `integer` | `100` | `>= 1` (ms) | Maximum duration for background stale/prefetch refresh requests |
+| `refresh_concurrency` | `integer \| null` | `2` | `1`–`256` | Process-wide active background refresh limit `R` |
+
+## Common configuration fragments (to merge)
+
+The snippets below are **fragments to merge** into a top-level configuration containing `listeners` and `upstreams`.
+
+### Production recommendation: serve-stale and prefetch
+
+Refresh hot domains in the background before expiry and keep serving stale answers for up to 5 minutes during transient upstream blips:
+
+```json
+{
+  "global": {
+    "cache": {
+      "max_size": 128,
+      "max_entries": 100000,
+      "stale_ttl": 300,
+      "stale_reply_ttl": 30,
+      "prefetch_threshold": 0.1,
+      "refresh_concurrency": 2,
+      "refresh_timeout_ms": 100
+    }
+  }
+}
+```
+
+### Full field reference fragment
 
 ```json
 {
@@ -30,26 +136,27 @@ Local request replies, rejects and drops skip lookup. Use `"forward": {"upstream
 }
 ```
 
-| Field | Default | Description |
-|---|---:|---|
-| `max_entries` | Unlimited | Maximum entry count; set at least this or `max_size` |
-| `max_size` | Unlimited | Maximum cache entry memory in MiB; this is not a process memory limit |
-| `max_entry_size` | `65535` | Maximum size of one DNS message, in bytes (range `12` to `65535`) |
-| `min_ttl` | `0` | Minimum effective TTL for positive responses; `0` disables extension. Negative responses are never extended |
-| `max_ttl` | `86400` | Maximum effective TTL; `0` means unlimited |
-| `negative_max_ttl` | `300` | RFC 2308 negative cache limit; lifetime is the minimum of SOA TTL, SOA.MINIMUM, nonzero max_ttl, this value and ordinary RR TTLs in the complete negative response |
-| `stale_ttl` | `null` | Window in seconds during which expired responses may still be served; `null` disables it |
-| `prefetch_threshold` | `null` | Refresh in the background when the remaining lifetime ratio falls below this value; range `(0, 1]` |
-| `stale_reply_ttl` | `30` | TTL in seconds used when serving expired entries |
-| `refresh_timeout_ms` | `100` | Background refresh timeout in milliseconds for stale entries and prefetch (`>= 1`) |
-| `refresh_concurrency` | `2` | Process-wide active refresh limit, 1–256 |
+## Details and internals
 
-#### Lifetime and refresh
+### Cache keys and sharing boundaries
 
-`min_ttl`, `max_ttl`, `negative_max_ttl` and `stale_reply_ttl` are capped at 2147483647 seconds. TTLs use seconds. Zero-lifetime answers are excluded. Raising `min_ttl` extends positive answers with nonzero lifetimes and can delay changes. Cache limits leave the initial upstream response unchanged. NXDOMAIN and NODATA require a valid SOA. Set `negative_max_ttl` to zero to disable negative caching. Truncation, referrals, SERVFAIL, REFUSED, authenticated packets, COOKIE responses, compressed questions and other unsafe messages prevent reuse.
+- **Post-routing lookup**: Cache lookup runs at most once per round after request rules select a logical upstream (default routes are also eligible). Source IP, time range, and marks participate in rule evaluation; different clients that land on equivalent policy and effective queries share entries. Switching members within an upstream group does not split the key.
+- **Normalization**: Domain names preserve DNS label boundaries and fold ASCII case only. Keys distinguish QTYPE, QCLASS, flags, transport class, applicable UDP size, and EDNS variants (including DO and normalized ECS). Hits restore the current request's TXID and Question case and age TTLs.
+- **Bypasses and exclusions**:
+  - Request-phase local `reply`, `reject`, and `drop` actions skip cache lookup and storage.
+  - Setting `"forward": {"upstream": "internal", "cache": false}` bypasses cache reads, writes, and refreshes for that step.
+  - A response-phase `continue` discards the intermediate result and selects a new route and cache key from the next rule group (earlier upstreams may still have been queried even if a later step hits).
+  - An ECS-only modification still allows sharing by the modified effective request even when a response rule contains a `reply`.
 
-A positive `stale_ttl` serves expired answers immediately within the window and attempts refresh, including for negative answers. Prefetch runs on access. Refresh starts from the default route and reruns rules without lookup. Only the original key, policy epoch and entry generation can be updated. Resource publication invalidates older entries.
+### Lifetime, refresh, and memory budget
 
-`max_size` covers entry headers, keys, packets, alignment and TTL tables. Indexes, response copies and refresh queues use additional memory. Each shard evicts independently. Monitor `cache.bytes`, `cache.evictions`, `refresh.payload_bytes` in `/stats` and actual upstream traffic when sizing the cache.
+- **Uncacheable responses**: Zero-lifetime answers are never stored; NXDOMAIN and NODATA require a valid SOA for negative caching. Truncated (TC), referral, SERVFAIL, REFUSED, authenticated packets, COOKIE responses, compressed question names, and other unsafe messages are not shared. The initial upstream response returned to the client is not rewritten by `min_ttl` or `max_ttl`.
+- **Refresh consistency**: Background refreshes rerun rules from the default route without reading the cache, and only replace the entry if the original key, policy epoch, and entry generation all still match. Publishing a new resource snapshot advances the policy epoch and invalidates older entries.
+- **Refresh queue and payload budget**: With `R = refresh_concurrency`, up to `1024 × R` jobs can wait, and waiting plus active jobs share a `256 KiB × R` request payload limit (`512 KiB` by default). Reaching either limit skips enqueueing while leaving the foreground cache hit unaffected.
+- **Memory sizing**: `max_size` accounts for entry headers, keys, packets, alignment, and TTL tables; indexes, response copies, and refresh queues use additional memory, and each shard evicts independently. Monitor `cache.bytes`, `cache.evictions`, `refresh.payload_bytes` in `/stats`, and actual upstream query volume when sizing the cache.
 
-With R set by `refresh_concurrency`, up to 1024 × R jobs can wait. Queued and active jobs share a request payload limit of 256 KiB × R (512 KiB by default). Reaching either limit skips enqueueing and leaves the foreground hit intact.
+## Related documentation
+
+- [Global settings (global)](/en/configuration/global.md)
+- [Monitoring (global.metrics)](/en/configuration/metrics.md) — cache and refresh metrics
+- [Rule actions (rules)](/en/configuration/rules/actions.md) — `forward.cache` and `continue` behavior

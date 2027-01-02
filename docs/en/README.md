@@ -1,23 +1,44 @@
 # WizDNS
 
-WizDNS is a multi-protocol DNS proxy for local or LAN forwarding, rule-based routing, blocking and custom answers. It supports Linux, macOS, FreeBSD and Windows.
+WizDNS is a cross-platform, multi-protocol DNS proxy built with Zig, supporting `UDP`, `TCP`, `DoT`, `DoH` (HTTP/1.1–3), and `DoQ`. Use it on Linux, macOS, FreeBSD, or Windows for local or LAN forwarding, rule-based routing, ad-blocking, custom answers, multi-strategy upstreams, and unified DNS caching.
 
-- **Inbound and outbound protocols**: UDP, TCP, DoT, DoH, DoH3 and DoQ.
-- **Rules and resources**: Request/response matching, local or remote resources, domain and address lists.
-- **Upstreams and caching**: Failover, racing, load distribution, and DNS caches before rules or after routing.
-- **Observability**: Query logs, Prometheus metrics, health and status endpoints.
+## First Run
 
-## Choose a guide
+Start with [Quick Start](/en/quick-start.md) to run a minimal localhost UDP `5353` proxy and query `example.com` without changing system DNS. Once that works, jump to what you need:
 
-| Your task | Start here |
+| I want to… | Start here |
 | --- | --- |
-| Start a local proxy and verify a DNS query | [Quick Start](/en/quick-start.md) |
-| Download a platform archive or deploy Docker | [Installation](/en/install.md) |
-| Understand architecture, build, or run tests | [Architecture & Guidelines](/en/development/architecture.md) / [Build & Packaging](/en/development/build.md) / [Testing](/en/development/testing.md) / [Benchmarks & Memory Tools](/en/development/benchmark.md) |
-| Add encrypted listeners, upstreams, routing or blocking rules | [Configuration reference](/en/configuration/overview.md) |
-| Copy a common configuration template | [Examples](/en/examples.md) |
+| Share DNS with LAN devices | [Installation](/en/install.md) — LAN listeners, Docker, systemd, and port permissions |
+| Encrypt client-to-WizDNS traffic | [Listeners](/en/configuration/listeners.md) — TLS certificates for DoT, DoH (H1/H2/H3), and DoQ |
+| Encrypt upstreams, use a proxy, or add failover | [Upstreams](/en/configuration/upstreams.md) — Protocols, SOCKS5 proxy, and 7 group strategies |
+| Route by domain, block ads, or override local names | [Examples](/en/examples.md) — Complete templates, plus [Rules Overview](/en/configuration/rules/overview.md) and [Resources](/en/configuration/resources.md) |
+| Cut latency and monitor cache/upstream health | [Caching](/en/configuration/cache.md) and [Metrics](/en/configuration/metrics.md) (`/metrics`, `/stats`, `/health`) |
+| Debug timeouts or unexpected routing | [Logging](/en/configuration/log.md) and [Rule Examples & Common Errors](/en/configuration/rules/examples.md) |
 
-Configuration uses JSON, with `config.json` as the default filename. Select another file with `wizdns -c <path>`. Restart WizDNS to apply configuration changes.
+## How a Query Flows Through WizDNS
 
-- **Editor autocompletion & validation**: The repository root provides a bilingual [config.schema.json](https://github.com/opswill/wizdns/blob/main/config.schema.json). Add `"$schema"` at the top of your config file for autocompletion and validation in editors such as VS Code.
-- **Online docs**: This documentation is published on GitHub Pages at [https://opswill.github.io/wizdns/](https://opswill.github.io/wizdns/) in both Chinese and English.
+Request rules run on every query. Cache lookup happens after routing selects an upstream; a hit returns the final post-processed answer immediately.
+
+```mermaid
+flowchart TD
+  C["Client Query"] --> L["Listener"]
+  L --> REQ["Request Rules & Routing"]
+  REQ -- "reply / reject(rcode)" --> RET["Return to Client"]
+  REQ -- "reject(drop)" --> DROP["Drop Silently"]
+  REQ -- "forward / default" --> CACHE{"Cache Hit?"}
+  CACHE -- "Hit" --> RET
+  CACHE -- "Miss or Bypass" --> UP["Query Upstream"]
+  UP --> RESP["Response Rules"]
+  RESP -- "continue" --> REQ
+  RESP -- "Done" --> STORE["Store in Cache"] --> RET
+```
+
+## Configuration & Operations
+
+- **Config file**: Reads `config.json` in the working directory by default; use `wizdns -c <path>` for another file. Only `listeners` and `upstreams` are required—see [Configuration Overview](/en/configuration/overview.md).
+- **Editor validation**: Add `"$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json"` at the root of `config.json` for bilingual autocompletion and schema checks in editors like VS Code.
+- **Applying changes**: Restart WizDNS after editing the main config. `local` resources support `auto_reload` and `remote` resources support scheduled `update_interval` refreshes.
+
+## Contribute
+
+[Architecture & Guidelines](/en/development/architecture.md) · [Build & Packaging](/en/development/build.md) · [Testing](/en/development/testing.md) · [Benchmarks & Memory Tools](/en/development/benchmark.md)

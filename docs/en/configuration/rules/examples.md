@@ -1,617 +1,612 @@
-#### Rule examples and common errors
+# Rule examples and common errors
 
-This page provides complete rule configurations and common errors.
-For rule structure and processing flow, see [Rules](/en/configuration/rules/overview.md).
+This page provides **complete, directly runnable configurations** (all bound to `127.0.0.1:5353` so you can test without root privileges), followed by **invalid anti-patterns** and a **validation troubleshooting table**. For rule structure and flow, see [Rules](/en/configuration/rules/overview.md).
 
 ---
 
-#### 1. Complete examples
+## Scenario index
+
+| Scenario | Key features | Behavior |
+|---|---|---|
+| Split routing and combined logic | `qname`, `qtype`, `source_addr`, `and`/`or`/`not`, `forward` | Route queries to different upstreams by domain, record type, and client subnet |
+| Ad-blocking and local answers | `reject`, `reply` (extensible with `resource`) | Block ad domains with `NXDOMAIN` and answer internal hosts directly |
+| Response-phase fallback | `response`, `rcode`, `continue` + `mark`, `accept` | Automatically fall back to a backup upstream when the primary returns `SERVFAIL` |
+| Add ECS and rewrite response TTL | `modify` (request ECS / response RDATA TTL), `forward`, `accept` | Attach ECS for specific domains and normalize response TTL to 60 seconds |
+| Time-based routing | `time_range`, `forward` | Route to a specific upstream during business hours and default upstream otherwise |
+
+> To inspect which rule branch matched, enable `debug` logging in [Logging](/en/configuration/log.md).
+
+---
+
+## Complete runnable examples
 
 <!-- tabs:start -->
 
-#### **Basic rule (qname + forward)**
+#### **Split routing and combined logic**
 
-Route queries by domain name:
+Forwards `.cn` domains to `ali-udp`, forwards `example.com` or `AAAA` queries from clients outside `192.168.1.0/24` to `cf-doh`, and falls back to the first upstream (`cf-doh`) for everything else.
 
 ```json
 {
-    "$schema": "./config.schema.json",
-    "listeners": [
-        {
-            "name": "udp-main",
-            "protocol": "udp",
-            "address": "0.0.0.0",
-            "port": 53
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "cf-doh",
+        "protocol": "doh",
+        "address": "1.1.1.1",
+        "port": 443,
+        "tls": {
+          "server_name": "cloudflare-dns.com",
+          "alpn_protocols": ["h2"]
         }
-    ],
-    "upstreams": [
+      }
+    },
+    {
+      "server": {
+        "name": "ali-udp",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
+      }
+    }
+  ],
+  "rules": [
+    {
+      "name": "cn-domains",
+      "request": [
         {
-            "server": {
-                "name": "ali-udp",
-                "protocol": "udp",
-                "address": "223.5.5.5",
-                "port": 53
+          "match": {
+            "qname": {
+              "suffix": [".cn", ".com.cn"]
             }
-        },
-        {
-            "server": {
-                "name": "cf-doh",
-                "protocol": "doh",
-                "address": "1.1.1.1",
-                "port": 443,
-                "tls": {
-                    "server_name": "cloudflare-dns.com",
-                    "alpn_protocols": ["h2"]
-                }
+          },
+          "actions": [
+            {
+              "forward": {
+                "upstream": "ali-udp"
+              }
             }
+          ]
         }
-    ],
-    "rules": [
+      ]
+    },
+    {
+      "name": "special-route",
+      "request": [
         {
-            "name": "china-domains",
-            "request": [
-                {
-                    "match": {
-                        "qname": {
-                            "suffix": [".cn", ".com.cn"]
-                        }
-                    },
-                    "actions": [
-                        {
-                            "forward": {
-                                "upstream": "ali-udp"
-                            }
-                        }
-                    ]
+          "match": {
+            "and": [
+              {
+                "listener": ["udp-local"]
+              },
+              {
+                "or": [
+                  {
+                    "qname": {
+                      "suffix": ["example.com"]
+                    }
+                  },
+                  {
+                    "qtype": ["AAAA"]
+                  }
+                ]
+              },
+              {
+                "not": {
+                  "source_addr": ["192.168.1.0/24"]
                 }
+              }
             ]
-        },
-        {
-            "name": "default-to-cf",
-            "request": [
-                {
-                    "match": {
-                        "qname": {
-                            "regex": [".*"]
-                        }
-                    },
-                    "actions": [
-                        {
-                            "forward": {
-                                "upstream": "cf-doh"
-                            }
-                        }
-                    ]
-                }
-            ]
+          },
+          "actions": [
+            {
+              "forward": {
+                "upstream": "cf-doh"
+              }
+            }
+          ]
         }
-    ]
+      ]
+    }
+  ]
 }
 ```
 
-#### **Combined conditions (and/or/not)**
+Verification commands:
 
-Combine logical conditions: forward to Cloudflare when the request comes through `udp-main`, queries `.example.com` or type AAAA, and does not originate from `192.168.1.0/24`:
+```bash
+# Matches cn-domains → ali-udp
+dig @127.0.0.1 -p 5353 www.baidu.cn A
 
-```json
-{
-    "$schema": "./config.schema.json",
-    "listeners": [
-        {
-            "name": "udp-main",
-            "protocol": "udp",
-            "address": "0.0.0.0",
-            "port": 53
-        }
-    ],
-    "upstreams": [
-        {
-            "server": {
-                "name": "ali-udp",
-                "protocol": "udp",
-                "address": "223.5.5.5",
-                "port": 53
-            }
-        },
-        {
-            "server": {
-                "name": "cf-doh",
-                "protocol": "doh",
-                "address": "1.1.1.1",
-                "port": 443,
-                "tls": {
-                    "server_name": "cloudflare-dns.com",
-                    "alpn_protocols": ["h2"]
-                }
-            }
-        }
-    ],
-    "rules": [
-        {
-            "name": "special-route",
-            "request": [
-                {
-                    "match": {
-                        "and": [
-                            {
-                                "listener": ["udp-main"]
-                            },
-                            {
-                                "or": [
-                                    {
-                                        "qname": {
-                                            "suffix": [".example.com"]
-                                        }
-                                    },
-                                    {
-                                        "qtype": ["AAAA"]
-                                    }
-                                ]
-                            },
-                            {
-                                "not": {
-                                    "source_addr": ["192.168.1.0/24"]
-                                }
-                            }
-                        ]
-                    },
-                    "actions": [
-                        {
-                            "forward": {
-                                "upstream": "cf-doh"
-                            }
-                        }
-                    ]
-                }
-            ]
-        },
-        {
-            "name": "default",
-            "request": [
-                {
-                    "match": {
-                        "qname": {
-                            "regex": [".*"]
-                        }
-                    },
-                    "actions": [
-                        {
-                            "forward": {
-                                "upstream": "ali-udp"
-                            }
-                        }
-                    ]
-                }
-            ]
-        }
-    ]
-}
+# Matches special-route (127.0.0.1 is outside 192.168.1.0/24) → cf-doh
+dig @127.0.0.1 -p 5353 www.example.com A
+dig @127.0.0.1 -p 5353 cloudflare.com AAAA
 ```
 
-#### **modify + forward (add ECS)**
+#### **Ad-blocking and local answers**
 
-Attach EDNS Client Subnet to CDN domain queries before forwarding to improve CDN resolution:
-
-```json
-{
-    "$schema": "./config.schema.json",
-    "listeners": [
-        {
-            "name": "udp-main",
-            "protocol": "udp",
-            "address": "0.0.0.0",
-            "port": 53
-        }
-    ],
-    "upstreams": [
-        {
-            "server": {
-                "name": "ali-udp",
-                "protocol": "udp",
-                "address": "223.5.5.5",
-                "port": 53
-            }
-        },
-        {
-            "server": {
-                "name": "cf-doh",
-                "protocol": "doh",
-                "address": "1.1.1.1",
-                "port": 443,
-                "tls": {
-                    "server_name": "cloudflare-dns.com",
-                    "alpn_protocols": ["h2"]
-                }
-            }
-        }
-    ],
-    "rules": [
-        {
-            "name": "add-ecs-for-cdn",
-            "request": [
-                {
-                    "match": {
-                        "qname": {
-                            "suffix": [".cdn.example.com"]
-                        }
-                    },
-                    "actions": [
-                        {
-                            "modify": {
-                                "set": {
-                                    "edns": {
-                                        "ecs": "1.2.3.0/24"
-                                    }
-                                }
-                            }
-                        },
-                        {
-                            "forward": {
-                                "upstream": "cf-doh"
-                            }
-                        }
-                    ]
-                }
-            ]
-        },
-        {
-            "name": "default",
-            "request": [
-                {
-                    "match": {
-                        "qname": {
-                            "regex": [".*"]
-                        }
-                    },
-                    "actions": [
-                        {
-                            "forward": {
-                                "upstream": "ali-udp"
-                            }
-                        }
-                    ]
-                }
-            ]
-        }
-    ]
-}
-```
-
-#### **continue + mark (response fallback)**
-
-Query the primary upstream first. If it returns SERVFAIL, use `continue` with a mark to reenter the rule engine; the next rule forwards to the backup upstream:
+Blocks `ads.example.com` and its subdomains with `NXDOMAIN`, answers `internal.example.com` directly with `10.0.0.1` (`aa: true`, `ttl: 60`), and forwards everything else to `ali-udp`.
 
 ```json
 {
-    "$schema": "./config.schema.json",
-    "listeners": [
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "ali-udp",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
+      }
+    }
+  ],
+  "rules": [
+    {
+      "name": "block-ads",
+      "request": [
         {
-            "name": "udp-main",
-            "protocol": "udp",
-            "address": "0.0.0.0",
-            "port": 53
-        }
-    ],
-    "upstreams": [
-        {
-            "server": {
-                "name": "primary",
-                "protocol": "udp",
-                "address": "223.5.5.5",
-                "port": 53
+          "match": {
+            "qname": {
+              "suffix": ["ads.example.com"]
             }
-        },
-        {
-            "server": {
-                "name": "secondary",
-                "protocol": "doh",
-                "address": "1.1.1.1",
-                "port": 443,
-                "tls": {
-                    "server_name": "cloudflare-dns.com",
-                    "alpn_protocols": ["h2"]
-                }
+          },
+          "actions": [
+            {
+              "reject": {
+                "rcode": "NXDOMAIN"
+              }
             }
+          ]
         }
-    ],
-    "rules": [
+      ]
+    },
+    {
+      "name": "local-hosts-reply",
+      "request": [
         {
-            "name": "primary-first",
-            "request": [
-                {
-                    "match": {
-                        "and": [
-                            {
-                                "qname": {
-                                    "suffix": [".example.com"]
-                                }
-                            },
-                            {
-                                "not": {
-                                    "mark": "primary_servfail"
-                                }
-                            }
-                        ]
-                    },
-                    "actions": [
-                        {
-                            "forward": {
-                                "upstream": "primary"
-                            }
-                        }
-                    ]
-                }
-            ],
-            "response": [
-                {
-                    "match": {
-                        "rcode": ["SERVFAIL"]
-                    },
-                    "actions": [
-                        {
-                            "continue": {
-                                "mark": "primary_servfail"
-                            }
-                        }
-                    ]
+          "match": {
+            "qname": {
+              "full": ["internal.example.com"]
+            }
+          },
+          "actions": [
+            {
+              "reply": {
+                "rcode": "NOERROR",
+                "ttl": 60,
+                "flags": {
+                  "aa": true
                 },
-                {
-                    "match": {
-                        "answer": {
-                            "type": ["A", "AAAA"]
-                        }
-                    },
-                    "actions": [
-                        {
-                            "accept": {}
-                        }
-                    ]
-                }
-            ]
-        },
-        {
-            "name": "fallback-to-secondary",
-            "request": [
-                {
-                    "match": {
-                        "and": [
-                            {
-                                "mark": "primary_servfail"
-                            },
-                            {
-                                "qname": {
-                                    "suffix": [".example.com"]
-                                }
-                            }
-                        ]
-                    },
-                    "actions": [
-                        {
-                            "forward": {
-                                "upstream": "secondary"
-                            }
-                        }
-                    ]
-                }
-            ]
+                "answer": [
+                  {
+                    "name": "internal.example.com",
+                    "type": "A",
+                    "data": "10.0.0.1"
+                  }
+                ]
+              }
+            }
+          ]
         }
-    ]
+      ]
+    }
+  ]
 }
 ```
 
-#### **reply / reject (direct answers and blocking)**
+Verification commands:
 
-Block ads using a remote domain list (returning NXDOMAIN), and directly answer internal names with a specified IP:
+```bash
+# Matches block-ads → status: NXDOMAIN
+dig @127.0.0.1 -p 5353 pixel.ads.example.com A
+
+# Matches local-hosts-reply → 10.0.0.1, TTL 60, with aa flag
+dig @127.0.0.1 -p 5353 internal.example.com A
+
+# Name exists without AAAA record → status: NOERROR with empty Answer
+dig @127.0.0.1 -p 5353 internal.example.com AAAA
+```
+
+> For larger blocklists or host tables, define a `domain_list` (for `qname.resource`) or `hosts` / `zone_file` (for `reply.resource`) in [Resources](/en/configuration/resources.md).
+
+#### **Response-phase fallback (`continue` + `mark`)**
+
+Queries `primary` first for `example.com` and its subdomains. If `primary` responds with `SERVFAIL`, the `response` phase runs `continue` with a `mark` to re-enter the request phase, where the next rule forwards to `secondary`. (Note: upstream timeouts do not produce a matchable response; use upstream group strategies for timeout failover.)
 
 ```json
 {
-    "$schema": "./config.schema.json",
-    "listeners": [
-        {
-            "name": "udp-main",
-            "protocol": "udp",
-            "address": "0.0.0.0",
-            "port": 53
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "primary",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
+      }
+    },
+    {
+      "server": {
+        "name": "secondary",
+        "protocol": "doh",
+        "address": "1.1.1.1",
+        "port": 443,
+        "tls": {
+          "server_name": "cloudflare-dns.com",
+          "alpn_protocols": ["h2"]
         }
-    ],
-    "upstreams": [
+      }
+    }
+  ],
+  "rules": [
+    {
+      "name": "primary-first",
+      "request": [
         {
-            "server": {
-                "name": "ali-udp",
-                "protocol": "udp",
-                "address": "223.5.5.5",
-                "port": 53
-            }
-        }
-    ],
-    "resources": [
-        {
-            "name": "ad-domains",
-            "type": "remote",
-            "format": "domain_list",
-            "source": {
-                "url": "https://example.com/ad-domains.txt",
-                "update_interval": "24h"
-            }
-        }
-    ],
-    "rules": [
-        {
-            "name": "block-ads",
-            "request": [
-                {
-                    "match": {
-                        "qname": {
-                            "resource": ["ad-domains"]
-                        }
-                    },
-                    "actions": [
-                        {
-                            "reject": {
-                                "rcode": "NXDOMAIN"
-                            }
-                        }
-                    ]
+          "match": {
+            "and": [
+              {
+                "qname": {
+                  "suffix": ["example.com"]
                 }
+              },
+              {
+                "not": {
+                  "mark": "primary_servfail"
+                }
+              }
             ]
+          },
+          "actions": [
+            {
+              "forward": {
+                "upstream": "primary"
+              }
+            }
+          ]
+        }
+      ],
+      "response": [
+        {
+          "match": {
+            "rcode": ["SERVFAIL"]
+          },
+          "actions": [
+            {
+              "continue": {
+                "mark": "primary_servfail"
+              }
+            }
+          ]
         },
         {
-            "name": "local-override",
-            "request": [
-                {
-                    "match": {
-                        "qname": {
-                            "full": ["internal.example.com"]
-                        }
-                    },
-                    "actions": [
-                        {
-                            "reply": {
-                                "rcode": "NOERROR",
-                                "ttl": 60,
-                                "flags": {
-                                    "aa": true
-                                },
-                                "answer": [
-                                    {
-                                        "name": "internal.example.com",
-                                        "type": "A",
-                                        "data": "10.0.0.1"
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                }
-            ]
-        },
-        {
-            "name": "default",
-            "request": [
-                {
-                    "match": {
-                        "qname": {
-                            "regex": [".*"]
-                        }
-                    },
-                    "actions": [
-                        {
-                            "forward": {
-                                "upstream": "ali-udp"
-                            }
-                        }
-                    ]
-                }
-            ]
+          "match": {
+            "answer": {
+              "type": ["A", "AAAA"]
+            }
+          },
+          "actions": [
+            {
+              "accept": {}
+            }
+          ]
         }
-    ]
+      ]
+    },
+    {
+      "name": "fallback-to-secondary",
+      "request": [
+        {
+          "match": {
+            "and": [
+              {
+                "mark": "primary_servfail"
+              },
+              {
+                "qname": {
+                  "suffix": ["example.com"]
+                }
+              }
+            ]
+          },
+          "actions": [
+            {
+              "forward": {
+                "upstream": "secondary"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
 }
 ```
 
-#### **time_range (time-based routing)**
+Verification commands:
 
-Use internal company DNS on weekdays from 9:00 to 18:00, and public DNS at other times:
+```bash
+# Normal domain answered by primary and accepted
+dig @127.0.0.1 -p 5353 www.example.com A
+
+# To test fallback locally, point primary to a test upstream returning SERVFAIL
+# and check debug logs for primary-first → continue(primary_servfail) → fallback-to-secondary
+```
+
+#### **Add ECS and rewrite response TTL**
+
+Attaches ECS (`1.2.3.0/24`) in the request phase for `example.com` (whether the upstream honors ECS depends on upstream support), then rewrites `A` / `AAAA` record TTLs to `60` seconds in the response phase before `accept`.
 
 ```json
 {
-    "$schema": "./config.schema.json",
-    "listeners": [
-        {
-            "name": "udp-main",
-            "protocol": "udp",
-            "address": "0.0.0.0",
-            "port": 53
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "cf-doh",
+        "protocol": "doh",
+        "address": "1.1.1.1",
+        "port": 443,
+        "tls": {
+          "server_name": "cloudflare-dns.com",
+          "alpn_protocols": ["h2"]
         }
-    ],
-    "upstreams": [
+      }
+    },
+    {
+      "server": {
+        "name": "ali-udp",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
+      }
+    }
+  ],
+  "rules": [
+    {
+      "name": "ecs-and-ttl-override",
+      "request": [
         {
-            "server": {
-                "name": "office-dns",
-                "protocol": "udp",
-                "address": "10.0.0.1",
-                "port": 53
+          "match": {
+            "qname": {
+              "suffix": ["example.com"]
             }
-        },
-        {
-            "server": {
-                "name": "ali-udp",
-                "protocol": "udp",
-                "address": "223.5.5.5",
-                "port": 53
+          },
+          "actions": [
+            {
+              "modify": {
+                "set": {
+                  "edns": {
+                    "ecs": "1.2.3.0/24"
+                  }
+                }
+              }
+            },
+            {
+              "forward": {
+                "upstream": "ali-udp"
+              }
             }
+          ]
         }
-    ],
-    "rules": [
+      ],
+      "response": [
         {
-            "name": "workday-office-dns",
-            "request": [
-                {
-                    "match": {
-                        "time_range": [
-                            {
-                                "start_time": "09:00",
-                                "end_time": "18:00",
-                                "weekdays": [1, 2, 3, 4, 5],
-                                "timezone": "UTC+08:00"
-                            }
-                        ]
-                    },
-                    "actions": [
-                        {
-                            "forward": {
-                                "upstream": "office-dns"
-                            }
-                        }
-                    ]
+          "match": {
+            "answer": {
+              "type": ["A", "AAAA"]
+            }
+          },
+          "actions": [
+            {
+              "modify": {
+                "set": {
+                  "rdata": {
+                    "ttl": 60
+                  }
                 }
-            ]
-        },
-        {
-            "name": "default",
-            "request": [
-                {
-                    "match": {
-                        "qname": {
-                            "regex": [".*"]
-                        }
-                    },
-                    "actions": [
-                        {
-                            "forward": {
-                                "upstream": "ali-udp"
-                            }
-                        }
-                    ]
-                }
-            ]
+              }
+            },
+            {
+              "accept": {}
+            }
+          ]
         }
-    ]
+      ]
+    }
+  ]
 }
+```
+
+Verification commands:
+
+```bash
+# Confirm the returned A record TTL is rewritten to 60 (or decrements on subsequent cache hits)
+dig @127.0.0.1 -p 5353 example.com A
+```
+
+#### **Time-based routing (`time_range`)**
+
+Routes queries to `ali-udp` on weekdays from 09:00 to 18:00 (`UTC+08:00`), and falls back to the default upstream (`cf-doh`) at all other times.
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "cf-doh",
+        "protocol": "doh",
+        "address": "1.1.1.1",
+        "port": 443,
+        "tls": {
+          "server_name": "cloudflare-dns.com",
+          "alpn_protocols": ["h2"]
+        }
+      }
+    },
+    {
+      "server": {
+        "name": "ali-udp",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
+      }
+    }
+  ],
+  "rules": [
+    {
+      "name": "workday-route",
+      "request": [
+        {
+          "match": {
+            "time_range": [
+              {
+                "start_time": "09:00",
+                "end_time": "18:00",
+                "weekdays": [1, 2, 3, 4, 5],
+                "timezone": "UTC+08:00"
+              }
+            ]
+          },
+          "actions": [
+            {
+              "forward": {
+                "upstream": "ali-udp"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+Verification commands:
+
+```bash
+# Query and inspect debug logs to confirm workday-route vs default upstream
+dig @127.0.0.1 -p 5353 example.com A
 ```
 
 <!-- tabs:end -->
 
 ---
 
-#### 2. Common errors
+## Invalid anti-patterns (do not use)
 
-- **Duplicate rule names**: `rules[*].name` must be unique.
-- **Missing request**: Every rule requires `request`.
-- **Response only**: `response` without `request` is not allowed.
-- **Empty actions**: `request[*].actions` / `response[*].actions` must not be empty arrays.
-- **Nonterminal final action**: Each step must end with a terminal action or `continue`.
-- **Continue before the end**: `continue` must be the final action.
-- **Duplicate continue.mark**: `continue.mark` must be unique across all rules.
-- **Unknown forward target**: `forward.upstream` must name a defined server/group.
-- **Unknown reply resource**: `reply.resource` must name a defined resource.
-- **Accept in request phase**: `accept` is response-only.
-- **Forward in response phase**: `forward` is request-only.
-- **Conflicting reject fields**: Specify exactly one of `rcode` and `drop`.
+> Every fragment below fails configuration loading or validation and is shown only for troubleshooting reference.
+
+**Anti-pattern 1: mixing multiple keys in one `match` object** (nest them with `and` / `or` instead)
+
+```json
+{
+  "match": {
+    "qname": { "suffix": ["example.com"] },
+    "qtype": ["A"]
+  }
+}
+```
+
+**Anti-pattern 2: rule with `response` only and no `request`** (`response` must be paired with `request` in the same rule)
+
+```json
+{
+  "name": "invalid-response-only",
+  "response": [
+    {
+      "match": { "rcode": ["SERVFAIL"] },
+      "actions": [{ "reject": { "rcode": "REFUSED" } }]
+    }
+  ]
+}
+```
+
+**Anti-pattern 3: wrong action phase or missing terminal action** (`modify.set.rdata` and `accept` are invalid in `request`, and `modify` cannot be the last action)
+
+```json
+{
+  "actions": [
+    { "modify": { "set": { "rdata": { "addr": ["1.2.3.4"] } } } }
+  ]
+}
+```
+
+**Anti-pattern 4: conflicting `reject` fields** (`rcode` and `drop` are mutually exclusive, and `"drop": false` is invalid)
+
+```json
+{
+  "actions": [
+    { "reject": { "rcode": "REFUSED", "drop": true } }
+  ]
+}
+```
 
 ---
 
-#### 3. Related documentation
+## Validation troubleshooting
+
+| Error | Cause | Fix |
+|---|---|---|
+| Empty or duplicate rule name | `rules[*].name` is empty or duplicated | Assign a non-empty, globally unique `name` to each rule |
+| Missing `request` or response-only rule | `request` is required (at least 1 step); `response` cannot stand alone | Add `request` steps or move `response` into the matching forwarding rule |
+| Multiple keys in `match` or nesting too deep | More than 1 key in one `match` object, or `and`/`or`/`not` depth exceeds 32 | Nest with `and`/`or`/`not` and keep depth at or below 32 |
+| `NODATA` in request `rcode` | `NODATA` applies only to response matching | Use `NODATA` only in `response[*].match.rcode` |
+| Empty `actions` or ending with `modify` | Missing actions, or last action is not terminal or `continue` | Ensure `actions` is non-empty and ends with a terminal action or `continue` |
+| Terminal action or `continue` not last | Additional actions follow a terminal action or `continue` | Move the terminal action or `continue` to the end of `actions` |
+| Invalid action for phase | `accept` or `modify.set.rdata` in `request`, or `forward` in `response` | Check the [Action comparison table](/en/configuration/rules/actions.md#action-comparison-table) |
+| Empty or duplicate `continue.mark` | `continue.mark` must be non-empty and globally unique | Give each `continue.mark` a unique non-empty value |
+| Conflicting `reject` fields | Both `rcode` and `drop` set, both omitted, or `"drop": false` | Set either `rcode` or `"drop": true`, never both |
+| Conflicting or empty `modify` | Both `set.edns.ecs` and `remove: ["edns.ecs"]`, or neither `set` nor `remove` | Keep only one ECS operation and include at least one valid edit |
+| Unknown reference or incompatible resource format | Undefined upstream/listener/resource, or mismatched resource format | Verify names; domain matchers forbid `addr_list`, address matchers require `addr_list`/`sing_box`, and `reply.resource` requires `hosts`/`zone_file` |
+
+---
+
+## Related documentation
 
 - [Upstreams](/en/configuration/upstreams.md)
 - [Resources](/en/configuration/resources.md)
 - [Listeners](/en/configuration/listeners.md)
+- [Logging](/en/configuration/log.md)

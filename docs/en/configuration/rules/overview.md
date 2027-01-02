@@ -1,294 +1,208 @@
-#### Rules (rules)
+# Rules (rules)
 
-`rules` defines the WizDNS rule engine. Rules are evaluated in array order, with **request** and **response** processing phases.
+`rules` defines the WizDNS rule engine. Rules are evaluated top-to-bottom in array order across two phases: **request** (`request`) and **response** (`response`).
 
-Capabilities:
-
-- Route requests by listener / qname / qtype / source_addr / edns / time_range and other conditions.
-- Process responses using rcode / flags and RR contents in answer / authority / additional.
-- Chain `actions` and use `continue` + `mark` to resume matching across rules.
+- **Request phase**: Route queries to different upstreams by domain (`qname`), record type (`qtype`), client IP (`source_addr`), or listener (`listener`), or finish locally with `reply` / `reject`.
+- **Response phase**: Inspect upstream answers by `rcode`, `flags`, or `answer` / `authority` / `additional` records to rewrite answers or trigger fallback with `continue` + `mark`.
 
 ---
 
-#### 1. Processing flow
+## Quick-start example
 
-The rule engine processes queries as follows:
-
-1. **Request phase**: Evaluate `rules[*].request` in array order and execute the `actions` of the first matching step.
-2. **Forward upstream**: If the terminal request action is `forward`, send the DNS query to the specified upstream.
-3. **Response phase**: After receiving the upstream response, evaluate **only** the `response` section of the rule matched in the request phase.
-4. **Continue transitions**:
-- Request-phase `continue`: Discard the results of all nonterminal actions already executed in this rule (such as `modify`) and resume request matching at the next rule.
-- Response-phase `continue`: Discard the current response and all modifications in this rule, then resume matching at the next rule with the original request and accumulated marks.
-5. **Default**: If no rule matches, use `default_upstream`. See [Upstreams](/en/configuration/upstreams.md) for omission behavior.
-
-> Each client query can return from the response phase to the request phase up to 128 times. The 129th attempt stops processing. A request-phase `continue` only advances to the next rule and does not count toward this limit.
-
-##### Overall flow
-
-```mermaid
-flowchart TD
-  A[Client DNS request] --> B[Evaluate rules in array order]
-  B --> C{"Matching request<br>step in rules?"}
-  C -- No --> D["Forward using default upstream"]
-  C -- Yes --> E["Execute matching step actions"]
-
-  E --> F{"Terminal action type"}
-  F -- forward --> G["Forward to specified upstream"]
-  F -- reply --> H["Build response directly<br>Return to client"]
-  F -- reject --> I{"drop?"}
-  I -- rcode --> I1["Return specified RCODE"]
-  I -- drop --> I2["Drop silently"]
-  F -- continue --> J["Accumulate mark in marks set<br>Discard this rule's modify results"]
-  J --> B2["Resume request matching<br>at next rule"]
-  B2 --> C
-
-  G --> M["Receive upstream response"]
-  D --> M
-
-  M --> N{"Matched rule has<br>response section?"}
-  N -- No --> O["Return response to client"]
-  N -- Yes --> P["Evaluate response steps"]
-
-  P --> Q{"Response action type"}
-  Q -- accept --> O
-  Q -- reply --> H
-  Q -- reject --> I
-  Q -- modify --> R["Modify response<br>Continue actions"]
-  R --> Q
-  Q -- continue --> S["Discard response<br>Accumulate mark"]
-  S --> K{"Already resumed the request phase 128 times?"}
-  K -- No --> B2
-  K -- Yes --> L2["Stop processing"]
-```
-
-##### continue + mark transitions
-
-```mermaid
-flowchart TD
-  subgraph sg1 ["Rule 1 — request phase"]
-    R1["request match ✓"]
-    R1 --> A1["continue, mark: tag-a"]
-  end
-
-  A1 -.->|"Carry marks: tag-a"| sg2
-
-  subgraph sg2 ["Rule 2 — request and response phases"]
-    R2["request match ✓ — condition: mark = tag-a"]
-    R2 --> A2["forward → primary upstream"]
-    A2 --> RESP2["Response: SERVFAIL"]
-    RESP2 --> AC2["continue, mark: tag-b"]
-  end
-
-  AC2 -.->|"Carry marks: tag-a, tag-b"| sg3
-
-  subgraph sg3 ["Rule 3 — request and response phases"]
-    R3["request match ✓ — condition: mark = tag-b"]
-    R3 --> A3["forward → backup upstream"]
-    A3 --> RESP3["Response: successful"]
-    RESP3 --> OK["accept → return to client"]
-  end
-```
-
-> Marks form a deduplicated set that persists throughout the request lifecycle. Each continue with a mark adds it to the set; subsequent `match.mark` checks set membership.
-
----
-
-#### 2. References
-
-- `forward.upstream` must reference an existing upstream server or group name.
-- Every `*.resource` reference must name an existing resource.
-- `continue.mark` must be unique across all rules.
-
-**Response phase binding**:
-
-- The response phase evaluates only the `response` section of the rule matched during the request phase, never other rules' response sections.
-- A response-phase `continue` discards the current response and resumes request matching at the next rule. Later rules can reply, reject, or forward. Another upstream query is needed only when forwarding without a cache hit.
-
----
-
-#### 3. Structure example
+The following is a **complete, runnable configuration** listening on `127.0.0.1:5353`. It blocks `ads.example.com` (`NXDOMAIN`), routes `.cn` domains to AliDNS, and sends all other queries to Cloudflare DoH by default:
 
 ```json
 {
-    "$schema": "./config.schema.json",
-    "listeners": [
-        {
-            "name": "udp-main",
-            "protocol": "udp",
-            "address": "0.0.0.0",
-            "port": 53
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
+    {
+      "name": "udp-local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "cf-doh",
+        "protocol": "doh",
+        "address": "1.1.1.1",
+        "port": 443,
+        "tls": {
+          "server_name": "cloudflare-dns.com",
+          "alpn_protocols": ["h2"]
         }
-    ],
-    "upstreams": [
+      }
+    },
+    {
+      "server": {
+        "name": "ali-udp",
+        "protocol": "udp",
+        "address": "223.5.5.5",
+        "port": 53
+      }
+    }
+  ],
+  "rules": [
+    {
+      "name": "block-ads",
+      "request": [
         {
-            "server": {
-                "name": "ali-udp",
-                "protocol": "udp",
-                "address": "223.5.5.5",
-                "port": 53
+          "match": {
+            "qname": {
+              "suffix": ["ads.example.com"]
             }
-        },
-        {
-            "server": {
-                "name": "cf-doh",
-                "protocol": "doh",
-                "address": "1.1.1.1",
-                "port": 443,
-                "tls": {
-                    "server_name": "cloudflare-dns.com",
-                    "alpn_protocols": ["h2"]
-                }
+          },
+          "actions": [
+            {
+              "reject": {
+                "rcode": "NXDOMAIN"
+              }
             }
+          ]
         }
-    ],
-    "rules": [
+      ]
+    },
+    {
+      "name": "cn-direct",
+      "request": [
         {
-            "name": "cdn-traffic",
-            "request": [
-                {
-                    "match": {
-                        "qname": {
-                            "suffix": ["cdn.example.com"]
-                        }
-                    },
-                    "actions": [
-                        {
-                            "forward": {
-                                "upstream": "cf-doh"
-                            }
-                        }
-                    ]
-                }
-            ],
-            "response": [
-                {
-                    "match": {
-                        "answer": {
-                            "type": ["A", "AAAA"]
-                        }
-                    },
-                    "actions": [
-                        {
-                            "accept": {}
-                        }
-                    ]
-                }
-            ]
+          "match": {
+            "qname": {
+              "suffix": [".cn"]
+            }
+          },
+          "actions": [
+            {
+              "forward": {
+                "upstream": "ali-udp"
+              }
+            }
+          ]
         }
-    ]
+      ]
+    }
+  ]
 }
 ```
 
+Start WizDNS and verify each branch with `dig`:
+
+```bash
+# 1. Matches block-ads, returns NXDOMAIN locally
+dig @127.0.0.1 -p 5353 tracker.ads.example.com A
+
+# 2. Matches cn-direct, forwards to ali-udp
+dig @127.0.0.1 -p 5353 www.baidu.cn A
+
+# 3. Matches no rule, falls back to the first upstream (cf-doh)
+dig @127.0.0.1 -p 5353 example.com A
+```
+
 ---
 
-#### 4. `rules[*]` fields
+## Processing flow
+
+Each DNS query flows through the rule engine in four stages:
+
+1. **Request phase**: Evaluate `rules[*].request` in array order; the first matching step executes its `actions`. If no rule takes over, WizDNS falls back to the [default upstream](/en/configuration/upstreams.md).
+2. **Local finish or cache lookup**: Request-phase `reply` and `reject` return immediately without querying upstream or writing to cache. When `forward` selects an upstream (and `cache` is not `false`), WizDNS checks the global DNS cache first and returns immediately on a hit.
+3. **Upstream query and response phase**: On a cache miss or bypass, WizDNS queries the upstream. Once an answer arrives, it evaluates **only** the `response` section of the rule that selected that upstream. Reusable final forwarded answers are stored in the cache.
+4. **Cross-rule continuation (`continue`)**: Preserves accumulated marks, discards `modify` edits from the current rule, and resumes matching the original request at the **next rule**. In the response phase it also discards the current upstream answer; a subsequent `forward` checks the cache again under the new route.
+
+```mermaid
+flowchart TD
+  A["Client DNS request"] --> B["Evaluate rules[*].request in order"]
+  B --> C{"Request step matches?"}
+  C -- "No" --> D["Select default upstream"]
+  C -- "Yes" --> E["Run actions (including leading modify)"]
+
+  E --> F{"Final action"}
+  F -- "reply / reject" --> H["Local reply or silent drop (not cached)"]
+  F -- "continue" --> J["Add mark, discard rule modify, advance to next rule"]
+  J --> B
+  F -- "forward" --> G["Select target upstream"]
+
+  G --> CACHE{"Cache enabled and hit?"}
+  D --> CACHE
+  CACHE -- "Yes" --> OUT["Return final response"]
+  CACHE -- "No" --> UP["Query upstream and receive answer"]
+
+  UP --> HASRESP{"Matched rule has response?"}
+  HASRESP -- "No" --> SAVE["Store reusable answer in cache"] --> OUT
+  HASRESP -- "Yes" --> RESP["Evaluate that rule's response steps"]
+
+  RESP --> RACT{"Final action (default accept if none match)"}
+  RACT -- "accept" --> SAVE
+  RACT -- "reply / reject" --> H
+  RACT -- "continue" --> J
+```
+
+---
+
+## Rule structure
+
+### `rules[*]` fields
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `name` | `string` | Yes | Globally unique rule name |
-| `request` | `array` | Yes | Request-phase steps (at least 1) |
-| `response` | `array \| null` | No | Response-phase steps (at least 1 if provided) |
+| `name` | `string` | Yes | Non-empty, globally unique rule name |
+| `request` | `array` | Yes | Request-phase steps (at least 1 item) |
+| `response` | `array \| null` | No | Response-phase steps (at least 1 item if present); cannot exist without `request` |
 
-> `request` is required; `response` is optional.
->
-> - With both present, response processing is bound to the request rule: its `response` runs only when that rule matched the request.
-> - With only `request`, the rule handles the request phase without response processing.
-
-##### Response phase binding
-
-The response phase is bound to the one matched request rule, rather than independently evaluating all rules:
-
-```mermaid
-flowchart TD
-  A["Client queries example.com"] --> B["Request phase: evaluate rules in order"]
-  B --> C{"rule-1<br>request match?"}
-  C -- No --> D{"rule-2<br>request match?"}
-  C -- Yes --> E["Execute rule-1 actions<br>e.g. forward → upstream A"]
-  D -- No --> F{"rule-3<br>..."}
-  D -- Yes --> G["Execute rule-2 actions<br>e.g. forward → upstream B"]
-
-  E --> H["Receive upstream A response"]
-  G --> I["Receive upstream B response"]
-
-  H --> J{"rule-1 has<br>response section?"}
-  J -- Yes --> K["Evaluate only rule-1.response<br>Skip rule-2/3 responses"]
-  J -- No --> L["Return to client"]
-
-  I --> M{"rule-2 has<br>response section?"}
-  M -- Yes --> N["Evaluate only rule-2.response<br>Skip rule-1/3 responses"]
-  M -- No --> O["Return to client"]
-```
-
-> This binding makes response behavior predictable: other rules' `response` sections cannot unexpectedly affect the current request.
-
----
-
-#### 5. `request[*]` / `response[*]` structure
+### `request[*]` / `response[*]` step structure
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `match` | `object` | Yes | Conditions, supporting recursive `and/or/not` |
-| `actions` | `array` | Yes | Ordered action chain; last action must be terminal or `continue` |
+| `match` | `object` | Yes | Condition object; supports `and` / `or` / `not` logical composition |
+| `actions` | `array` | Yes | Ordered action chain (at least 1 item); may chain multiple `modify` actions before the final action |
 
-A configured `request` or `response` must contain at least one step. Multiple steps are evaluated in order; the first matching step executes its `actions`.
+Steps within a phase are evaluated in array order. The first matching step runs its `actions` and stops evaluating remaining steps in that phase. If no response step matches, the default outcome is `accept`.
 
-##### Step evaluation and action execution
+### Response binding and `continue` + `mark`
 
-```mermaid
-flowchart TD
-  S["Enter request/response phase"] --> L{"Iterate steps<br>step 0, step 1, ..."}
-  L --> M{"Current step<br>matches?"}
-  M -- No --> N["Next step"]
-  N --> L
-  M -- Yes --> A["Execute actions in order"]
-  A --> T{"Current action type"}
-  T -- modify --> U["Modify DNS message<br>Update EDNS state"]
-  U --> V["Next action"]
-  V --> T
-  T -- forward --> W["Forward upstream - terminal"]
-  T -- reply --> X["Build response - terminal"]
-  T -- reject --> Y["Reject/drop - terminal"]
-  T -- accept --> Z["Accept response - terminal<br>Response phase only"]
-  T -- continue --> C["Accumulate mark<br>Discard modify results<br>Leave current rule"]
-  L -- No step matches --> D["Request: use default upstream<br>Response: accept response"]
-```
+`response` is strictly bound to its parent rule: WizDNS evaluates a rule's `response` steps only when that rule's `request` phase forwarded the query to an upstream. Other rules' `response` sections are never evaluated for that answer.
 
-> A step may contain multiple `modify` actions followed by one terminal action, for example `modify` (add ECS) → `forward` (query upstream).
-
-##### `match` logic (and / or / not)
-
-`match` supports recursive `and`, `or` and `not` combinations, evaluated as follows:
+To fall back to another upstream on `SERVFAIL` or unwanted answers, use `continue` with a `mark` to jump to the next rule:
 
 ```mermaid
 flowchart TD
-  E["Evaluate match object"] --> F{"Match type"}
-  F -- "and" --> G["Evaluate each child in order"]
-  G --> G1{"Child matches?"}
-  G1 -- No --> G2["Short-circuit false"]
-  G1 -- Yes --> G3{"More children?"}
-  G3 -- Yes --> G
-  G3 -- No --> G4["All matched → true"]
+  subgraph sg1 ["Rule 1: primary lookup and check"]
+    R1["request matches (without mark: primary-fail)"] --> F1["forward → primary upstream"]
+    F1 --> RESP1["Receive answer: SERVFAIL"]
+    RESP1 --> C1["response runs continue (mark: primary-fail)"]
+  end
 
-  F -- "or" --> H["Evaluate each child in order"]
-  H --> H1{"Child matches?"}
-  H1 -- Yes --> H2["Short-circuit true"]
-  H1 -- No --> H3{"More children?"}
-  H3 -- Yes --> H
-  H3 -- No --> H4["None matched → false"]
+  C1 -.->|"Discard answer and edits, carry mark: primary-fail"| sg2
 
-  F -- "not" --> I["Evaluate inner condition"]
-  I --> I1["Return negated result"]
-
-  F -- "Leaf condition" --> J["Test and return directly<br>qname / qtype / listener ..."]
+  subgraph sg2 ["Rule 2: backup upstream"]
+    R2["request matches (with mark: primary-fail)"] --> F2["forward → backup upstream"]
+    F2 --> OK["Valid answer → cache and return to client"]
+  end
 ```
 
-> Each `match` object must contain **one** matching field, including `and/or/not` and leaf conditions. Do not mix fields at one level; nest `and/or/not` for complex logic.
+> `marks` accumulates as a deduplicated set over the query lifecycle. Each `continue` with a `mark` adds to the set, and later `request.match.mark` checks membership.
 
 ---
 
-#### Further reading
+## Constraints and limits
 
-- [Match reference](/en/configuration/rules/match.md) — all request/response matching fields
-- [Action reference](/en/configuration/rules/actions.md) — forward/reply/reject/modify/continue/accept
-- [Rule examples and common errors](/en/configuration/rules/examples.md) — complete configurations and troubleshooting
+Keep these validation and runtime rules in mind when authoring complex policies:
+
+- **Single-key objects**: Each `match` object must contain **exactly one** condition key (nest multiple conditions with `and` / `or`), and each element in `actions` must contain **exactly one** action key.
+- **Nesting depth**: Recursive `and` / `or` / `not` nesting in `match` is capped at **32** levels.
+- **Action ordering**: Terminal actions (`forward` / `reply` / `reject` / `accept`) and `continue` must appear only as the **last** element of `actions`.
+- **Re-entry limit**: A single client query may re-enter the request phase from the response phase via `continue` at most **128 times**; the 129th attempt stops processing. Request-phase `continue` only advances forward and does not count toward this cap.
+- **References and uniqueness**:
+  - `forward.upstream` must reference an existing `server` or `group`; `request.match.listener` must reference an existing `listener`.
+  - `continue.mark` must be non-empty and globally unique across all rules.
+  - Every `*.resource` and `reply.resource` must reference an existing resource with a compatible format (domain matchers reject `addr_list`; address matchers accept only `addr_list` / `sing_box`; `reply.resource` accepts only `hosts` / `zone_file`).
+
+---
+
+## Further reading
+
+- [Match reference](/en/configuration/rules/match.md) — quick reference and details for all request and response matchers
+- [Action reference](/en/configuration/rules/actions.md) — `forward` / `reply` / `reject` / `modify` / `continue` / `accept`
+- [Rule examples and common errors](/en/configuration/rules/examples.md) — runnable scenarios, invalid anti-patterns, and troubleshooting

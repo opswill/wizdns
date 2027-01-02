@@ -1,101 +1,99 @@
-## Configuration
+# Configuration Overview
 
-WizDNS uses a JSON configuration file. The default path is `config.json`.
+WizDNS uses a single JSON configuration file (default: `config.json`). Queries enter through `listeners`, pass through `rules` and `global` settings (logging, caching, monitoring), and forward to `upstreams`.
 
-> For editor completion and validation, declare `"$schema"` at the top of your config file (titles and descriptions include both Chinese and English). Use `"./config.schema.json"` when editing inside a cloned repository, or point directly to the raw URL if you downloaded a release archive:
->
-> ```json
-> {
->   "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json"
-> }
-> ```
+## Minimal runnable configuration
 
----
-
-## Query processing flow
-
-Request rules run on every query. After routing, eligible requests can reuse the final answer.
-
-```mermaid
-flowchart TD
-  C[Client request] --> L[Listener]
-  L --> R[Request rules and routing]
-  R -- reply or reject --> RET[Return to client]
-  R -- forward or default upstream --> S{Cache hit?}
-  S -- Yes --> RET
-  S -- Miss or bypass --> U[Query upstream]
-  U --> A[Matched rule response processing]
-  A -- Done --> W[Cache reusable responses as configured]
-  W --> RET
-  A -- continue --> R
-```
-
-A request-phase `continue` also resumes matching at the next rule. The `drop` mode of `reject` sends no response to the client. See [Rules](/en/configuration/rules/overview.md) for action details.
-
-> **resources** supply data for rule matching, including domain lists, IP lists, hosts and zone_file data. Rules reference them when matching.
-
-> **global** controls logging, caching and monitoring throughout the request lifecycle.
-
----
-
-## Configuration structure
-
-This illustrates the structure only; `listeners` and `upstreams` must not be empty when starting WizDNS.
+Below is a **complete, runnable configuration** listening on `127.0.0.1:5353` and forwarding to `1.1.1.1:53` (replace the upstream with any DNS server reachable from your network):
 
 ```json
 {
-    "$schema": "./config.schema.json",
-    "global": {},
-    "listeners": [],
-    "upstreams": [],
-    "rules": [],
-    "resources": []
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "listeners": [
+    {
+      "name": "local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
 }
+```
+
+Save this as `config.json` and start WizDNS:
+
+```sh
+./wizdns -c config.json
+```
+
+Verify in another terminal:
+
+```sh
+dig @127.0.0.1 -p 5353 example.com A
 ```
 
 ## Top-level fields
 
-| Field | Required | Description |
-|---|---|---|
-| `global` | No | Global settings: [logging](/en/configuration/log.md), [caching](/en/configuration/cache.md), [monitoring](/en/configuration/metrics.md) |
-| `listeners` | Yes | Listeners receiving DNS requests (UDP/TCP/DoT/DoH/DoH3/DoQ) |
-| `upstreams` | Yes | DNS forwarding targets: servers or groups |
-| `default_upstream` | No | Default forwarding target, referencing a server or group; uses the bootstrap upstream if omitted |
-| `bootstrap_upstream` | No | Upstream for resolving proxy hostnames; must be a server without a proxy; defaults to the first direct server |
-| `rules` | No | Rules matched and executed in order |
-| `resources` | No | External resources such as domain/IP lists, referenced by rules |
+| Field | Type | Required | Default / when omitted | Description |
+|---|---|---|---|---|
+| `$schema` | `string` | No | Ignored | Schema URI for editor validation; ignored at runtime |
+| `global` | `object` | No | All disabled | Global runtime settings: [logging](/en/configuration/log.md), [caching](/en/configuration/cache.md), [monitoring](/en/configuration/metrics.md) |
+| `listeners` | `array` | Yes | — | Inbound listeners (at least 1): UDP / TCP / DoT / DoH / DoH3 / DoQ |
+| `upstreams` | `array` | Yes | — | Upstream targets (at least 1): `server` or `group` (nested groups are disallowed) |
+| `default_upstream` | `string` | No | Uses `bootstrap_upstream` | Default forwarding target when no rule matches or `rules` is empty; references a `server` or `group` |
+| `bootstrap_upstream` | `string` | No | First direct `server` | Resolves SOCKS5 proxy and UDP relay hostnames; must reference a `server` without `proxy`, never a `group` |
+| `rules` | `array` | No | `[]` | Query routing and rewrite rules, evaluated in order until the first terminal action |
+| `resources` | `array` | No | `[]` | External resources (domain lists, IP lists, hosts, zone_file, etc.) referenced by name in rules |
 
----
+## Query processing flow
 
-## Minimal working configuration
+Request rules run on every query. After selecting a logical upstream, cache-eligible requests can reuse the final post-response answer.
 
-```json
-{
-    "$schema": "./config.schema.json",
-    "listeners": [
-        {
-            "name": "udp-main",
-            "protocol": "udp",
-            "address": "0.0.0.0",
-            "port": 53
-        }
-    ],
-    "upstreams": [
-        {
-            "server": {
-                "name": "ali-udp-v4",
-                "protocol": "udp",
-                "address": "223.5.5.5",
-                "port": 53
-            }
-        }
-    ]
-}
+```mermaid
+flowchart TD
+  C["Client request"] --> L["Listener (listeners)"]
+  L --> R["Request rules and routing (rules)"]
+  R -->|"reply / reject (RCODE)"| RET["Return to client"]
+  R -->|"reject (drop)"| X["Silent drop"]
+  R -->|"forward / default upstream"| S{"Cache hit?"}
+  S -->|"Hit"| RET
+  S -->|"Miss / bypass"| U["Query upstream (upstreams)"]
+  U --> A["Response rule processing"]
+  A -->|"Final response"| W["Cache reusable response as configured"]
+  W --> RET
+  A -->|"reject (drop)"| X
+  A -->|"continue (next group)"| R
 ```
 
-> Without `rules`, requests use `default_upstream`. If omitted, it uses `bootstrap_upstream`; if both are omitted, it uses the first direct `server` without `proxy`.
+- A request-phase `continue` resumes matching at the next rule; a response-phase `continue` discards the intermediate answer and re-evaluates routing and cache keys from the next rule group.
+- The `drop` mode of `reject` sends no response to the client. See [Rules](/en/configuration/rules/overview.md) for action details.
 
----
+> **`resources`** supply domain lists, IP lists, hosts, and `zone_file` data referenced by name during rule matching or local replies.
+>
+> **`global`** controls logging, caching, and monitoring across the entire request lifecycle.
+
+## Incremental customization and validation
+
+Start from the [Quick Start](/en/quick-start.md) or the minimal configuration above, then customize step by step:
+
+1. Configure `listeners` with the address, port, and protocol your clients will use (at least 1).
+2. Add at least one direct `server` to `upstreams`. To use a `group`, reference its name in `default_upstream` or in a rule's `forward` action.
+3. Add `rules` for routing or local answers. Define external lists in `resources` and reference them by name in rules.
+4. Save and restart WizDNS. Editors validate field types and structure; startup also validates named references, port conflicts, and protocol combinations.
+
+> **Merging fragments**: Reference snippets containing only `global`, `rules`, or another single top-level key are **fragments to merge** into one top-level object—they cannot run standalone. Edit existing keys in place to avoid duplicates.
+>
+> **Editor Schema support**: Declaring `"$schema"` at the top level enables bilingual (Chinese and English) completion and validation (the loader ignores this field). Use `"./config.schema.json"` inside a cloned repository, or point to the matching release's raw Schema URL when using a release archive.
 
 ## Related sections
 

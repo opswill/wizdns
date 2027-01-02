@@ -1,287 +1,242 @@
-#### Match reference
+# Match reference
 
-This page describes all supported rule `match` conditions.
-For rule structure, processing flow and `and/or/not` logic, see [Rules](/en/configuration/rules/overview.md).
+This page documents all supported conditions for `rules[*].request[*].match` and `rules[*].response[*].match`. Code snippets below are **rule fragments** meant to be placed inside a rule step. For overall rule structure and flow, see [Rules](/en/configuration/rules/overview.md).
 
 ---
 
-#### 1. Request matches (`request[*].match`)
+## Quick reference matrix
 
-Available request-phase fields:
+Ordered from most common to specialized:
+
+| Matcher | Phase | Typical use |
+|---|---|---|
+| `qname` | Request | Route by exact domain, suffix, prefix, keyword, regex, or domain resource |
+| `qtype` | Request | Filter by record type (such as blocking `AAAA` or routing `HTTPS`) |
+| `source_addr` | Request | Apply policies per client IP, CIDR, or address resource |
+| `listener` | Request | Apply different policies per inbound listener (such as DoH vs LAN UDP) |
+| `and` / `or` / `not` | Request / Response | Combine multiple conditions into complex logic |
+| `answer` | Response | Inspect upstream Answer records by type, owner name, IP, or TXT content |
+| `flags` | Request / Response | Check DNS header flags (`rd` / `ra` / `tc` / `ad` / `cd`) |
+| `rcode` | Request / Response | Match status codes (such as `SERVFAIL`, `NXDOMAIN`, `NODATA`) |
+| `edns` | Request | Match EDNS values (currently `dnssec_ok`) |
+| `exists` | Request / Response | Check presence of EDNS, options (`ecs`/`cookie`/`padding`), `mark`, or response sections |
+| `time_range` | Request | Route by time window, weekdays, date range, and timezone |
+| `mark` | Request | Check whether `marks` contains a tag set by an earlier rule's `continue` |
+| `authority` / `additional` | Response | Inspect Authority or Additional records (same syntax as `answer`) |
+
+---
+
+## Common matchers
+
+### `qname` (domain matching, request only)
+
+Uses `DomainMatcher` to match the query name. Specify at least one field; **all fields and array items use OR logic**, and matching is case-insensitive.
 
 | Field | Type | Description |
 |---|---|---|
-| `and` | `RequestMatch[]` | Logical AND: all conditions must match |
-| `or` | `RequestMatch[]` | Logical OR: any condition may match |
-| `not` | `RequestMatch` | Logical NOT: condition must not match |
-| `rcode` | `string[]` | Request header RCODE (see [RCODE reference](#4-rcode-reference)) |
-| `flags` | `object` | Request flags |
-| `listener` | `string[]` | Listener names (OR) |
-| `mark` | `string` | Whether the marks set contains this value |
-| `qname` | `DomainMatcher` | Query name |
-| `qtype` | `string[]` | Query types such as `A`/`AAAA`/`MX` |
-| `source_addr` | `AddrMatcher` | Client source address |
-| `exists` | `object` | Field presence, such as `edns` or `mark` |
-| `edns` | `object` | EDNS values, currently only `dnssec_ok` |
-| `time_range` | `TimeRange[]` | Time ranges (OR) |
-
-> Each `match` object supports **one** matching field. Nest `and`/`or`/`not` to combine conditions.
-
-##### `request.flags`
-
-| Field | Type | Description |
-|---|---|---|
-| `tc` | `boolean \| null` | Truncation |
-| `rd` | `boolean \| null` | Recursion Desired |
-| `ad` | `boolean \| null` | Authenticated Data |
-| `cd` | `boolean \| null` | Checking Disabled |
-
-Example: match requests with the RD flag set
-
-```json
-{ "match": { "flags": { "rd": true } } }
-```
-
-##### `request.qname` (DomainMatcher)
-
-| Field | Type | Description |
-|---|---|---|
-| `full` | `string[]` | Full domain name, exact equality |
+| `full` | `string[]` | Exact full domain name |
+| `suffix` | `string[]` | Suffix match at DNS label boundaries (`b.com` matches itself and subdomains; `.b.com` matches subdomains only) |
+| `prefix` | `string[]` | Prefix match at DNS label boundaries |
 | `keyword` | `string[]` | Substring match |
-| `suffix` | `string[]` | Suffix match with domain boundary checks |
-| `prefix` | `string[]` | Prefix match with domain boundary checks |
 | `regex` | `string[]` | PCRE2 regular expressions |
-| `resource` | `string[]` | Match domains in resources (OR across resources) |
-
-> - **Fields use OR logic.** Any value in any field may match.
-> - Domain matching is **case-insensitive**.
-> - `full`, `suffix` and `prefix` use DNS name syntax. Both `["a\\.b.com"]` and `["a\\046b.com"]` in JSON represent the labels `a.b` and `com`. Write a literal backslash as `"\\\\"`. Numeric escapes require three decimal digits (000–255). Length limits apply to decoded bytes.
-> - The suffix `b.com` includes the name itself and its subdomains. `.b.com` includes only subdomains. Neither matches `a\.b.com`. A prefix must end at a label boundary. An unescaped final root dot is optional.
-> - `keyword` and `regex` operate on ASCII-lowercase presentation text such as `a\.b.com`. Literal dots and backslashes appear as `\.` and `\\`. Non-printable and non-ASCII bytes appear as `\DDD`. Regex patterns use PCRE2 syntax without DNS name parsing.
-> - **`DomainMatcher` is also used** for response `answer/authority/additional.name` and `rdata.domain`.
-
-Example:
+| `resource` | `string[]` | Domain resources (OR across resources; `addr_list` format is forbidden) |
 
 ```json
 {
-    "match": {
-        "qname": {
-            "suffix": [".cn", ".com.cn"],
-            "keyword": ["baidu"]
-        }
+  "match": {
+    "qname": {
+      "suffix": [".cn", ".com.cn"],
+      "keyword": ["baidu"]
     }
+  }
 }
 ```
 
-##### `request.source_addr` (AddrMatcher)
+> `DomainMatcher` is also reused for response `answer` / `authority` / `additional.name` and `rdata.domain`.
+
+### `qtype` (query type, request only)
+
+Non-empty string array using **OR** logic, case-insensitive:
+
+```json
+{
+  "match": {
+    "qtype": ["A", "AAAA"]
+  }
+}
+```
+
+Common query types:
+
+| Type | Description | Type | Description |
+|---|---|---|---|
+| `A` | IPv4 address | `SOA` | Start of authority |
+| `AAAA` | IPv6 address | `PTR` | Reverse lookup |
+| `CNAME` | Canonical name | `SRV` | Service record |
+| `MX` | Mail exchange | `CAA` | CA authorization |
+| `TXT` | Text record | `HTTPS` | HTTPS service binding |
+| `NS` | Name server | `ANY` | Any type (also accepts `*`) |
+
+> WizDNS supports the full DNS query type list, including DNSSEC types. Use `TYPE<number>` (such as `TYPE65400`) for unlisted numeric types.
+
+### `source_addr` (client source IP, request only)
+
+Uses `AddrMatcher` to match client IPs or CIDRs. Specify at least one of `addrs` or `resource` (or use array shorthand); entries use **OR** logic.
 
 | Field | Type | Description |
 |---|---|---|
-| `addrs` | `string[]` | IP/CIDR list, such as `1.2.3.0/24` or `::1/128` |
-| `resource` | `string[]` | Match addresses in resources (OR across resources) |
-
-> Shorthand is supported: `"source_addr": ["192.168.1.0/24"]` equals `{ "addrs": ["192.168.1.0/24"] }`.
->
-> **`AddrMatcher` is also used** for response `rdata.addr`.
-
-##### `request.exists` (field presence)
+| `addrs` | `string[]` | Single IPs or CIDRs (such as `8.8.8.8`, `192.168.1.0/24`, `::1/128`) |
+| `resource` | `string[]` | Address resources (OR across resources; supports only `addr_list` / `sing_box` formats) |
 
 <!-- tabs:start -->
 
-#### **Simple form**
-
-Check whether EDNS is present:
-
-```json
-{ "match": { "exists": { "edns": true } } }
-```
-
-#### **Detailed form**
-
-Check individual EDNS options:
+#### **Array shorthand**
 
 ```json
 {
-    "match": {
-        "exists": {
-            "edns": {
-                "ecs": true,
-                "cookie": false,
-                "padding": true
-            },
-            "mark": true
-        }
-    }
+  "match": {
+    "source_addr": ["192.168.1.0/24", "fd00::/8"]
+  }
 }
 ```
 
-| Field | Type | Description |
-|---|---|---|
-| `mark` | `boolean` | Whether any continue mark exists |
-| `ecs` | `boolean` | Whether ECS (EDNS Client Subnet) exists |
-| `cookie` | `boolean` | Whether DNS Cookie exists |
-| `padding` | `boolean` | Whether EDNS Padding exists |
+#### **Full object (with resource)**
+
+```json
+{
+  "match": {
+    "source_addr": {
+      "addrs": ["192.168.1.0/24"],
+      "resource": ["lan-cidrs"]
+    }
+  }
+}
+```
 
 <!-- tabs:end -->
 
-##### `request.edns` (value matching)
+> `AddrMatcher` is also reused for response `rdata.addr`.
 
-`request.edns` matches values only, not field presence.
+### `listener` (listener name, request only)
+
+Non-empty string array using **OR** logic. Every name must reference a listener defined in `listeners`:
 
 ```json
 {
-    "match": {
-        "edns": {
-            "dnssec_ok": true
-        }
-    }
+  "match": {
+    "listener": ["udp-lan", "dot-public"]
+  }
 }
 ```
 
-##### `request.time_range` (TimeRange)
+### `and` / `or` / `not` (logical composition, request / response)
 
-| Field | Type | Required | Description |
-|---|---|---|---|
-| `start_time` | `string` | Yes | Start time, `HH:MM` |
-| `end_time` | `string` | Yes | End time, `HH:MM` |
-| `weekdays` | `int[]` | No | Weekdays `1-7` (1=Monday, 7=Sunday), without duplicates |
-| `date_range.start_date` | `string` | Conditional | `YYYY-MM-DD`, required together with `end_date` |
-| `date_range.end_date` | `string` | Conditional | `YYYY-MM-DD` |
-| `timezone` | `string` | No | Timezone; default is the system local timezone |
-
-> - `time_range` is an array; ranges use **OR** logic. When `end_time < start_time`, the range spans midnight (for example, `22:00` to `06:00`).
-> - Each range uses its own `timezone`, defaulting to the local timezone. With mixed timezones, array order does not affect matching.
-> - Prefer portable `UTC±HH:MM` timezones, which use a fixed offset without daylight saving changes. Windows supports only `UTC`, `GMT`, and fixed offsets (`UTC±HH:MM`); Linux/macOS/FreeBSD also support IANA names such as `Asia/Shanghai` using the system timezone database. Explicit IANA zones are read during configuration loading; nonexistent names or unreadable timezone files fail loading. The default system timezone is resolved on first use and retained until exit: `TZ` is checked first (accepting the same formats above with an optional leading `:`), falling back to the OS local timezone (`/etc/localtime` on POSIX, or UTC if absent; native system timezone on Windows) when unset or unsupported. Restart WizDNS after changing the timezone, `TZ`, or timezone database.
-> - Numeric date/time components accept ASCII digits only, without extra signs, spaces or underscores.
-> - Offsets require the complete `±HH:MM` form (such as `+08:00`); omitting minutes is unsupported.
-
-Example: weekdays from 9:00 to 18:00
+Each `match` object may contain **only one** matcher key; combine multiple conditions by nesting `and`, `or`, and `not`. Both `and` and `or` short-circuit and require non-empty arrays.
 
 ```json
 {
-    "match": {
-        "time_range": [
-            {
-                "start_time": "09:00",
-                "end_time": "18:00",
-                "weekdays": [1, 2, 3, 4, 5],
-                "timezone": "UTC+08:00"
-            }
+  "match": {
+    "and": [
+      {
+        "qname": {
+          "suffix": ["example.com"]
+        }
+      },
+      {
+        "or": [
+          { "qtype": ["A"] },
+          { "qtype": ["AAAA"] }
         ]
-    }
+      },
+      {
+        "not": {
+          "source_addr": ["192.168.1.0/24"]
+        }
+      }
+    ]
+  }
 }
 ```
 
----
+### `answer` (Answer section records, response only)
 
-#### 2. Response matches (`response[*].match`)
-
-Available response-phase fields:
+Uses `RRMatch` to inspect Answer section resource records. Specify at least one field; **all configured fields must match the same RR (AND logic)**, and the condition succeeds if any RR in the section matches.
 
 | Field | Type | Description |
 |---|---|---|
-| `and` | `ResponseMatch[]` | Logical AND |
-| `or` | `ResponseMatch[]` | Logical OR |
-| `not` | `ResponseMatch` | Logical NOT |
-| `rcode` | `string[]` | Response code (see [RCODE reference](#4-rcode-reference)) |
-| `flags` | `object` | Response flags |
-| `exists` | `object` | Section and response EDNS presence |
-| `answer` | `RRMatch` | Match RRs in the Answer section |
-| `authority` | `RRMatch` | Match RRs in the Authority section |
-| `additional` | `RRMatch` | Match RRs in the Additional section |
-
-##### `response.flags`
-
-| Field | Type | Description |
-|---|---|---|
-| `tc` | `boolean \| null` | Truncation |
-| `ra` | `boolean \| null` | Recursion Available |
-| `ad` | `boolean \| null` | Authenticated Data |
-| `cd` | `boolean \| null` | Checking Disabled |
-
-##### `response.answer / authority / additional` (RRMatch)
-
-| Field | Type | Description |
-|---|---|---|
-| `type` | `string[]` | RR types such as `A`/`AAAA`/`CNAME`/`TXT` |
+| `type` | `string[]` | RR types (non-empty, OR, such as `A` / `AAAA` / `CNAME` / `TXT`) |
 | `name` | `DomainMatcher` | RR owner name |
-| `rdata` | `RdataMatcher` | RR data |
+| `rdata` | `RdataMatcher` | RR data payload |
 
-> `RRMatch` fields use **AND** logic: `type`, `name` and `rdata` must all match.
+`RdataMatcher` (specify at least one field):
 
-Example: match an A record in Answer whose IP is in the specified subnet
+| Field | Type | Description |
+|---|---|---|
+| `addr` | `AddrMatcher` | Match `A` / `AAAA` IP addresses (supports array shorthand and `addr_list` / `sing_box` resources) |
+| `domain` | `DomainMatcher` | Match domains in `CNAME` / `NS` / `PTR` / `MX` records |
+| `text` | `TextMatcher` | Match `TXT` record text using `full` / `keyword` / `regex` (OR logic) |
+
+Example: match an `A` record in Answer whose IP falls in `198.18.0.0/15` (useful for detecting bogon or poisoned answers)
 
 ```json
 {
-    "match": {
-        "answer": {
-            "type": ["A"],
-            "rdata": {
-                "addr": {
-                    "addrs": ["198.18.0.0/15"]
-                }
-            }
-        }
+  "match": {
+    "answer": {
+      "type": ["A"],
+      "rdata": {
+        "addr": ["198.18.0.0/15"]
+      }
     }
+  }
 }
 ```
 
-##### `response.exists` (field presence)
+---
 
-Checks whether response sections, EDNS or its suboptions are present.
+## Advanced and specialized matchers
+
+### `flags` (header flags, request / response)
+
+Specify at least one boolean field; omitted flags are ignored, and multiple fields use **AND** logic.
+
+| Field | Phase | Description |
+|---|---|---|
+| `tc` | Request / Response | Truncation |
+| `rd` | **Request only** | Recursion Desired |
+| `ra` | **Response only** | Recursion Available |
+| `ad` | Request / Response | Authenticated Data |
+| `cd` | Request / Response | Checking Disabled |
 
 ```json
 {
-    "match": {
-        "exists": {
-            "answer": true,
-            "additional": false,
-            "edns": {
-                "ecs": true,
-                "cookie": false
-            }
-        }
+  "match": {
+    "flags": {
+      "rd": true
     }
+  }
 }
 ```
 
-| Field | Type | Description |
-|---|---|---|
-| `answer` | `boolean` | Answer section present (record count > 0) |
-| `authority` | `boolean` | Authority section present (record count > 0) |
-| `additional` | `boolean` | Additional section present (record count > 0) |
-| `edns` | `boolean \| object` | EDNS present, or presence of `ecs/cookie/padding` subfields |
+### `rcode` (status code, request / response)
 
----
+Non-empty, case-insensitive string array (OR logic). Commonly used in the response phase to catch `SERVFAIL`, `NXDOMAIN`, or `NODATA` for fallback.
 
-#### 3. RdataMatcher and TextMatcher
+```json
+{
+  "match": {
+    "rcode": ["SERVFAIL", "REFUSED"]
+  }
+}
+```
 
-##### `RdataMatcher`
+#### RCODE reference
 
-| Field | Type | Description |
-|---|---|---|
-| `addr` | `AddrMatcher` | A/AAAA addresses |
-| `domain` | `DomainMatcher` | Domains in CNAME/NS/PTR/MX records |
-| `text` | `TextMatcher` | TXT record text |
-
-##### `TextMatcher`
-
-| Field | Type | Description |
-|---|---|---|
-| `full` | `string[]` | Exact text match |
-| `keyword` | `string[]` | Substring match |
-| `regex` | `string[]` | PCRE2 regular expressions |
-
----
-
-#### 4. RCODE reference
-
-These case-insensitive RCODE strings are accepted by `match.rcode`, `reject.rcode`, `reply.rcode` and similar fields:
+These names are also accepted by `reject.rcode` and `reply.rcode`:
 
 | RCODE | Value | Description |
 |---|---|---|
 | `NOERROR` | 0 | No error |
-| `NODATA` | 0 | For response matching: NOERROR with empty Answer and SOA in Authority; maps to NOERROR in actions |
+| `NODATA` | 0 | **Response matching only**: `NOERROR` with empty Answer and SOA in Authority (maps to `NOERROR` in actions) |
 | `FORMERR` | 1 | Format error |
 | `SERVFAIL` | 2 | Server failure |
 | `NXDOMAIN` | 3 | Name does not exist |
@@ -294,31 +249,135 @@ These case-insensitive RCODE strings are accepted by `match.rcode`, `reject.rcod
 | `NOTZONE` | 10 | Name is outside the zone |
 | `DSOTYPENI` | 11 | DSO type not implemented |
 
-> Numeric strings `"0"` through `"15"` and `RESERVED12` through `RESERVED15` are also supported.
->
-> `request.match.rcode` cannot use `NODATA`, because response sections are unavailable during the request phase.
->
-> Response construction currently truncates RCODE to 4 bits (0–15); extended RCODEs are unsupported.
+> Numeric strings `"0"`–`"15"` and `RESERVED12`–`RESERVED15` are also accepted. `request.match.rcode` **cannot use `NODATA`**.
+
+### `edns` (EDNS value matching, request only)
+
+Matches EDNS values only (use `exists.edns` for presence checks):
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `dnssec_ok` | `boolean` | Yes | Match the EDNS DO (DNSSEC OK) flag value |
+
+```json
+{
+  "match": {
+    "edns": {
+      "dnssec_ok": true
+    }
+  }
+}
+```
+
+### `exists` (field presence, request / response)
+
+Specify at least one field; multiple fields use **AND** logic.
+
+| Field | Phase | Type | Description |
+|---|---|---|---|
+| `edns` | Request / Response | `boolean \| object` | Check whether EDNS OPT exists, or check `ecs` / `cookie` / `padding` (at least 1 subfield when object) |
+| `mark` | **Request only** | `boolean` | Whether any `continue` mark exists |
+| `answer` | **Response only** | `boolean` | Whether the Answer section has records (count > 0) |
+| `authority` | **Response only** | `boolean` | Whether the Authority section has records (count > 0) |
+| `additional` | **Response only** | `boolean` | Whether the Additional section has records (count > 0) |
+
+<!-- tabs:start -->
+
+#### **Request phase**
+
+```json
+{
+  "match": {
+    "exists": {
+      "edns": {
+        "ecs": true,
+        "cookie": false
+      },
+      "mark": true
+    }
+  }
+}
+```
+
+#### **Response phase**
+
+```json
+{
+  "match": {
+    "exists": {
+      "answer": true,
+      "additional": false,
+      "edns": true
+    }
+  }
+}
+```
+
+<!-- tabs:end -->
+
+### `time_range` (time windows, request only)
+
+Non-empty array of time windows evaluated with **OR** logic:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `start_time` | `string` | Yes | Start time in 24-hour `HH:MM` format |
+| `end_time` | `string` | Yes | End time in 24-hour `HH:MM` format (less than `start_time` spans midnight, e.g. `22:00` to `06:00`) |
+| `weekdays` | `integer[]` | No | Weekdays `1`–`7` (1=Monday, 7=Sunday), 1–7 unique items |
+| `date_range.start_date` | `string` | Conditional | Start date `YYYY-MM-DD`, required together with `end_date` |
+| `date_range.end_date` | `string` | Conditional | End date `YYYY-MM-DD` |
+| `timezone` | `string` | No | Timezone; defaults to the system local timezone |
+
+```json
+{
+  "match": {
+    "time_range": [
+      {
+        "start_time": "09:00",
+        "end_time": "18:00",
+        "weekdays": [1, 2, 3, 4, 5],
+        "timezone": "UTC+08:00"
+      }
+    ]
+  }
+}
+```
+
+> Prefer portable fixed offsets `UTC±HH:MM` (minutes required, e.g. `+08:00`; unaffected by DST). Windows supports only `UTC`, `GMT`, and `UTC±HH:MM`; Linux/macOS/FreeBSD also support IANA names (such as `Asia/Shanghai`), loaded at config load time (unreadable zone files fail loading). The default system timezone is resolved on first use (`TZ` first, then OS local timezone, or UTC if `/etc/localtime` is absent on POSIX); restart WizDNS after timezone changes.
+
+### `mark` (mark membership, request only)
+
+Non-empty string checking whether the query's accumulated `marks` set contains the given tag (set by an earlier rule's `continue.mark`):
+
+```json
+{
+  "match": {
+    "mark": "primary-fail"
+  }
+}
+```
+
+### `authority` / `additional` (other response sections, response only)
+
+Identical structure to `answer` (`RRMatch`), inspecting records in the Authority or Additional section:
+
+```json
+{
+  "match": {
+    "authority": {
+      "type": ["SOA"]
+    }
+  }
+}
+```
 
 ---
 
-#### 5. Common query types (qtype)
+## Constraints and escaping rules
 
-Common case-insensitive DNS query types:
-
-| Type | Description |
-|---|---|
-| `A` | IPv4 address |
-| `AAAA` | IPv6 address |
-| `CNAME` | Canonical name |
-| `MX` | Mail exchange |
-| `TXT` | Text record |
-| `NS` | Name server |
-| `SOA` | Start of authority |
-| `PTR` | Reverse lookup |
-| `SRV` | Service record |
-| `CAA` | Certification authority authorization |
-| `HTTPS` | HTTPS resource |
-| `ANY` | Any type (also accepts `*`) |
-
-> WizDNS supports the full DNS query type list, including DNSSEC types. For unlisted numeric types use `TYPE<number>`, such as `TYPE65400`.
+- **Single-key and nesting cap**: Each `match` object must contain **exactly 1** key; `and` / `or` must be non-empty; recursive `and` / `or` / `not` depth is capped at **32** levels.
+- **DNS name escaping (`full` / `suffix` / `prefix`)**: Uses DNS name syntax. Both `["a\\.b.com"]` and `["a\\046b.com"]` in JSON represent labels `a.b` and `com`; a literal backslash is `"\\\\"`; numeric escapes require three decimal digits (`000`–`255`); length limits apply to decoded bytes; an unescaped trailing root dot is optional. `suffix` and `prefix` match strictly on label boundaries (neither `b.com` nor `.b.com` matches `a\.b.com`).
+- **Presentation text matching (`keyword` / `regex`)**: Matches ASCII-lowercase presentation text (literal dots and backslashes appear as `\.` and `\\`, non-printable or non-ASCII bytes appear as `\DDD`). `regex` uses PCRE2 syntax without DNS name parsing.
+- **Date and time parsing**: Numeric fields in `time_range` accept ASCII digits only (no signs, spaces, or underscores). Each range uses its own `timezone`, independent of array order.
+- **Resource format compatibility**: Domain matchers (`qname`, `rr.name`, `rdata.domain`) forbid `addr_list` resources; address matchers (`source_addr`, `rdata.addr`) accept only `addr_list` / `sing_box` resources.
+- **RCODE width**: Response construction writes 4-bit RCODEs (0–15); extended RCODEs are not supported.

@@ -1,14 +1,120 @@
-#### 缓存配置（global.cache）
+# 缓存配置（global.cache）
 
-省略 `global.cache`、设为 `null` 或 `{}` 时关闭。设置 `"cache": {"max_size": 64}` 即启用 64 MiB 的共享条目预算。所有监听器和上游共用容量，同时配置条数和字节数时两项都生效。
+WizDNS 提供全局统一的**路由后 DNS 报文缓存**，所有监听器与上游共享同一份容量预算，支持负缓存、过期兜底（serve-stale）和后台预取（prefetch）。
 
-每次先执行请求规则，再按监听器、逻辑上游、规则组和实际转发报文查找。默认上游也可命中。来源、时间和标记参与规则判断。不同客户端选中相同策略并产生相同有效查询时可以共享。组内成员切换不会拆分键。
+> 省略 `global.cache`、设为 `null` 或 `{}` 时缓存关闭。配置任一缓存参数时，必须至少指定 `max_entries` 或 `max_size` 之一；同时配置两项时同时生效。
 
-域名保留 DNS 标签边界，仅折叠 ASCII 大小写。键区分 QTYPE、QCLASS、Flags、传输类别、适用的 UDP 大小和 EDNS 变体（含 DO 和规范化 ECS）。命中时恢复本次 TXID 和 Question 大小写，递减 TTL，跳过上游和响应规则。
+## 完整配置：启用缓存并验证命中
 
-请求阶段本地回复、拒绝和丢弃不查缓存。设置 `"forward": {"upstream": "internal", "cache": false}` 可让本轮转发跳过读写和刷新。响应 `continue` 丢弃中间结果，下一组重新选择路由和缓存键。即使后续路径能命中，前面的上游仍可能被查询。仅改写 ECS 时，即使响应规则含有 `reply`，仍可按改写后的有效请求共享。
+以下为**可直接运行的完整配置**，开启 64 MiB 缓存与本机 `/stats` 接口，方便直接验证缓存命中：
 
-#### 配置示例
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
+  "global": {
+    "cache": {
+      "max_size": 64
+    },
+    "metrics": {}
+  },
+  "listeners": [
+    {
+      "name": "local",
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 5353
+    }
+  ],
+  "upstreams": [
+    {
+      "server": {
+        "name": "dns",
+        "protocol": "udp",
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    }
+  ]
+}
+```
+
+启动 WizDNS 后，用相同命令连续查询两次，并在每次查询后查看 `/stats`：
+
+```sh
+dig @127.0.0.1 -p 5353 example.com A +noedns
+curl http://127.0.0.1:9153/stats
+```
+
+在无其他流量的新实例上，若首个答复可缓存且仍在有效期内：第一次查询使 `cache.misses` 加 1，第二次查询使 `cache.hits` 加 1。若始终未命中，先查看 `bypasses`（跳过查找）和 `uncacheable`（无法存储），再核对 TTL 与规则。示例使用 `+noedns` 以排除 EDNS 选项差异。
+
+## 缓存工作流程
+
+请求规则先确定逻辑上游与有效查询，再进入缓存查找；命中后直接复用已完成响应处理的最终答复，跳过上游与响应规则。
+
+```mermaid
+flowchart TD
+  REQ["请求规则选定上游后"] --> ELIG{"允许缓存 (非 cache=false 且可规范化)?"}
+  ELIG -->|"否 (绕过)"| UP["查询上游并执行响应规则"]
+  ELIG -->|"是"| LOOK{"缓存查找"}
+  LOOK -->|"未命中 / 超出 stale_ttl"| UP
+  UP --> STORE["按 TTL 与大小规则写入可复用响应"]
+  STORE --> RET["返回客户端"]
+  LOOK -->|"有效命中 (Fresh)"| PRE{"剩余寿命比例 < prefetch_threshold?"}
+  PRE -->|"否"| HIT["恢复 TXID/大小写并递减 TTL"]
+  PRE -->|"是"| HITP["恢复 TXID/大小写并递减 TTL"]
+  HITP --> BG["入队后台刷新 (受 refresh_concurrency 限制)"]
+  HIT --> RET
+  HITP --> RET
+  LOOK -->|"已过期且在 stale_ttl 内 (Stale)"| STALE["返回旧答复 (TTL = stale_reply_ttl)"]
+  STALE --> BG
+  STALE --> RET
+  BG --> RERUN["从默认路由重跑规则并跳过缓存读"]
+  RERUN --> UPD{"键 / 策略版本 / 条目代次一致?"}
+  UPD -->|"是"| CACHEW["更新缓存条目"]
+  UPD -->|"否"| DROP["丢弃结果 (superseded)"]
+```
+
+## 字段参考
+
+| 字段 | 类型 | 默认值 | 范围 | 说明 |
+|---|---|---|---|---|
+| `max_entries` | `integer \| null` | `null`（不限制） | `>= 1` | 最大缓存条目数；启用缓存时与 `max_size` 至少配置一个 |
+| `max_size` | `integer \| null` | `null`（不限制） | `>= 1`（MiB） | 缓存条目预算（MiB）；不等于进程总内存上限 |
+| `max_entry_size` | `integer` | `65535` | `12`–`65535`（字节） | 允许缓存的单个 DNS 报文最大字节数 |
+| `min_ttl` | `integer` | `0` | `0`–`2147483647`（秒） | 正响应最小 TTL；`0` 表示尊重原始 TTL，`> 0` 延长非零正响应；负响应永不延长。`max_ttl > 0` 时不得大于 `max_ttl` |
+| `max_ttl` | `integer` | `86400` | `0`–`2147483647`（秒） | 最大 TTL 上限；`0` 表示不限制 |
+| `negative_max_ttl` | `integer` | `300` | `0`–`2147483647`（秒） | RFC 2308 负缓存 TTL 上限（`0` 关闭负缓存）；实际取 SOA TTL、SOA.MINIMUM、非零 `max_ttl`、本值及完整负响应中普通 RR 最短 TTL 的最小值 |
+| `stale_ttl` | `integer \| null` | `null`（关闭） | `>= 1`（秒） | 过期后仍可返回旧答复并触发后台刷新的窗口时长（负缓存同样适用） |
+| `prefetch_threshold` | `number \| null` | `null`（关闭） | `(0, 1]` | 剩余有效寿命比例严格低于该值时，在命中访问时触发后台预取 |
+| `stale_reply_ttl` | `integer` | `30` | `0`–`2147483647`（秒） | 返回过期 stale 报文时写入各记录的 TTL 值 |
+| `refresh_timeout_ms` | `integer` | `100` | `>= 1`（毫秒） | 后台 stale / prefetch 刷新请求的最大超时时间 |
+| `refresh_concurrency` | `integer \| null` | `2` | `1`–`256` | 全局后台刷新活动上限 `R` |
+
+## 常用配置片段（待合并）
+
+以下均为**待合并片段**，需合入包含 `listeners` 与 `upstreams` 的顶层配置中。
+
+### 生产推荐：启用 serve-stale 与预取
+
+在热点域名即将过期时提前后台刷新，上游短暂抖动时仍可在 5 分钟内返回旧答复：
+
+```json
+{
+  "global": {
+    "cache": {
+      "max_size": 128,
+      "max_entries": 100000,
+      "stale_ttl": 300,
+      "stale_reply_ttl": 30,
+      "prefetch_threshold": 0.1,
+      "refresh_concurrency": 2,
+      "refresh_timeout_ms": 100
+    }
+  }
+}
+```
+
+### 全量字段参考片段
 
 ```json
 {
@@ -30,26 +136,27 @@
 }
 ```
 
-| 字段 | 默认值 | 说明 |
-|---|---:|---|
-| `max_entries` | 不限制 | 最大缓存条目数；与 `max_size` 至少配置一个 |
-| `max_size` | 不限制 | 缓存条目占用上限，单位 MiB；不等于进程总内存上限 |
-| `max_entry_size` | `65535` | 单个 DNS 报文上限，单位字节，范围 `12` 到 `65535` |
-| `min_ttl` | `0` | 正响应有效 TTL 下限；`0` 表示不延长，负响应始终不延长 |
-| `max_ttl` | `86400` | 有效 TTL 上限；`0` 表示不限制 |
-| `negative_max_ttl` | `300` | RFC 2308 负缓存上限；实际缓存时间为 SOA TTL、SOA.MINIMUM、非零 max_ttl、该值和完整负响应中普通 RR TTL 的最小值 |
-| `stale_ttl` | `null` | 过期后仍可返回旧响应的时间窗口（秒）；`null` 表示关闭 |
-| `prefetch_threshold` | `null` | 剩余有效时间比例低于该值时后台刷新，范围 `(0, 1]` |
-| `stale_reply_ttl` | `30` | 返回过期缓存时使用的 TTL（秒） |
-| `refresh_timeout_ms` | `100` | 过期缓存与预取的后台刷新超时（毫秒，`>= 1`） |
-| `refresh_concurrency` | `2` | 全局后台刷新活动上限，范围 1–256 |
+## 细节与内部机制
 
-#### 有效期与刷新
+### 缓存键与共享边界
 
-`min_ttl`、`max_ttl`、`negative_max_ttl` 和 `stale_reply_ttl` 上限为 2147483647 秒。TTL 单位为秒。零寿命答复不入库。`min_ttl` 只延长非零正答复，可能延迟变更生效。首次回源答复不受缓存上下限改写。NXDOMAIN 和 NODATA 必须有有效 SOA，`negative_max_ttl: 0` 关闭负缓存。截断、转介、SERVFAIL、REFUSED、认证报文、带 COOKIE 的响应、压缩问题名及其他无法安全复用的报文不共享。
+- **路由后查找**：每轮请求规则执行完毕、选定逻辑上游后至多查找一次（默认上游同样可命中）。来源 IP、时间段与标记参与规则求值；不同客户端若选中相同策略并生成相同有效查询，即可共享缓存。上游 group 内成员切换不会拆分缓存键。
+- **规范化维度**：域名保留 DNS 标签边界并仅折叠 ASCII 大小写；键区分 QTYPE、QCLASS、Flags、传输类别、适用的 UDP 大小以及 EDNS 变体（含 DO 与规范化 ECS）。命中时自动恢复本次请求的 TXID 与 Question 大小写，并递减 TTL。
+- **绕过与不入库**：
+  - 请求阶段的本地 `reply`、`reject` 与 `drop` 不查缓存也不入库。
+  - 在规则中设置 `"forward": {"upstream": "internal", "cache": false}` 可让该轮转发跳过读写与刷新。
+  - 响应阶段 `continue` 会丢弃当前中间结果并从下一组重选路由与缓存键（即便后续路径命中，前一步上游仍可能已查询）。
+  - 仅改写 ECS 时，即便响应规则包含 `reply`，仍可按改写后的有效请求共享。
 
-`stale_ttl` 为正整数时，到期后在窗口内立即返回旧值并尝试刷新，负缓存也适用。`prefetch_threshold` 按访问触发。后台从默认路由重跑规则，跳过缓存读取，只有原键、策略版本和条目代次都保持一致时才更新。资源发布后旧条目失效。
+### 有效期、刷新与内存预算
 
-`max_size` 包含条目头、键、报文、对齐和 TTL 表。索引、响应副本和刷新队列另占内存。各分片独立驱逐。结合 `/stats` 的 `cache.bytes`、`cache.evictions`、`refresh.payload_bytes` 和真实上游请求数评估容量。
+- **不可缓存的答复**：零寿命答复不入库；NXDOMAIN 与 NODATA 必须携带有效 SOA 才可负缓存。截断（TC）、转介、SERVFAIL、REFUSED、认证报文、带 COOKIE 的响应、压缩问题名及其他无法安全复用的报文不共享。首次回源返回给客户端的原始答复不受 `min_ttl` / `max_ttl` 改写。
+- **后台刷新一致性**：后台刷新从默认路由重跑策略并跳过缓存读取，仅当原缓存键、策略版本（policy epoch）与条目代次均未变化时才替换条目。资源快照发布后会推进策略版本，使旧条目失效。
+- **刷新队列与载荷限额**：设 `R = refresh_concurrency`，最多允许 `1024 × R` 个任务排队，等待与活动刷新共享 `256 KiB × R` 的请求载荷额度（默认 `512 KiB`）。任一额度不足时跳过本次入队，不影响前台命中答复正常返回。
+- **内存评估**：`max_size` 计入条目头、键、报文、对齐与 TTL 表；索引、响应副本与刷新队列另占内存，且各分片独立驱逐。建议结合 `/stats` 中的 `cache.bytes`、`cache.evictions`、`refresh.payload_bytes` 与真实上游请求量评估容量。
 
-设 R 为 `refresh_concurrency`，最多等待 1024 × R 项。等待与活动刷新共享 256 KiB × R 的请求载荷额度（默认 512 KiB）。任一额度不足时跳过本次入队，已命中的前台答复照常返回。
+## 相关文档
+
+- [全局配置（global）](/cn/configuration/global.md)
+- [监控配置（global.metrics）](/cn/configuration/metrics.md) — 缓存与刷新指标说明
+- [规则动作（rules）](/cn/configuration/rules/actions.md) — `forward.cache` 与 `continue` 语义

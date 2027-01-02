@@ -1,41 +1,43 @@
-### 全局配置（global）
+# 全局配置（global）
 
-`global` 用于配置 WizDNS 的全局运行参数，包含三个子模块：
+`global` 用于统一配置 WizDNS 的运行期能力，包含日志、缓存与监控三个相互独立的子模块：
 
-| 子模块 | 作用 | 不配置时的行为 |
+| 子模块 | 作用 | 省略或为 `null` 时的行为 |
 |---|---|---|
-| `global.log` | 日志级别、输出目标与轮转策略 | 日志关闭 |
-| `global.cache` | 全局 DNS 报文缓存 | 默认关闭。设置 `max_entries` 或 `max_size` 启用 |
-| `global.metrics` | 暴露 `/metrics`、`/stats`、`/health` 管理接口 | 管理接口关闭 |
+| [`global.log`](/cn/configuration/log.md) | 日志级别、输出目标与轮转策略 | 运行日志关闭（配置与启动错误仍输出到终端） |
+| [`global.cache`](/cn/configuration/cache.md) | 全局共享 DNS 报文缓存与后台刷新 | 缓存关闭（设为 `{}` 同样关闭；配置 `max_entries` 或 `max_size` 启用） |
+| [`global.metrics`](/cn/configuration/metrics.md) | 暴露 `/metrics`、`/stats`、`/health` 管理接口 | 管理接口关闭（设为 `{}` 即以默认地址端口启用） |
 
----
+## 完整配置：开启日志、缓存与本机监控
 
-### 结构示例
+以下为**可直接运行的完整配置**，同时启用终端 `info` 日志、64 MiB 缓存与本机管理接口（`127.0.0.1:9153`）：
 
 ```json
 {
-  "$schema": "./config.schema.json",
+  "$schema": "https://raw.githubusercontent.com/opswill/wizdns/main/config.schema.json",
   "global": {
     "log": {
       "level": "info"
     },
-    "metrics": {},
-    "cache": {}
+    "cache": {
+      "max_size": 64
+    },
+    "metrics": {}
   },
   "listeners": [
     {
-      "name": "udp-main",
+      "name": "local",
       "protocol": "udp",
-      "address": "0.0.0.0",
-      "port": 53
+      "address": "127.0.0.1",
+      "port": 5353
     }
   ],
   "upstreams": [
     {
       "server": {
-        "name": "ali-udp-v4",
+        "name": "dns",
         "protocol": "udp",
-        "address": "223.5.5.5",
+        "address": "1.1.1.1",
         "port": 53
       }
     }
@@ -43,11 +45,19 @@
 }
 ```
 
-### 完整参数
+启动 WizDNS 后执行测试查询并查看统计摘要：
+
+```sh
+dig @127.0.0.1 -p 5353 example.com A
+curl http://127.0.0.1:9153/stats
+```
+
+## 进阶片段：文件轮转、完整缓存与监控（待合并）
+
+以下为**待合并片段**，用于替换上例中的顶层 `global` 对象（不能单独作为完整配置文件运行）。请确认工作目录可写，排查结束后将日志级别改回 `info`。
 
 ```json
 {
-  "$schema": "./config.schema.json",
   "global": {
     "log": {
       "level": "debug",
@@ -79,19 +89,21 @@
 }
 ```
 
----
+## 并发容量模型
 
-### 并发容量配置
+WizDNS 采用独立预算模型，入站查询、上游并发与缓存后台刷新各自独立生效，互不耦合：
 
-- listener 处理并行度由 `listeners[*].worker_count` 配置；`listeners[*].query_concurrency` 是该 listener 全部 worker 和启用传输共享的前台查询硬上限。
-- 单个 upstream server 容量在 `upstreams[*].server.query_concurrency` 配置。
-- cache 后台刷新容量在 `global.cache.refresh_concurrency` 配置。
-- 三类容量独立生效。通过 `/metrics` 和 `/stats` 的并发、拒绝和超时计数判断瓶颈，再调整对应配置。
+| 容量维度 | 配置字段 | 默认值 | 上限 | 说明 |
+|---|---|---|---|---|
+| 监听器并行度 | `listeners[*].worker_count` | UDP `1`；TCP / DoT / DoQ / DoH3 `2`；流式 DoH `4` | `256` | 控制处理并行度，不扩大 `query_concurrency` |
+| 监听器前台查询 (`Q`) | `listeners[*].query_concurrency` | `512` | `262144` | 单个 listener 全部 worker 与传输共享的硬上限（含缓存命中与本地规则答复）；连接上限独立计数，初始同为 `Q` |
+| 上游查询并发 (`U`) | `upstreams[*].server.query_concurrency` | `64` | `4096` | 单个上游 server 的并发上限 |
+| 缓存后台刷新 (`R`) | `global.cache.refresh_concurrency` | `2` | `256` | 全局后台 stale / prefetch 刷新活动上限 |
 
----
+> 调优前，建议先通过 `/metrics` 和 `/stats` 中的并发、拒绝与超时计数定位瓶颈，再调整对应字段。
 
-### 相关文档
+## 相关文档
 
 - [日志配置（global.log）](/cn/configuration/log.md) — 日志级别、文件输出与轮转
-- [缓存配置（global.cache）](/cn/configuration/cache.md) — 缓存与调优
+- [缓存配置（global.cache）](/cn/configuration/cache.md) — 缓存键、TTL、serve-stale 与预取
 - [监控配置（global.metrics）](/cn/configuration/metrics.md) — Prometheus、`/stats` 与健康检查接口

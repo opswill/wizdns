@@ -1,60 +1,103 @@
-# Build and test
+# Build & Packaging
 
-Run these commands in the repository root. See [Installation](/en/install.md) for prerequisites and install locations. A build handles one target; without `-Dtarget`, it uses the host OS, CPU and ABI. Cross-compilation is determined by target versus host OS, CPU architecture and ABI; explicitly specifying the host target remains native. Tests can run in compatible environments, including musl targets on Linux hosts and gnu targets on Windows hosts.
+WizDNS uses a single-target Zig build system (minimum version in `build.zig.zon`, currently `0.17.1`): each invocation targets one OS/CPU/ABI (host by default), with `deps.lock` pinning exact commits for all five managed third-party libraries (BoringSSL, PCRE2, nghttp2, ngtcp2, and nghttp3).
 
-From another directory, use Zig's standard `--build-file` option to point to the repository's `build.zig`. Test discovery, suite execution and dependency preparation use that repository root without requiring callers to change directories first.
+```mermaid
+flowchart TD
+  lock["deps.lock (pinned dependency commits)"] --> fetch["zig build deps-fetch"]
+  fetch --> src["deps/src/ (synced sources)"]
+  fetch --> sdk["Managed macOS SDK (macOS cross targets only)"]
+  src --> deps["zig build deps"]
+  sdk --> deps
+  deps --> install["deps/install/{triple} (atomic staging install + SHA-256 fingerprint)"]
+  install --> build["zig build (compile and install to prefix/bin)"]
+  build --> pkg["zig build package (generate releases/ archive and SHA256)"]
+```
 
-## Native builds
+## Quick native build and test
 
-Prepare dependencies and build for the first time. The root `deps.lock` pins exact commits for all third-party dependencies:
+**Prerequisites**: Zig `0.17.1`, Git, CMake, and Ninja (Windows x86/x86_64 dependencies also require NASM; native macOS requires Xcode Command Line Tools).
+
+Prepare dependencies, build, and run offline tests from the repository root (Debug is the default mode):
 
 ```sh
 zig build deps-fetch
 zig build deps
 zig build
+zig build test
 ```
 
-Debug is the default optimization mode. To build and package an optimized binary for other machines of the same architecture:
+Build and package an optimized binary for distribution to other machines of the same architecture:
 
 ```sh
 zig build package --release=fast -Dcpu=baseline
 ```
 
-The binary and configuration install to `zig-out/bin/`; archives and separate SHA256 files go to `releases/`. `--prefix /path/to/output` changes installation, test binary paths and packaging inputs together; archives still go to `releases/`.
+- **Output locations**: The binary and default `config.json` install to `zig-out/bin/`; archives (`wizdns-<target>.tar.gz`) and `.sha256` checksums are written to `releases/`. `--prefix /path/to/output` redirects installation, test binary paths, and packaging inputs together (archives still go to `releases/`).
+- **Out-of-tree invocation**: Pass Zig's standard `--build-file` pointing to the repository's `build.zig`; test discovery, suite execution, and dependency preparation resolve relative to that repository root automatically.
 
-Packaging normalizes archive permissions (executables `0755`, configuration `0644`), prepares complete archives and checksums before atomically replacing existing artifacts. Concurrent publication of the same archive name is serialized by a cross-process lock in the system temporary directory, leaving no hidden files in `releases/`.
+## `zig build` command reference
 
-CPU selection follows Zig defaults: the host CPU for native builds and architecture defaults for explicit cross targets. Use `-Dcpu=baseline` for distribution; specific models such as `-Dcpu=haswell` must match runtime machines.
+Run `zig build --help` for the complete list of steps and options. Key public entry points:
 
-## Test the current platform
-
-| Command | Purpose | Public network |
+| Command | Purpose | Internet Required |
 | --- | --- | --- |
-| `zig build test-build-system` | Host Debug build regressions: dependencies, SDKs, cleanup, archives and tools | Not needed |
-| `zig build test` | Module behavior and source checks; requires third-party dependencies | Not needed |
-| `zig build test-integration` | Build and run WizDNS to test local CLI, connections, backpressure, rules and resources | Not needed |
-| `zig build bench` | Build and run local DNS proxy, listener, upstream and module benchmarks with Python 3. Reports go to `.zig-cache` as JSONL and CSV. Use `zig build bench -- proxy` to compare policy, cache and forwarding paths or select `core`, `listener`, `upstream`, `cache` or `rules`. Use `all` for all regular suites and `pressure` for overload and recovery. See `zig build bench -- --help` | Not needed |
-| `zig build test-events` | Event and connection lifecycle tests, without third-party protocol libraries | Not needed |
-| `zig build test-network` | Compatibility checks against real public services | Required |
-| `zig build test-all` | All 5 suites for the current configuration, including `test-network` | Required |
+| `zig build` (`build`) | Build and install the selected target binary and `config.json` into `<prefix>/bin` | No |
+| `zig build deps-fetch` | Sync `deps/src/` to `deps.lock`; automatically prepares managed SDK for macOS cross targets | Yes (initial/update) |
+| `zig build deps` | Build selected-target static libraries from `deps/src/` and atomically install into `deps/install/<triple>` | No (except initial macOS cross SDK) |
+| `zig build deps-verify` | Verify selected-target libraries and SHA-256 fingerprint (does not build) | No |
+| `zig build deps-fingerprint` | Print selected-target SHA-256 dependency fingerprint (does not build) | No |
+| `zig build deps-resolve` | Resolve latest stable upstream commits and atomically update `deps.lock` (only when upgrading deps) | Yes |
+| `zig build package` | Build selected target and write `releases/wizdns-<target>.tar.gz` and `.sha256` | No |
+| `zig build format` | Format `src`, `tests`, `build.zig`, `build.zig.zon`, `build_support` (`-Dfmt-check=true` to check only) | No |
+| `zig build doctor` | Print selected target, linkage, tool availability, and dependency metadata (does not build) | No |
+| `zig build test-build-system` | Host Debug build-system regressions (deps, SDK, clean, packaging) | No |
+| `zig build test-events` | Event backend and owner lifecycle tests without third-party protocol libraries (Debug) | No |
+| `zig build test` | Module tests and source architecture boundary checks (requires dependencies) | No |
+| `zig build test-integration` | Local real-binary contract tests (CLI, connections, backpressure, rules, resources) | No |
+| `zig build test-network` | Public-network protocol compatibility canary (at least one candidate per protocol) | Yes |
+| `zig build test-all` | Unconditionally aggregates all 5 test suites for the current configuration (including `test-network`) | Yes |
+| `zig build bench` | Local benchmark runner (requires Python 3; see [Benchmarks & Memory Tools](/en/development/benchmark.md)) | No |
+| `zig build probe-listener` | Instrumented test entry point used by `tests/tools/listener_memory_ledger.py` | No |
+| `zig build clean` / `clean-deps` / `clean-all` | Clean build outputs, dependency installs, or all local caches (see Troubleshooting and cleanup) | No |
 
-Use `test-build-system` for build tool changes and `test` for module logic. Add `test-integration` for real process behavior, or `test-network` for public service compatibility. Use `test-all` for complete validation; offline, combine the offline entries directly. `test-all` always aggregates all five suites (`test-build-system`, `test-events`, `test`, `test-integration`, `test-network`) without expanding other targets or optimization modes. Normally, do not repeat individual suites around it. `test-network` checks whether candidate public services are available for each upstream protocol, not whether every listed service is available.
+> Target tests can execute on compatible hosts (such as musl targets on Linux hosts or gnu targets on Windows hosts). See [Testing](/en/development/testing.md) for full suite details.
 
-Module tests use the selected optimization mode. Event tests and local-process/public-network runners retain Debug checks; the tested WizDNS binary still uses the selected optimization. For example, validate an optimized deployment binary or filter tests by name substring:
+## Build options reference
 
-```sh
-zig build test-integration --release=fast -Dcpu=baseline
-zig build test -Dtest-filter=test_packet_store
-zig build test-all --summary all
-```
+### WizDNS-defined options (11)
 
-PR/main CI runs Debug `zig build test-all` on three native runners (`ubuntu-latest` for `x86_64-linux-gnu` and `x86_64-linux-musl`, `windows-latest` for `x86_64-windows-gnu`, and `macos-latest` for `aarch64-macos`), fetching locked dependency sources once in `prepare` and sharing them across jobs. Release runs independently using `build.zig.zon` as the single source of truth for version (tag pushes validate `v<version>` matches `build.zig.zon`), building and packaging all 17 targets in a single `package` matrix (GNU and musl for Linux x86_64/ARM64/RISC-V 64/ARMv7/x86, FreeBSD x86_64/ARM64, Windows x86_64/ARM64/x86, and macOS x86_64/ARM64), smoke-testing extracted archives (`--version` and `--help`) on compatible runners, and publishing the GitHub Release and Docker images (`linux/amd64`, `linux/arm64`). CI and manual-test workflows set `WIZDNS_DEPS_JOBS` from runner logical CPU count (capped at 4), Release sets it to 4 (3 on macOS runners), and the local default remains 2.
+| Option | Default | Purpose and Scope |
+| --- | --- | --- |
+| `-Dversion=<string>` | version in `build.zig.zon` | Binary/metrics version identifier; affects neither dependency versions nor optimization mode |
+| `-Dlocal-deps=<bool>` | `true` | Use and verify `deps/install/<triple>`; `false` explicitly selects ABI- and arch-matched system libraries |
+| `-Dstrip=<bool>` | `false` for Debug, otherwise `true` | Strip product binary symbols (does not affect test runners) |
+| `-Dlto=<bool>` | Enabled for non-Debug products on supported platforms | Product LTO (does not affect test runners; explicit `true` is unsupported on Windows/macOS) |
+| `-Dsysroot=<path>` | Automatic SDK/platform default | External SDK/sysroot override; never automatically downloaded or cleaned |
+| `-Dsdk-dir=<path>` | `deps/sdk/<arch>-macos/MacOSX.sdk` | Final managed SDK root for macOS cross targets (no subdirectory appended) |
+| `-Dsdk-manifest-url=<url>` | Built-in manifest URL | Metadata source for automatic macOS cross SDK preparation (must provide SHA256) |
+| `-Ddeps-lock=<path>` | `deps.lock` | Lockfile path read by `deps-*` commands or refreshed by `deps-resolve` |
+| `-Dfmt-check=<bool>` | `false` | Make `format` check without modifying files |
+| `-Dtest-timeout=<seconds>` | `600` | Per-suite process deadline in seconds (positive integer; does not alter DNS timeouts) |
+| `-Dtest-filter=<string>` | None | Test name substring filter (repeatable) |
 
-Tests execute on every invocation; compilation may reuse caches. The runner captures each case's `stderr` separately. Passed/skipped cases print one line: `<index>/<total> <test name> ... ok (<duration>)` / `SKIP (<reason>)`. Case and suite durations use hours, minutes, seconds and milliseconds as needed, such as `1h 2m 3s 4ms`, `26s 103ms` or `19ms`. Failures, panics and timeouts show full error stacks, leaks, captured `stderr`, retained temporary directories and log tails, followed by a consolidated failure list. `--summary all` shows Zig build steps and compilation cache status. Each suite has a 600-second deadline; use a positive integer such as `-Dtest-timeout=900` to change it without changing DNS request timeouts. Successful fixtures are deleted; failed fixtures are retained. Set `WIZDNS_KEEP_TEST_TMP=1` to retain successful fixtures too.
+The default SDK manifest URL is `https://raw.githubusercontent.com/joseluisq/macosx-sdks/refs/heads/master/macosx_sdks.json`.
+
+### Standard Zig options
+
+| Option | Purpose |
+| --- | --- |
+| `-Dtarget=<triple>` | Target OS, CPU architecture, and ABI (defaults to host) |
+| `-Dcpu=<model>` | CPU model/features; use `baseline` for portable distribution |
+| `-Doptimize=debug\|safe\|fast\|small` | Optimization mode (default `debug`; `--release=fast/safe/small` also supported) |
+| `-Dofmt=<format>` | Advanced object format override (normally target-selected) |
+| `-Ddynamic-linker=<path>` | Advanced dynamic interpreter path override (does not select dynamic dependency libraries) |
 
 ## Cross-compilation
 
-Pass the same `-Dtarget` to all target-dependent commands. For Linux ARM64 musl:
+Cross-compilation is determined by target vs. host OS, CPU architecture, and ABI (explicitly passing the host target remains a native build). Pass the same `-Dtarget` to all target-dependent commands, and use separate `--prefix` directories when building multiple targets concurrently so `bin/` is not overwritten.
+
+Linux ARM64 musl (fully static):
 
 ```sh
 zig build deps-fetch
@@ -70,15 +113,14 @@ zig build deps -Dtarget=aarch64-windows-gnu
 zig build -Dtarget=aarch64-windows-gnu --release=fast --prefix zig-out/windows-arm64
 ```
 
-First synchronize locked sources with `deps-fetch`. `deps` does not download third-party sources, but automatically prepares macOS cross-compilation SDKs. Repeat single-target commands for other targets; there is no batch target entry. Use separate `--prefix` paths when building different targets concurrently to avoid overwriting `bin/`.
+> Cross-compilation proves compilation and linking only—not native runtime validation. `deps` never downloads third-party sources (run `deps-fetch` first), though it automatically prepares managed SDKs for macOS cross targets. There is no batch-target entry; repeat single-target commands per target.
 
-Cross-compilation proves compilation and linking only. Running `test`, `test-events`, `test-integration` and similar steps requires a host capable of executing target programs, such as Linux GNU running musl or Windows running gnu targets. Actual source and dependency support still requires validation on the target platform.
+## macOS SDK management
 
-## macOS SDK
+Automatic SDK downloads require `curl` and an xz-capable `tar`.
 
-Automatic downloads require `curl` and xz-capable `tar`. Native macOS needs Xcode Command Line Tools and defaults to the Xcode system SDK, without downloading or using leftover managed SDKs. Explicit `-Dsdk-dir` does not change this native selection, but still controls managed SDK cleanup. As on other platforms, prepare/build third-party libraries with `deps-fetch` and `deps`; explicitly use `-Dlocal-deps=false` for installed ABI-compatible system libraries.
-
-When cross-compiling to macOS, including across CPU architectures on macOS, `deps-fetch`, `deps`, `deps-fingerprint`, `deps-verify`, product builds and target test compilation automatically prepare or reuse a managed SDK matching the target architecture. For macOS ARM64:
+- **Native macOS**: Requires Xcode Command Line Tools and defaults to the Xcode system SDK, without downloading or reusing leftover managed SDKs. Explicit `-Dsdk-dir` does not change native selection (though it still scopes managed SDK cleanup). Third-party libraries are still built via `deps-fetch` / `deps`, or opted out with `-Dlocal-deps=false` when ABI-compatible system libraries are installed.
+- **Cross-compiling to macOS (including cross-arch on macOS)**: `deps-fetch`, `deps`, `deps-fingerprint`, `deps-verify`, product builds, and target test builds automatically prepare or reuse a managed SDK matching the target architecture (default `deps/sdk/<arch>-macos/MacOSX.sdk`). `--help`, `format`, `doctor`, and cleanup commands never download SDKs. Cross-architecture builds must not use host-architecture Homebrew libraries.
 
 ```sh
 zig build deps-fetch -Dtarget=aarch64-macos
@@ -86,83 +128,64 @@ zig build deps -Dtarget=aarch64-macos
 zig build -Dtarget=aarch64-macos --release=fast --prefix zig-out/mac-arm64
 ```
 
-Use `x86_64-macos` for Intel. The default SDK path is `deps/sdk/<arch>-macos/MacOSX.sdk`. Explicit `-Dsdk-dir=/path/to/MacOSX.sdk` names the final compiler-ready SDK root; no architecture or `MacOSX.sdk` subdirectory is appended. `-Dsdk-manifest-url` only selects download metadata. `--help`, `format`, `doctor` and cleanup commands do not download SDKs. Cross-architecture builds must not use host-architecture Homebrew libraries; build local dependencies for the target.
+Use `x86_64-macos` for Intel targets.
 
-The SDK root must contain `usr/include`, `usr/lib`, `System/Library/Frameworks` and `SDKSettings.json`. Valid directories are reused; missing directories are downloaded, verified and extracted to that final path. Metadata **must** provide the selected SDK's SHA256; missing checksums or verification failures stop preparation. Invalid existing directories fail without being overwritten. Pass the same SDK options to dependency, build and test commands:
+### Custom managed SDK vs. external `-Dsysroot`
+
+- **Managed path (`-Dsdk-dir`)**: Names the final compiler-ready SDK root directly (no architecture or `MacOSX.sdk` subdirectory is appended). The root must contain `usr/include`, `usr/lib`, `System/Library/Frameworks`, and `SDKSettings.json`. Valid directories are reused; missing directories are downloaded and verified against the manifest SHA256 (missing or mismatched checksums abort); invalid existing directories fail without being overwritten.
+- **External SDK (`-Dsysroot`)**: Overrides automatic selection and is never automatically downloaded or cleaned. macOS does not require an additional standard `--sysroot`. On non-macOS targets, `-Dsysroot` is passed only to CMake dependency builds; if Zig itself also needs a custom sysroot, pass a matching standard `--sysroot`.
 
 ```sh
+# Option 1: Managed custom SDK directory
 zig build deps-fetch -Dtarget=aarch64-macos -Dsdk-dir=/path/to/MacOSX.sdk
 zig build deps -Dtarget=aarch64-macos -Dsdk-dir=/path/to/MacOSX.sdk
 zig build -Dtarget=aarch64-macos -Dsdk-dir=/path/to/MacOSX.sdk
-```
 
-For external SDKs outside build-system management, use `-Dsysroot` to override selection. This path is neither downloaded nor cleaned automatically. Pass the same path to dependency, build and target test commands:
-
-```sh
+# Option 2: External SDK outside build-system management
 zig build deps -Dtarget=aarch64-macos -Dsysroot=/path/to/MacOSX.sdk
 zig build -Dtarget=aarch64-macos -Dsysroot=/path/to/MacOSX.sdk --prefix zig-out/mac-arm64
 ```
 
-macOS does not need an additional standard `--sysroot`. On other platforms, `-Dsysroot` is passed only to CMake dependency builds. If Zig itself needs a custom sysroot, also pass the matching standard `--sysroot`.
+Concurrent SDK preparation for the same architecture shares a cross-process lock, and valid SDKs remain reusable offline. Competing download caches targeting the same final directory use atomic non-overwriting installation and validate existing results.
 
-## Option reference
+## Linking, dependency patches, and packaging internals
 
-`zig build --help` lists all steps and options. The following 11 options are WizDNS-defined; options such as `--prefix` and `--release` are standard Zig options.
-
-| Option | Default | Purpose and scope |
-| --- | --- | --- |
-| `-Dversion=<string>` | version in `build.zig.zon` | Binary/metrics version identifier; selects neither dependency versions nor optimization mode |
-| `-Dlocal-deps=<bool>` | `true` | Use and verify `deps/install/<triple>`; `false` explicitly selects system libraries matching ABI and architecture |
-| `-Dstrip=<bool>` | `false` for Debug, otherwise `true` | Strip product binary symbols, not test runners |
-| `-Dlto=<bool>` | Enabled for non-Debug products on supported platforms | Product link-time optimization, not test runners; explicit `true` is unsupported on Windows/macOS |
-| `-Dsysroot=<path>` | Automatic SDK/platform default | External SDK/sysroot override; never automatically downloaded or cleaned |
-| `-Dsdk-dir=<path>` | `deps/sdk/<arch>-macos/MacOSX.sdk` | Final managed SDK root for macOS cross targets; reuse valid paths, prepare missing paths, fail on invalid paths; no subdirectory appended |
-| `-Dsdk-manifest-url=<url>` | Built-in URL | Metadata for automatic macOS cross SDK preparation; must include SHA256 |
-| `-Ddeps-lock=<path>` | `deps.lock` | Lock path read by `deps-fetch`/`deps`/`deps-verify`/`deps-fingerprint`; `deps-resolve` explicitly refreshes it |
-| `-Dfmt-check=<bool>` | `false` | Make `format` check without changing files |
-| `-Dtest-timeout=<seconds>` | `600` | Per-suite process deadline; positive integer required |
-| `-Dtest-filter=<string>` | None | Test name substring filter; repeatable |
-
-The default SDK manifest URL is `https://raw.githubusercontent.com/joseluisq/macosx-sdks/refs/heads/master/macosx_sdks.json`. Downloaded archives must pass the manifest's SHA256 verification.
-
-Options exposed by standard Zig helpers:
-
-| Option | Purpose |
-| --- | --- |
-| `-Dtarget=<triple>` | Target OS, CPU architecture and ABI; defaults to host |
-| `-Dcpu=<model>` | CPU model/features; use `baseline` for portable distribution |
-| `-Doptimize=debug\|safe\|fast\|small` | Optimization mode, default `debug`; standard `--release=fast/safe/small` is also available |
-| `-Dofmt=<format>` | Advanced object format override, normally selected by the target |
-| `-Ddynamic-linker=<path>` | Advanced dynamic interpreter path override; does not select dynamic dependency libraries |
-
-Linking follows dependency source and target. By default, verified local third-party static archives are linked directly. `-Dlocal-deps=false` selects matching system libraries, leaving available library forms to the linker. Linux musl products and target tests, including standalone event tests, link fully statically with libc. Linux GNU, macOS and Windows use their target defaults for system runtimes. Static third-party libraries alone do not make a fully static executable.
-
-For fully static Linux output, explicitly select musl, such as `zig build -Dtarget=x86_64-linux-musl`. There is no GNU/glibc fully static override.
-
-System dependency mode needs BoringSSL, ngtcp2 crypto libraries and other dependencies matching the target architecture and C/C++ ABI. Arbitrary OpenSSL cannot substitute for BoringSSL. System mode also links Zig's C++ runtime; static archives must not mix incompatible C++ ABIs. Third-party libraries always use the CMake Release recipe, independently of product optimize/cpu/LTO settings.
-
-Managed ngtcp2/nghttp3 builds disable object free pools and reuse the libraries' KSL private index, whose blocks shrink with live entries and retain only a fixed root block when empty. Connections retain no historical index peaks or released stream objects. The nghttp2 stream index uses a balanced tree, releasing nodes with live entries and retaining no backing when empty. Managed nghttp2/nghttp3/ngtcp2 scheduling queues also embed binary-heap links in stable objects, eliminating historical pointer arrays while increasing live object metadata. H3 priority hints only update existing request streams; hints received before a stream opens are discarded. The object-pool policy increases allocation calls, and index/queue operations have CPU costs; these policies establish neither throughput gains nor linear memory for all native state. Builds prepare this private storage in a separate source copy and leave `deps/src/` unchanged. The private storage implementations and recipe are fingerprinted; rebuild with `zig build deps` after changes. With `-Dlocal-deps=false`, system libraries must match the ABI, but their caching and index policies are outside this project's control.
+- **Linkage**: Verified local static archives are linked by default. `-Dlocal-deps=false` uses matching system libraries (arbitrary OpenSSL cannot substitute for BoringSSL; static archives must not mix incompatible C++ ABIs). Linux musl products and target tests (including `test-events`) link fully statically with libc; Linux GNU, macOS, and Windows use their target defaults (there is no GNU/glibc fully static override). Third-party libraries always build with the CMake Release recipe regardless of product optimize/cpu/LTO flags.
+- **Managed library storage patches**: Prepared in isolated build copies (leaving `deps/src/` untouched) and included in the SHA-256 fingerprint:
+  - `ngtcp2` / `nghttp3` disable object free pools and reuse KSL private indexes (retaining only a fixed root block when empty); H3 priority hints only update existing request streams.
+  - `nghttp2` uses a balanced-tree stream index that retains no backing when empty.
+  - `nghttp2` / `nghttp3` / `ngtcp2` scheduling queues use intrusive binary heaps rather than historical peak pointer arrays.
+  - Windows MinGW BoringSSL includes an `SRWLOCK` threading patch.
+  - With `-Dlocal-deps=false`, system library caching and indexing policies are outside this project's control.
+- **CPU selection & atomic packaging**: CPU defaults follow Zig (host CPU for native builds, architecture baseline for explicit cross targets); use `-Dcpu=baseline` for portable distribution, and match specific models (such as `-Dcpu=haswell`) to runtime hardware. Packaging normalizes permissions (`0755` for executables, `0644` for config files) and writes complete archives and checksums before atomically replacing existing artifacts. Concurrent builds targeting the same archive name serialize via a cross-process lock in the system temp directory, leaving no hidden files in `releases/`.
+- **Dependency build parallelism**: `WIZDNS_DEPS_JOBS` controls dependency build jobs (local default `2`, positive integer; CI/manual-test caps at `4` from runner logical CPUs; Release uses `4`, or `3` on macOS runners).
 
 ## Troubleshooting and cleanup
+
+Diagnostic commands (pass the same `-Dtarget` and SDK options for cross targets):
 
 ```sh
 zig build doctor
 zig build deps-verify
+zig build deps-fingerprint
 zig build format -Dfmt-check=true
 ```
 
-For cross-target diagnostics, pass the same `-Dtarget` and SDK options. If dependencies are missing or stale, run `zig build deps` for that target. It builds and verifies a staging installation before atomic replacement, preserving the old installation on failure. Run `deps-fetch` first only if sources are missing or differ from `deps.lock`. Use `deps-resolve` only to explicitly upgrade the lock. Do not edit fingerprints manually. `WIZDNS_DEPS_JOBS` controls dependency build parallelism: default 2 when unset or empty; overrides must be positive integers.
+If dependencies are missing or stale, run `zig build deps` (builds and verifies in staging before atomic replacement, preserving the prior install on failure). Run `zig build deps-fetch` first only if sources are missing or differ from `deps.lock`. **Never edit fingerprints manually.**
 
 | Command | Removes |
 | --- | --- |
-| `zig build clean` | Fixed `zig-out/` and `.zig-cache/`; retains dependencies and archives and does not follow custom `--prefix` |
-| `zig build clean-deps` | `deps/build/`, `deps/install/`, managed SDKs and SDK download caches; retains third-party sources, `deps.lock`, system SDKs and external `-Dsysroot` SDKs |
-| `zig build clean-all` | The above, dependency sources (`deps/src/`) and `releases/`; retains tracked `deps.lock`, global Zig caches and custom install prefixes |
+| `zig build clean` | Fixed `zig-out/` and `.zig-cache/`; retains dependencies and archives, ignores custom `--prefix` |
+| `zig build clean-deps` | `deps/build/`, `deps/install/`, managed SDKs, and SDK download caches; retains `deps/src/`, `deps.lock`, system SDKs, and external `-Dsysroot` SDKs |
+| `zig build clean-all` | All of the above plus `deps/src/` and `releases/`; retains tracked `deps.lock`, global Zig caches, and custom install prefixes |
 
-With explicit `-Dsdk-dir`, `clean-deps` and `clean-all` remove only that final SDK directory and SDK download caches, preserving parents and siblings. Without it, they clean all of `deps/sdk/`, covering default SDKs for every architecture. Pass the build's same `-Dsdk-dir` when cleaning a custom SDK. This directory is managed even when an existing SDK was reused; use `-Dsysroot` for external SDKs to retain. Repository roots and their parents are rejected.
+> With explicit `-Dsdk-dir`, `clean-deps` and `clean-all` remove only that final SDK directory and download caches (preserving parents and siblings); without it, they remove all of `deps/sdk/`. Repository roots and their parents are rejected. Use `-Dsysroot` for external SDKs that should never be cleaned.
 
-## Runtime and concurrency
+---
 
-Test runners clean up owned process groups / Jobs on normal exit, failure or timeout. On POSIX, nested project runners cooperate through owner lifecycle notifications. Arbitrary third parties that leave the group are outside the whole-tree cleanup guarantee.
+Related documentation:
 
-Concurrent preparation of the same architecture SDK shares a cross-process lock; valid SDKs remain reusable offline. Different download caches competing for one final SDK path use atomic installation without overwriting and validate existing results. No extra parallel preparation option is needed.
+- [Installation](/en/install.md)
+- [Architecture & Guidelines](/en/development/architecture.md)
+- [Testing](/en/development/testing.md)
+- [Benchmarks & Memory Tools](/en/development/benchmark.md)
